@@ -141,6 +141,8 @@ class PostgreSQLGenerator(BaseGenerator):
         return output
 
     def _render_statement(self, statement: Statement, indent: int) -> list[str]:
+        if statement.metadata.get("skip_generation"):
+            return []
         if isinstance(statement, UnsupportedStatement):
             translated = statement.metadata.get("postgres_sql")
             if translated is not None:
@@ -205,6 +207,9 @@ class PostgreSQLGenerator(BaseGenerator):
             result.append(pad + "END;")
             return result
         if kind == StatementKind.ASSIGNMENT:
+            mapped_sql = statement.metadata.get("postgres_sql")
+            if mapped_sql is not None:
+                return self._format_sql_statement(mapped_sql, pad)
             sql = str(attrs.get("source_sql", "")).strip().rstrip(";")
             match = re.fullmatch(r"SET\s+(@?[\w$]+)\s*=\s*(.+)", sql, re.IGNORECASE | re.DOTALL)
             if not match:

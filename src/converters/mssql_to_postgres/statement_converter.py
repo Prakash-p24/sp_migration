@@ -1,5 +1,6 @@
 """Convert common statement nodes into PostgreSQL-target IR nodes."""
 
+import re
 from copy import deepcopy
 
 from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressionConverter
@@ -29,9 +30,13 @@ class MSSQLStatementConverter:
         self,
         datatype_mappings: dict[str, str] | None = None,
         variable_names: dict[str, str] | None = None,
+        syntax_mappings: dict[str, str] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(datatype_mappings)
         self.variable_names = variable_names or {}
+        self.syntax_mappings = {
+            key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
+        }
 
     def convert(self, node: Statement) -> Statement:
         """Translate supported SQL fragments and convert nested IR expressions."""
@@ -63,7 +68,12 @@ class MSSQLStatementConverter:
                     "conversion_status": "unsupported",
                 }
         else:
-            translated = self._translate_embedded_sql(node, converted)
+            mapped_set_option = self._map_set_option(node, converted)
+            if mapped_set_option:
+                converted.attributes = deepcopy(node.attributes)
+                translated = True
+            else:
+                translated = self._translate_embedded_sql(node, converted)
             if translated:
                 # SQLGlot's complete statement is authoritative on this path.
                 # Keep source attributes for IR structure/intention, but don't
@@ -80,6 +90,45 @@ class MSSQLStatementConverter:
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
 
+    def _map_set_option(self, source: Statement, converted: Statement) -> bool:
+        """Use a database rule for SET options, otherwise omit the directive."""
+        if source.statement_type != StatementKind.ASSIGNMENT:
+            return False
+        source_sql = source.attributes.get("source_sql") or source.original_sql or ""
+        match = re.fullmatch(
+            r"\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<state>ON|OFF)\s*;?\s*",
+            source_sql,
+            re.IGNORECASE,
+        )
+        if not match:
+            return False
+
+        option = match.group("option").upper()
+        state = match.group("state").upper()
+        mapping = next(
+            (
+                self.syntax_mappings[key]
+                for key in (f"SET {option} {state}", f"SET {option}", option)
+                if key in self.syntax_mappings
+            ),
+            None,
+        )
+        if mapping is None or not mapping.strip():
+            converted.metadata = {
+                **converted.metadata,
+                "conversion_status": "omitted_unmapped_set_option",
+                "source_set_option": source_sql.strip().rstrip(";"),
+                "skip_generation": True,
+            }
+            return True
+
+        converted.metadata = {
+            **converted.metadata,
+            "conversion_status": "mapped_set_option",
+            "postgres_sql": mapping.strip().rstrip(";"),
+        }
+        return True
+
     def _translate_embedded_sql(self, source: Statement, converted: Statement) -> bool:
         """Translate a DML statement fragment, never the enclosing procedure."""
         statement_kind = source.statement_type
@@ -95,10 +144,13 @@ class MSSQLStatementConverter:
         intent = source.intent or source.attributes.get("intent")
         if (
             statement_kind == StatementKind.SELECT
-            and intent == SelectIntent.VARIABLE_ASSIGNMENT.value
+            and intent in {
+                SelectIntent.VARIABLE_ASSIGNMENT.value,
+                SelectIntent.INTO_TABLE.value,
+            }
         ):
-            # T-SQL SELECT assignment has procedure semantics; IR and the
-            # PostgreSQL generator render its targets and SELECT expression.
+            # These SELECT intents have procedure/table-creation semantics;
+            # the IR and PostgreSQL generator handle them explicitly.
             return False
 
         try:

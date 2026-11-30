@@ -31,6 +31,7 @@ class MSSQLProcedureConverter:
             )
 
         syntax_constructs = {"TOP"} if self._contains_top(node.body) else set()
+        syntax_constructs.update(self._collect_set_option_rules(node.body))
         syntax_mappings = load_syntax_mappings(
             node.header.source_dialect or "mssql",
             node.header.target_dialect or "postgres",
@@ -42,6 +43,7 @@ class MSSQLProcedureConverter:
         statement_converter = MSSQLStatementConverter(
             datatype_mappings,
             build_variable_name_map(converted.parameters, converted.declarations),
+            syntax_mappings,
         )
         warnings: list[dict[str, str]] = []
         typed_nodes = [
@@ -239,6 +241,30 @@ class MSSQLProcedureConverter:
                 for field_ in fields(value)
             )
         return False
+
+    @classmethod
+    def _collect_set_option_rules(cls, statements: list[Statement]) -> set[str]:
+        """Collect database syntax-rule keys used by SET <option> ON/OFF."""
+        requested: set[str] = set()
+        option_pattern = re.compile(
+            r"^\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<state>ON|OFF)\s*;?\s*$",
+            re.IGNORECASE,
+        )
+
+        def visit(items):
+            for statement in items:
+                source_sql = statement.attributes.get("source_sql") or statement.original_sql or ""
+                match = option_pattern.fullmatch(source_sql)
+                if match:
+                    option = match.group("option").upper()
+                    state = match.group("state").upper()
+                    requested.update({option, f"SET {option}", f"SET {option} {state}"})
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return requested
 
     @classmethod
     def _unsupported_warnings(cls, statements: list[Statement]) -> list[dict[str, str]]:
