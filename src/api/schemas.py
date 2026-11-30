@@ -1,6 +1,6 @@
 """Pydantic schemas for the migration API."""
 
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -15,13 +15,17 @@ class MigrationRequest(BaseModel):
     )
 
 
-class MigrationResponse(BaseModel):
-    """Successful PostgreSQL procedure generation response."""
+class MigrationData(BaseModel):
+    """Converted procedure payload returned to the API caller."""
 
     source: str
     target: str
-    status: Literal["completed"]
-    message: str
-    procedures: list[str]
     converted_code: str
-    ir: dict[str, Any]
+
+
+class MigrationResponse(BaseModel):
+    """Standard success envelope for procedure conversion."""
+
+    status_code: Literal[200]
+    message: str
+    data: MigrationData

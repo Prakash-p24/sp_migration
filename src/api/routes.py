@@ -10,7 +10,7 @@ router = APIRouter(prefix="/api/v1", tags=["migrations"])
 migration_engine = MigrationEngine(MigrationPipeline())
 
 
-@router.post("/migrations", response_model=MigrationResponse)
+@router.post("/migrations", response_model=MigrationResponse, status_code=200)
 def migrate_stored_procedure(request: MigrationRequest):
     """Parse a stored procedure from a supported source dialect."""
     try:
