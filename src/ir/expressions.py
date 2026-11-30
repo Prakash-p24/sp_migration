@@ -46,6 +46,15 @@ class BinaryExpression(IRNode):
 
 
 @dataclass
+class ComparisonExpression(IRNode):
+    operator: str = ""
+    left: IRNode | None = None
+    right: IRNode | None = None
+    source_text: str = ""
+    kind: ExpressionKind = ExpressionKind.COMPARISON
+
+
+@dataclass
 class FunctionCall(IRNode):
     name: str = ""
     arguments: list[IRNode] = field(default_factory=list)
@@ -53,10 +62,16 @@ class FunctionCall(IRNode):
 
 
 @dataclass
+class CaseWhenClause:
+    condition: IRNode | None = None
+    then: IRNode | None = None
+
+
+@dataclass
 class CaseExpression(IRNode):
     operand: IRNode | None = None
-    branches: list[dict[str, IRNode | None]] = field(default_factory=list)
-    else_expression: IRNode | None = None
+    when_clauses: list[CaseWhenClause] = field(default_factory=list)
+    else_clause: IRNode | None = None
     kind: ExpressionKind = ExpressionKind.CASE
 
 

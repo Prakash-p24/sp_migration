@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException
 
 from src.core.migration_engine import MigrationEngine, MigrationNotImplementedError
 from src.core.pipeline import MigrationPipeline
-from src.api.schemas import MigrationRequest, MigrationResponse
+from src.api.schemas import MigrationData, MigrationRequest, MigrationResponse
 
 router = APIRouter(prefix="/api/v1", tags=["migrations"])
 migration_engine = MigrationEngine(MigrationPipeline())
@@ -23,4 +23,12 @@ def migrate_stored_procedure(request: MigrationRequest):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except MigrationNotImplementedError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
-    return MigrationResponse(**result)
+    return MigrationResponse(
+        status_code=200,
+        message="Stored procedure converted successfully.",
+        data=MigrationData(
+            source=result["source"],
+            target=result["target"],
+            converted_code=result["converted_code"],
+        ),
+    )
