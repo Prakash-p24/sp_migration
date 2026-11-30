@@ -4,19 +4,9 @@ import re
 
 from src.generated.mssql.TSqlParser import TSqlParser
 from src.generated.mssql.TSqlParserVisitor import TSqlParserVisitor
-from src.ir.enums import ExpressionKind, SelectIntent, StatementKind
-from src.ir.expressions import (
-    BinaryExpression,
-    CaseExpression,
-    CaseWhenClause,
-    ColumnReference,
-    ComparisonExpression,
-    Literal,
-    RawExpression,
-    UnaryExpression,
-    VariableReference,
-)
-from src.ir.nodes import IRNode, SourceLocation
+from src.ir.enums import SelectIntent, StatementKind
+from src.ir.expressions import RawExpression
+from src.ir.nodes import SourceLocation
 from src.ir.procedure import (
     Procedure,
     ProcedureHeader,
@@ -91,49 +81,17 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             if declaration:
                 declared = self._declarations(declaration)
                 procedure.declarations.extend(declared)
-                # Local variables are stored once in procedure.declarations (authoritative for PL/pgSQL)
-                return None
-
-            set_stmt = other.set_statement()
-            if set_stmt:
-                sql = self._source_text(set_stmt)
-                target = None
-                operator = "="
-                value = None
-                if set_stmt.LOCAL_ID():
-                    target = set_stmt.LOCAL_ID().getText().lstrip("@")
-                elif set_stmt.id_():
-                    target = self._source_text(set_stmt.id_()).strip("[]@")
-
-                if set_stmt.assignment_operator():
-                    operator = set_stmt.assignment_operator().getText()
-                elif set_stmt.EQUAL():
-                    operator = "="
-
-                if set_stmt.expression():
-                    expr_ctx = set_stmt.expression()
-                    value = self._parse_expression_node(expr_ctx)
-
-                attrs = {
-                    "source_sql": sql,
-                }
-                if target is not None:
-                    attrs["target"] = target
-                    attrs["operator"] = operator
-                    attrs["value"] = value
-
                 return Statement(
-                    statement_type=StatementKind.ASSIGNMENT,
-                    attributes=attrs,
-                    location=self._location(set_stmt),
-                    original_sql=sql,
-                    metadata={"source_dialect": "mssql"},
+                    statement_type=StatementKind.DECLARE,
+                    attributes={"declarations": declared},
+                    location=self._location(clause),
+                    original_sql=self._source_text(clause),
                 )
-
             for method_name, kind in (
                 ("execute_statement", StatementKind.CALL),
                 ("cursor_statement", StatementKind.CURSOR),
                 ("transaction_statement", StatementKind.TRANSACTION),
+                ("set_statement", StatementKind.ASSIGNMENT),
             ):
                 method = getattr(other, method_name, None)
                 context = method() if method else None
@@ -181,11 +139,13 @@ class MSSQLIRVisitor(TSqlParserVisitor):
 
         if isinstance(node, TSqlParser.If_statementContext):
             clauses = node.sql_clauses()
-            condition = self._build_condition(node.search_condition())
             return Statement(
                 statement_type=StatementKind.IF,
                 attributes={
-                    "condition": condition,
+                    "condition": self._source_text(node.search_condition()),
+                    "condition_expression": self._raw_expression(
+                        node.search_condition()
+                    ),
                 },
                 body=self._build_clauses(clauses[:1], procedure),
                 else_body=self._build_clauses(clauses[1:], procedure),
@@ -194,18 +154,20 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             )
 
         if isinstance(node, TSqlParser.While_statementContext):
-            clause = node.sql_clauses()
-            body = self._build_clauses([clause] if clause else [], procedure)
+            clauses = node.sql_clauses()
+            body = self._build_clauses(clauses, procedure)
             if node.BREAK():
                 body.append(Statement(statement_type=StatementKind.BREAK))
             if node.CONTINUE():
                 body.append(Statement(statement_type=StatementKind.CONTINUE))
-            condition = self._build_condition(node.search_condition())
             return Statement(
                 statement_type=StatementKind.LOOP,
                 attributes={
                     "loop_type": "WHILE",
-                    "condition": condition,
+                    "condition": self._source_text(node.search_condition()),
+                    "condition_expression": self._raw_expression(
+                        node.search_condition()
+                    ),
                 },
                 body=body,
                 location=self._location(node),
@@ -256,35 +218,6 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 location=self._location(node),
             )
 
-        if isinstance(node, TSqlParser.Print_statementContext):
-            source_sql = self._source_text(node).strip()
-            expr_ctx = node.expression()
-            if expr_ctx:
-                raw_text = self._source_text(expr_ctx).strip()
-            elif node.LOCAL_ID():
-                tokens = node.LOCAL_ID()
-                raw_text = (
-                    tokens[0].getText()
-                    if isinstance(tokens, list)
-                    else node.LOCAL_ID(0).getText()
-                )
-            elif node.DOUBLE_QUOTE_ID():
-                raw_text = node.DOUBLE_QUOTE_ID().getText()
-            else:
-                raw_text = re.sub(r"^(?i:PRINT)\s+", "", source_sql).rstrip(";").strip()
-
-            expr_node = self._parse_simple_operand(raw_text)
-            return Statement(
-                statement_type=StatementKind.PRINT,
-                attributes={
-                    "expression": expr_node,
-                    "source_sql": source_sql,
-                },
-                location=self._location(node),
-                original_sql=source_sql,
-                metadata={"source_dialect": "mssql"},
-            )
-
         kind = StatementKind.EXCEPTION if isinstance(
             node,
             (TSqlParser.Throw_statementContext, TSqlParser.Raiseerror_statementContext),
@@ -296,121 +229,58 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             return self._select(node.select_statement_standalone())
         if node.update_statement():
             ctx = node.update_statement()
-            table_raw = (
-                self._source_text(ctx.ddl_object()).strip()
-                if ctx.ddl_object()
-                else self._source_text(ctx.rowset_function_limited()).strip()
-            )
-            table_name = table_raw.split(".")[-1].strip("[]") if table_raw else ""
-
             assignments = {}
+            assignment_expressions = {}
             for item in ctx.update_elem():
-                target = None
-                if item.full_column_name():
-                    target = self._source_text(item.full_column_name()).strip().strip("[]")
-                elif item.LOCAL_ID():
-                    target = item.LOCAL_ID().getText().lstrip("@")
-                else:
-                    text = self._source_text(item)
-                    if "=" in text:
-                        target = text.split("=", 1)[0].strip().strip("[]")
-
-                if target:
+                text = self._source_text(item)
+                if "=" in text:
+                    target, value = text.split("=", 1)
+                    assignments[target.strip()] = value.strip()
                     if item.expression():
-                        assignments[target] = self._parse_expression_node(item.expression())
-                    else:
-                        text = self._source_text(item)
-                        if "=" in text:
-                            val_str = text.split("=", 1)[1].strip()
-                            assignments[target] = self._parse_expression_node(val_str)
-
-            attrs = {
-                "table": table_name,
-                "set": assignments,
-            }
-            if ctx.search_condition():
-                attrs["where"] = self._build_condition(ctx.search_condition())
-
+                        assignment_expressions[target.strip()] = self._raw_expression(
+                            item.expression()
+                        )
             return Statement(
                 statement_type=StatementKind.UPDATE,
-                attributes=attrs,
+                attributes={
+                    "table": self._source_text(ctx.ddl_object())
+                    if ctx.ddl_object()
+                    else self._source_text(ctx.rowset_function_limited()),
+                    "set": assignments,
+                    "set_expressions": assignment_expressions,
+                    **({"where": self._source_text(ctx.search_condition(0))}
+                       if ctx.search_condition() else {}),
+                    **({"where_expression": self._raw_expression(ctx.search_condition(0))}
+                       if ctx.search_condition() else {}),
+                },
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
             )
         if node.insert_statement():
             ctx = node.insert_statement()
-            table_raw = (
-                self._source_text(ctx.ddl_object()).strip()
-                if ctx.ddl_object()
-                else ""
-            )
-            table_name = table_raw.split(".")[-1].strip("[]") if table_raw else ""
-
-            columns = []
-            if ctx.insert_column_name_list():
-                col_list_ctx = ctx.insert_column_name_list()
-                if (
-                    hasattr(col_list_ctx, "insert_column_id")
-                    and col_list_ctx.insert_column_id()
-                ):
-                    columns = [
-                        self._source_text(c).strip().strip("[]")
-                        for c in col_list_ctx.insert_column_id()
-                    ]
-                else:
-                    raw_cols = self._source_text(col_list_ctx).strip().strip("()")
-                    columns = [
-                        c.strip().strip("[]")
-                        for c in raw_cols.split(",")
-                        if c.strip()
-                    ]
-
-            values = []
-            val_ctx = ctx.insert_statement_value()
-            if val_ctx and val_ctx.table_value_constructor():
-                tvc = val_ctx.table_value_constructor()
-                expr_lists = tvc.expression_list_()
-                if expr_lists:
-                    row = expr_lists[0] if isinstance(expr_lists, list) else expr_lists
-                    for expr in row.expression():
-                        values.append(self._parse_expression_node(expr))
-
-            attrs = {
-                "table": table_name,
-                "columns": columns,
-                "values": values,
-            }
-            if columns and values and len(columns) != len(values):
-                attrs["validation"] = {"column_value_mismatch": True}
-
             return Statement(
                 statement_type=StatementKind.INSERT,
-                attributes=attrs,
+                attributes={
+                    "table": self._source_text(ctx.ddl_object())
+                    if ctx.ddl_object()
+                    else "",
+                    "columns": self._source_text(ctx.insert_column_name_list())
+                    if ctx.insert_column_name_list()
+                    else None,
+                    "values_or_query": self._source_text(ctx.insert_statement_value()),
+                },
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
             )
         if node.delete_statement():
             ctx = node.delete_statement()
-            table_raw = ""
-            from_ctx = ctx.delete_statement_from()
-            if from_ctx:
-                if from_ctx.ddl_object():
-                    table_raw = self._source_text(from_ctx.ddl_object()).strip()
-                elif from_ctx.LOCAL_ID():
-                    table_raw = from_ctx.LOCAL_ID().getText().lstrip("@")
-                else:
-                    table_raw = self._source_text(from_ctx).strip()
-            table_name = table_raw.split(".")[-1].strip("[]") if table_raw else ""
-
-            attrs = {
-                "table": table_name,
-            }
-            if ctx.search_condition():
-                attrs["where"] = self._build_condition(ctx.search_condition())
-
             return Statement(
                 statement_type=StatementKind.DELETE,
-                attributes=attrs,
+                attributes={
+                    "table": self._source_text(ctx.delete_statement_from()),
+                    **({"where": self._source_text(ctx.search_condition(0))}
+                       if ctx.search_condition() else {}),
+                },
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
             )
@@ -449,7 +319,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             ),
             "from": self._table_reference(query.from_) if query.from_ else None,
             "joins": [],
-            "where": self._build_condition(query.where) if query.where else None,
+            "where": self._source_text(query.where) if query.where else None,
             "group_by": [self._source_text(item) for item in query.groupBys],
             "having": self._source_text(query.having) if query.having else None,
             "order_by": order_by,
@@ -497,29 +367,11 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             }
 
         alias = None
-        case_node = None
         if ctx.expression_elem():
             expression_elem = ctx.expression_elem()
             alias_context = expression_elem.as_column_alias()
-            if alias_context:
-                if hasattr(alias_context, "column_alias") and alias_context.column_alias():
-                    alias = alias_context.column_alias().getText().strip("[]")
-                else:
-                    alias = re.sub(
-                        r"^(?i:AS)\s+", "", self._source_text(alias_context)
-                    ).strip().strip("[]")
+            alias = self._source_text(alias_context).strip() if alias_context else None
             source = self._source_text(expression_elem.expressionAs).strip()
-            case_ctx = self._find_first_node(
-                expression_elem.expressionAs, TSqlParser.Case_expressionContext
-            )
-            if case_ctx:
-                case_node = self._parse_case_expression(case_ctx)
-
-        if case_node:
-            from src.ir.serializer import to_dict
-            res = to_dict(case_node)
-            res["alias"] = alias
-            return res
 
         identifier = r"(?:\[[^\]]+\]|[A-Za-z_][\w$]*)"
         match = re.fullmatch(
@@ -555,10 +407,6 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         return {"kind": "TABLE", "name": name, "schema": schema, "alias": alias}
 
     def _build_clauses(self, clauses, procedure: Procedure) -> list[Statement]:
-        if clauses is None:
-            return []
-        if not isinstance(clauses, (list, tuple)):
-            clauses = [clauses]
         result = []
         for clause in clauses:
             statement = self._build_clause(clause, procedure)
@@ -641,7 +489,6 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             TSqlParser.Goto_statementContext,
             TSqlParser.Throw_statementContext,
             TSqlParser.Raiseerror_statementContext,
-            TSqlParser.Print_statementContext,
         )
         pending = list(reversed(self._children(clause)))
         while pending:
@@ -672,267 +519,6 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             location=cls._location(ctx),
             original_sql=text,
             metadata={"source_dialect": "mssql", "expression_unclassified": True},
-        )
-
-    @classmethod
-    def _parse_simple_operand(cls, text: str) -> IRNode:
-        text = text.strip()
-        if not text:
-            return RawExpression(source_text="")
-
-        if text.startswith("@"):
-            return VariableReference(name=text.lstrip("@"))
-
-        if (text.startswith("'") and text.endswith("'")) or (
-            text.startswith('"') and text.endswith('"')
-        ):
-            return Literal(value=text[1:-1], literal_type="STRING")
-
-        if re.fullmatch(r"[-+]?\d+", text):
-            return Literal(value=text, literal_type="INTEGER")
-
-        if re.fullmatch(r"[-+]?\d*\.\d+", text):
-            return Literal(value=text, literal_type="NUMERIC")
-
-        if re.fullmatch(r"(?i:TRUE|FALSE)", text):
-            return Literal(value=text.upper(), literal_type="BOOLEAN")
-
-        if re.fullmatch(r"(?i:NULL)", text):
-            return Literal(value="NULL", literal_type="NULL")
-
-        identifier = r"(?:\[[^\]]+\]|[A-Za-z_][\w$]*)"
-        match = re.fullmatch(
-            rf"\s*(?:(?P<qualifier>{identifier})\s*\.\s*)?(?P<name>{identifier})\s*",
-            text,
-        )
-        if match:
-            qualifier = (
-                match.group("qualifier").strip("[]")
-                if match.group("qualifier")
-                else None
-            )
-            name = match.group("name").strip("[]")
-            return ColumnReference(name=name, qualifier=qualifier)
-
-        return RawExpression(source_text=text)
-
-    @staticmethod
-    def _find_first_node(node, target_type):
-        if isinstance(node, target_type):
-            return node
-        if hasattr(node, "getChildren"):
-            for child in node.getChildren():
-                found = MSSQLIRVisitor._find_first_node(child, target_type)
-                if found is not None:
-                    return found
-        return None
-
-    def _parse_expression_node(self, ctx) -> IRNode:
-        if ctx is None:
-            return RawExpression(source_text="")
-
-        if isinstance(ctx, str):
-            text = ctx.strip()
-            arith_match = re.search(r"^(.*?)\s*([\+\-\*/%])\s*(.*)$", text)
-            if arith_match:
-                left_part = arith_match.group(1).strip()
-                op = arith_match.group(2).strip()
-                right_part = arith_match.group(3).strip()
-                if left_part and right_part:
-                    return BinaryExpression(
-                        operator=op,
-                        left=self._parse_simple_operand(left_part),
-                        right=self._parse_simple_operand(right_part),
-                        kind=ExpressionKind.BINARY,
-                        original_sql=text,
-                    )
-            return self._parse_simple_operand(text)
-
-        case_ctx = self._find_first_node(ctx, TSqlParser.Case_expressionContext)
-        if case_ctx is not None:
-            return self._parse_case_expression(case_ctx)
-
-        if hasattr(ctx, "op") and ctx.op and hasattr(ctx, "expression"):
-            exprs = ctx.expression()
-            if len(exprs) == 2:
-                op_text = ctx.op.text.strip()
-                left_expr = self._parse_expression_node(exprs[0])
-                right_expr = self._parse_expression_node(exprs[1])
-                return BinaryExpression(
-                    operator=op_text,
-                    left=left_expr,
-                    right=right_expr,
-                    kind=ExpressionKind.BINARY,
-                    location=self._location(ctx),
-                    original_sql=self._source_text(ctx).strip(),
-                )
-
-        text = self._source_text(ctx).strip()
-        arith_match = re.search(r"^(.*?)\s*([\+\-\*/%])\s*(.*)$", text)
-        if arith_match:
-            left_part = arith_match.group(1).strip()
-            op = arith_match.group(2).strip()
-            right_part = arith_match.group(3).strip()
-            if left_part and right_part:
-                return BinaryExpression(
-                    operator=op,
-                    left=self._parse_simple_operand(left_part),
-                    right=self._parse_simple_operand(right_part),
-                    kind=ExpressionKind.BINARY,
-                    location=self._location(ctx),
-                    original_sql=text,
-                )
-
-        return self._parse_simple_operand(text)
-
-    def _parse_case_expression(self, case_ctx) -> CaseExpression:
-        when_clauses = []
-        operand = None
-        if hasattr(case_ctx, "caseExpr") and case_ctx.caseExpr:
-            operand = self._parse_expression_node(case_ctx.caseExpr)
-
-        if (
-            hasattr(case_ctx, "switch_search_condition_section")
-            and case_ctx.switch_search_condition_section()
-        ):
-            for s in case_ctx.switch_search_condition_section():
-                cond = self._build_condition(s.search_condition())
-                then_val = self._parse_expression_node(s.expression())
-                when_clauses.append(CaseWhenClause(condition=cond, then=then_val))
-
-        if (
-            hasattr(case_ctx, "switch_section")
-            and case_ctx.switch_section()
-        ):
-            for s in case_ctx.switch_section():
-                exprs = s.expression()
-                when_val = (
-                    self._parse_expression_node(exprs[0])
-                    if len(exprs) > 0
-                    else None
-                )
-                then_val = (
-                    self._parse_expression_node(exprs[1])
-                    if len(exprs) > 1
-                    else None
-                )
-                if operand is not None:
-                    cond = ComparisonExpression(
-                        operator="=",
-                        left=operand,
-                        right=when_val,
-                        source_text=f"{self._source_text(case_ctx.caseExpr)} = {self._source_text(exprs[0]) if len(exprs) > 0 else ''}",
-                    )
-                else:
-                    cond = when_val
-                when_clauses.append(CaseWhenClause(condition=cond, then=then_val))
-
-        else_val = (
-            self._parse_expression_node(case_ctx.elseExpr)
-            if hasattr(case_ctx, "elseExpr") and case_ctx.elseExpr
-            else None
-        )
-
-        source_sql = self._source_text(case_ctx).strip()
-        return CaseExpression(
-            operand=operand,
-            when_clauses=when_clauses,
-            else_clause=else_val,
-            kind=ExpressionKind.CASE,
-            location=self._location(case_ctx),
-            original_sql=source_sql,
-        )
-
-    def _build_condition(self, ctx) -> IRNode | None:
-        if ctx is None:
-            return None
-
-        source_text = self._source_text(ctx).strip()
-
-        # Handle parentheses: (condition)
-        if (
-            hasattr(ctx, "search_condition")
-            and ctx.search_condition()
-            and len(ctx.search_condition()) == 1
-            and not (hasattr(ctx, "NOT") and ctx.NOT())
-        ):
-            return self._build_condition(ctx.search_condition(0))
-
-        # Handle NOT condition
-        if hasattr(ctx, "NOT") and ctx.NOT() and ctx.search_condition(0):
-            return UnaryExpression(
-                operator="NOT",
-                operand=self._build_condition(ctx.search_condition(0)),
-                location=self._location(ctx),
-                original_sql=source_text,
-            )
-
-        # Handle AND / OR binary conditions
-        if hasattr(ctx, "search_condition") and len(ctx.search_condition()) >= 2:
-            op = "AND" if (hasattr(ctx, "AND") and ctx.AND()) else "OR"
-            return BinaryExpression(
-                operator=op,
-                left=self._build_condition(ctx.search_condition(0)),
-                right=self._build_condition(ctx.search_condition(1)),
-                location=self._location(ctx),
-                original_sql=source_text,
-            )
-
-        # Handle predicate
-        pred = (
-            ctx.predicate()
-            if hasattr(ctx, "predicate") and ctx.predicate()
-            else None
-        )
-        if pred:
-            if pred.comparison_operator() and len(pred.expression()) >= 2:
-                op = self._source_text(pred.comparison_operator()).strip()
-                left_text = self._source_text(pred.expression(0)).strip()
-                right_text = self._source_text(pred.expression(1)).strip()
-                return ComparisonExpression(
-                    operator=op,
-                    left=self._parse_simple_operand(left_text),
-                    right=self._parse_simple_operand(right_text),
-                    source_text=source_text,
-                    location=self._location(pred),
-                    original_sql=source_text,
-                )
-
-            if pred.IS() and pred.expression():
-                null_part = self._source_text(pred.null_notnull()).strip().upper()
-                op = "IS NOT NULL" if "NOT" in null_part else "IS NULL"
-                left_text = self._source_text(pred.expression(0)).strip()
-                return ComparisonExpression(
-                    operator=op,
-                    left=self._parse_simple_operand(left_text),
-                    right=None,
-                    source_text=source_text,
-                    location=self._location(pred),
-                    original_sql=source_text,
-                )
-
-        # Regex fallback for comparison operators: <=, >=, <>, !=, =, <, >
-        comp_match = re.search(
-            r"^(.*?)\s*(<=|>=|<>|!=|=|<|>)\s*(.*)$",
-            source_text,
-        )
-        if comp_match:
-            left_text = comp_match.group(1).strip()
-            op = comp_match.group(2).strip()
-            right_text = comp_match.group(3).strip()
-            return ComparisonExpression(
-                operator=op,
-                left=self._parse_simple_operand(left_text),
-                right=self._parse_simple_operand(right_text),
-                source_text=source_text,
-                location=self._location(ctx),
-                original_sql=source_text,
-            )
-
-        return RawExpression(
-            source_text=source_text,
-            location=self._location(ctx),
-            original_sql=source_text,
         )
 
     @staticmethod

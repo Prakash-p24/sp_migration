@@ -16,7 +16,7 @@ def test_seed_data_counts():
     """Verify that expected rules and categories are defined."""
     assert len(DIALECTS) >= 2
     assert len(CATEGORIES) == 56
-    assert len(MAPPINGS) >= 453
+    assert len(MAPPINGS) == 453
 
 
 def test_categories_unique():
