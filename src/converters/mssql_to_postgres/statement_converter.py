@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressionConverter
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
+    SQLFragmentTranslationError,
     transpile_tsql_statement_to_postgres,
 )
 from src.ir.enums import SelectIntent, StatementKind
@@ -22,6 +23,8 @@ def build_variable_name_map(parameters, declarations) -> dict[str, str]:
 
 
 class MSSQLStatementConverter:
+    """Convert embedded DML while retaining IR for generator fallbacks."""
+
     def __init__(
         self,
         datatype_mappings: dict[str, str] | None = None,
@@ -31,14 +34,34 @@ class MSSQLStatementConverter:
         self.variable_names = variable_names or {}
 
     def convert(self, node: Statement) -> Statement:
-        """Convert known expressions recursively and retain statement ordering."""
+        """Translate supported SQL fragments and convert nested IR expressions."""
         converted = deepcopy(node)
         if isinstance(converted, UnsupportedStatement):
-            converted.metadata = {
-                **converted.metadata,
-                "conversion_status": "unsupported",
-            }
             converted.attributes = deepcopy(node.attributes)
+            source_sql = node.original_sql or node.attributes.get("source_sql")
+            if source_sql:
+                try:
+                    postgres_sql = transpile_tsql_statement_to_postgres(
+                        source_sql,
+                        variable_names=self.variable_names,
+                    )
+                except SQLFragmentTranslationError as exc:
+                    converted.metadata = {
+                        **converted.metadata,
+                        "conversion_status": "unsupported",
+                        "sqlglot_fallback_reason": str(exc),
+                    }
+                else:
+                    converted.metadata = {
+                        **converted.metadata,
+                        "conversion_status": "mapped_by_sqlglot",
+                        "postgres_sql": postgres_sql,
+                    }
+            else:
+                converted.metadata = {
+                    **converted.metadata,
+                    "conversion_status": "unsupported",
+                }
         else:
             converted.attributes = {
                 key: self._convert_attribute(value)
@@ -57,27 +80,53 @@ class MSSQLStatementConverter:
             StatementKind.INSERT,
             StatementKind.UPDATE,
             StatementKind.DELETE,
+            StatementKind.MERGE,
         } or not source.original_sql:
             return
 
         intent = source.intent or source.attributes.get("intent")
-        if statement_kind == StatementKind.SELECT:
-            if intent in {
-                SelectIntent.VARIABLE_ASSIGNMENT.value,
-                SelectIntent.INTO_TABLE.value,
-            } or any(
-                source.attributes.get(key)
-                for key in ("into", "top_percent", "top_with_ties")
-            ):
-                return
+        if (
+            statement_kind == StatementKind.SELECT
+            and intent == SelectIntent.VARIABLE_ASSIGNMENT.value
+        ):
+            # SQLGlot can parse this syntax, but its SELECT alias is not a
+            # PL/pgSQL assignment. Keep rendering that intent from the IR.
+            try:
+                transpile_tsql_statement_to_postgres(
+                    source.original_sql,
+                    statement_kind.value.lower(),
+                    self.variable_names,
+                    intent,
+                )
+            except SQLFragmentTranslationError as exc:
+                converted.metadata = {
+                    **converted.metadata,
+                    "sqlglot_fallback_reason": str(exc),
+                }
+            else:
+                converted.metadata = {
+                    **converted.metadata,
+                    "sqlglot_fallback_reason": "SELECT variable assignment is rendered from IR.",
+                }
+            return
 
-        converted.metadata = {
-            **converted.metadata,
-            "postgres_sql": transpile_tsql_statement_to_postgres(
+        try:
+            postgres_sql = transpile_tsql_statement_to_postgres(
                 source.original_sql,
                 statement_kind.value.lower(),
                 self.variable_names,
-            ),
+                intent,
+            )
+        except SQLFragmentTranslationError as exc:
+            converted.metadata = {
+                **converted.metadata,
+                "sqlglot_fallback_reason": str(exc),
+            }
+            return
+
+        converted.metadata = {
+            **converted.metadata,
+            "postgres_sql": postgres_sql,
         }
 
     def _convert_attribute(self, value):

@@ -143,6 +143,9 @@ class PostgreSQLGenerator(BaseGenerator):
 
     def _render_statement(self, statement: Statement, indent: int) -> list[str]:
         if isinstance(statement, UnsupportedStatement):
+            translated = statement.metadata.get("postgres_sql")
+            if translated is not None:
+                return self._format_sql_statement(translated, "    " * indent)
             rule = statement.parser_rule or statement.statement_type.value
             raise PostgreSQLGenerationError(
                 f"Cannot generate PostgreSQL for unsupported MSSQL syntax ({rule}) "
@@ -170,6 +173,9 @@ class PostgreSQLGenerator(BaseGenerator):
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.INSERT:
             sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
+            return self._format_sql_statement(sql, pad)
+        if kind == StatementKind.MERGE:
+            sql = self._render_dml(statement, lambda: self._render_merge_from_ir(attrs))
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.IF:
             condition = attrs.get("condition")
@@ -220,7 +226,7 @@ class PostgreSQLGenerator(BaseGenerator):
             return [pad + ("EXIT;" if kind == StatementKind.BREAK else "CONTINUE;")]
         if kind == StatementKind.TEMPORARY_OBJECT:
             return [pad + self._render_temp_object(str(attrs.get("source_sql", ""))) + ";"]
-        if kind in {StatementKind.CURSOR, StatementKind.DYNAMIC_SQL, StatementKind.GOTO, StatementKind.MERGE, StatementKind.OTHER, StatementKind.HANDLER}:
+        if kind in {StatementKind.CURSOR, StatementKind.DYNAMIC_SQL, StatementKind.GOTO, StatementKind.OTHER, StatementKind.HANDLER}:
             raise PostgreSQLGenerationError(
                 f"PostgreSQL rendering for {kind.value} has not been implemented."
             )
@@ -229,19 +235,22 @@ class PostgreSQLGenerator(BaseGenerator):
     def _render_select(self, statement: Statement) -> str:
         attrs = statement.attributes
         original_sql = statement.original_sql or ""
-        if re.search(r"\bOPTION\b", original_sql, re.IGNORECASE):
-            raise PostgreSQLGenerationError(
-                "SELECT query hints (OPTION) are not supported by PostgreSQL generation."
-            )
-        if attrs.get("top_percent") or attrs.get("top_with_ties"):
+        sqlglot_sql = statement.metadata.get("postgres_sql")
+        if sqlglot_sql is None and (
+            attrs.get("top_percent") or attrs.get("top_with_ties")
+        ):
             raise PostgreSQLGenerationError(
                 "TOP PERCENT and TOP WITH TIES need additional ordering semantics and are not yet generated."
             )
-        intent = statement.intent or attrs.get("intent")
-        if intent == SelectIntent.INTO_TABLE.value or attrs.get("into"):
+        if sqlglot_sql is None and re.search(
+            r"\b(OPTION|UNION|EXCEPT|INTERSECT|JOIN|APPLY|PIVOT|UNPIVOT)\b",
+            original_sql,
+            re.IGNORECASE,
+        ):
             raise PostgreSQLGenerationError(
-                "SELECT INTO table needs explicit PostgreSQL CREATE TABLE AS conversion."
+                "SQLGlot could not translate a SELECT feature that is not represented completely in the IR."
             )
+        intent = statement.intent or attrs.get("intent")
         if intent == SelectIntent.VARIABLE_ASSIGNMENT.value:
             sql = self._render_select_from_ir(statement, intent)
         else:
@@ -268,13 +277,18 @@ class PostgreSQLGenerator(BaseGenerator):
 
         if intent == SelectIntent.VARIABLE_ASSIGNMENT.value:
             assignments = [item for item in columns if item.get("kind") == "VARIABLE_ASSIGNMENT"]
-            if len(assignments) != 1:
-                raise PostgreSQLGenerationError("SELECT variable assignment needs one target.")
-            assignment = assignments[0]
+            if not assignments:
+                raise PostgreSQLGenerationError("SELECT variable assignment has no targets.")
             sql = "SELECT " + ("DISTINCT " if attrs.get("distinct") else "")
-            sql += self._fragment(str(assignment.get("expression") or ""))
-            target = self._target_variable(str(assignment["target"]).removeprefix("@"))
-            sql += f" INTO {target}"
+            sql += ", ".join(
+                self._fragment(str(item.get("expression") or ""))
+                for item in assignments
+            )
+            targets = ", ".join(
+                self._target_variable(str(item["target"]).removeprefix("@"))
+                for item in assignments
+            )
+            sql += f" INTO {targets}"
 
         from_clause = attrs.get("from")
         if from_clause:
@@ -305,6 +319,18 @@ class PostgreSQLGenerator(BaseGenerator):
                     "TOP count must be a numeric literal or a simple PL/pgSQL variable."
                 )
             sql += f"\n    {row_limit_keyword} {limit}"
+        if intent == SelectIntent.INTO_TABLE.value or attrs.get("into"):
+            into_target = str(attrs.get("into") or "").strip()
+            if not into_target:
+                raise PostgreSQLGenerationError("SELECT INTO IR has no target table.")
+            if into_target.startswith("#"):
+                table_name = into_target[1:]
+                target = self._quote(table_name)
+                prefix = "CREATE TEMP TABLE"
+            else:
+                target = self._render_table(into_target)
+                prefix = "CREATE TABLE"
+            sql = f"{prefix} {target} AS\n{sql}"
         return sql
 
     @staticmethod
@@ -316,7 +342,29 @@ class PostgreSQLGenerator(BaseGenerator):
         postgres_sql = statement.metadata.get("postgres_sql")
         if postgres_sql is not None:
             return postgres_sql
+        self._ensure_ir_fallback_safe(statement)
         return fallback()
+
+    def _ensure_ir_fallback_safe(self, statement: Statement) -> None:
+        """Reject source clauses the current IR renderer would otherwise omit."""
+        source_sql = statement.original_sql or ""
+        if statement.statement_type == StatementKind.MERGE:
+            reason = statement.metadata.get("sqlglot_fallback_reason")
+            detail = f" SQLGlot reason: {reason}" if reason else ""
+            raise PostgreSQLGenerationError(
+                "The IR renderer cannot safely translate this MERGE statement." + detail
+            )
+        unsupported = {
+            StatementKind.UPDATE: r"\b(OUTPUT|FROM|OPTION)\b",
+            StatementKind.DELETE: r"\b(OUTPUT|JOIN|TOP|OPTION)\b",
+            StatementKind.INSERT: r"\b(OUTPUT|EXEC|OPTION)\b",
+        }.get(statement.statement_type)
+        if unsupported and re.search(unsupported, source_sql, re.IGNORECASE | re.DOTALL):
+            reason = statement.metadata.get("sqlglot_fallback_reason")
+            detail = f" SQLGlot reason: {reason}" if reason else ""
+            raise PostgreSQLGenerationError(
+                f"The IR renderer cannot safely translate this {statement.statement_type.value} statement.{detail}"
+            )
 
     def _render_update_from_ir(self, attrs: dict) -> str:
         table = self._render_table(attrs.get("table"))
@@ -350,6 +398,12 @@ class PostgreSQLGenerator(BaseGenerator):
             f"{(' ' + columns_sql) if columns_sql else ''} {self._fragment(str(values))}"
         )
 
+    @staticmethod
+    def _render_merge_from_ir(attrs: dict) -> str:
+        raise PostgreSQLGenerationError(
+            "SQLGlot could not translate MERGE and no IR-based MERGE renderer is available."
+        )
+
     def _allocate_result_cursors(self, node: Procedure) -> list[str]:
         used = {parameter.name.lower() for parameter in node.parameters}
         used.update(
@@ -362,7 +416,7 @@ class PostgreSQLGenerator(BaseGenerator):
             if statement.statement_type == StatementKind.SELECT and (
                 statement.intent or statement.attributes.get("intent")
             ) == SelectIntent.RESULT_SET.value:
-                name = f"_migration_result_{index}"
+                name = f"p_migration_result_{index}"
                 while name.lower() in used:
                     name += "_"
                 used.add(name.lower())
