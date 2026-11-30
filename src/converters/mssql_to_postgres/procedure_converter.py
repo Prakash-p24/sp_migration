@@ -244,7 +244,10 @@ class MSSQLProcedureConverter:
     def _unsupported_warnings(cls, statements: list[Statement]) -> list[dict[str, str]]:
         warnings = []
         for statement in statements:
-            if isinstance(statement, UnsupportedStatement):
+            if (
+                isinstance(statement, UnsupportedStatement)
+                and statement.metadata.get("postgres_sql") is None
+            ):
                 warnings.append({
                     "code": "STATEMENT_NOT_MAPPED",
                     "statement_type": statement.statement_type.value,
@@ -262,7 +265,8 @@ class MSSQLProcedureConverter:
     def _raw_expression_warnings(cls, statements: list[Statement]) -> list[dict[str, str]]:
         warnings = []
         for statement in statements:
-            warnings.extend(cls._find_raw_expressions(statement.attributes))
+            if statement.metadata.get("postgres_sql") is None:
+                warnings.extend(cls._find_raw_expressions(statement.attributes))
             warnings.extend(cls._raw_expression_warnings(statement.body))
             warnings.extend(cls._raw_expression_warnings(statement.else_body))
             warnings.extend(
