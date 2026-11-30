@@ -609,6 +609,9 @@ class PostgreSQLGenerator(BaseGenerator):
             yield from self._walk_statements(statement.attributes.get("catch_body", []))
 
     def _render_column(self, column, include_alias: bool = True) -> str:
+        if not isinstance(column, dict):
+            return self._fragment(str(column))
+
         kind = column.get("kind")
         if kind == "COLUMN":
             name = self._quote(column.get("name", ""))
@@ -622,37 +625,21 @@ class PostgreSQLGenerator(BaseGenerator):
         if kind == "EXPRESSION":
             expr_str = self._fragment(str(column.get("source_text", "")))
             if include_alias and column.get("alias"):
-                expr_str += " AS " + self._quote(column["alias"])
-            return expr_str
-        if kind == "CASE":
-            case_sql = self._render_case(column)
-            if include_alias and column.get("alias"):
-                case_sql += " AS " + self._quote(column["alias"])
-            return case_sql
-        return self._fragment(str(column))
-        kind = column.get("kind")
-        if kind == "COLUMN":
-            name = self._quote(column.get("name", ""))
-            if column.get("table"):
-                name = self._identifier_path(column["table"]) + "." + name
-            if column.get("alias"):
-                name += " AS " + self._quote(column["alias"])
-            return name
-        if kind == "VARIABLE_ASSIGNMENT":
-            return self._fragment(str(column.get("expression") or ""))
-        if kind == "EXPRESSION":
-            expr_str = self._fragment(str(column.get("source_text", "")))
-            if column.get("alias"):
                 expr_str += " AS " + self._quote(column["alias"])
             return expr_str
         if kind == "CASE":
             case_sql = self._render_expression(column)
-            if column.get("alias"):
+            if include_alias and column.get("alias"):
                 case_sql += " AS " + self._quote(column["alias"])
             return case_sql
-        if kind == "STAR":
+        if kind == "STAR" or column.get("name") == "*":
             return "*"
-        raise PostgreSQLGenerationError(f"Unsupported SELECT column node: {kind!r}.")
+        if "source_text" in column:
+            expr_str = self._fragment(str(column["source_text"]))
+            if include_alias and column.get("alias"):
+                expr_str += " AS " + self._quote(column["alias"])
+            return expr_str
+        return self._fragment(str(column))
 
     def _render_table(self, table) -> str:
         if isinstance(table, dict):
