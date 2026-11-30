@@ -63,16 +63,24 @@ class MSSQLStatementConverter:
                     "conversion_status": "unsupported",
                 }
         else:
-            converted.attributes = {
-                key: self._convert_attribute(value)
-                for key, value in node.attributes.items()
-            }
-            self._translate_embedded_sql(node, converted)
+            translated = self._translate_embedded_sql(node, converted)
+            if translated:
+                # SQLGlot's complete statement is authoritative on this path.
+                # Keep source attributes for IR structure/intention, but don't
+                # run a second syntax rewrite over expressions SQLGlot handled.
+                converted.attributes = deepcopy(node.attributes)
+            else:
+                # SQLGlot failed or this is procedural IR, so prepare the
+                # structured expressions for the Python generator fallback.
+                converted.attributes = {
+                    key: self._convert_attribute(value)
+                    for key, value in node.attributes.items()
+                }
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
 
-    def _translate_embedded_sql(self, source: Statement, converted: Statement) -> None:
+    def _translate_embedded_sql(self, source: Statement, converted: Statement) -> bool:
         """Translate a DML statement fragment, never the enclosing procedure."""
         statement_kind = source.statement_type
         if statement_kind not in {
@@ -82,52 +90,35 @@ class MSSQLStatementConverter:
             StatementKind.DELETE,
             StatementKind.MERGE,
         } or not source.original_sql:
-            return
+            return False
 
         intent = source.intent or source.attributes.get("intent")
         if (
             statement_kind == StatementKind.SELECT
             and intent == SelectIntent.VARIABLE_ASSIGNMENT.value
         ):
-            # SQLGlot can parse this syntax, but its SELECT alias is not a
-            # PL/pgSQL assignment. Keep rendering that intent from the IR.
-            try:
-                transpile_tsql_statement_to_postgres(
-                    source.original_sql,
-                    statement_kind.value.lower(),
-                    self.variable_names,
-                    intent,
-                )
-            except SQLFragmentTranslationError as exc:
-                converted.metadata = {
-                    **converted.metadata,
-                    "sqlglot_fallback_reason": str(exc),
-                }
-            else:
-                converted.metadata = {
-                    **converted.metadata,
-                    "sqlglot_fallback_reason": "SELECT variable assignment is rendered from IR.",
-                }
-            return
+            # T-SQL SELECT assignment has procedure semantics; IR and the
+            # PostgreSQL generator render its targets and SELECT expression.
+            return False
 
         try:
             postgres_sql = transpile_tsql_statement_to_postgres(
                 source.original_sql,
                 statement_kind.value.lower(),
-                self.variable_names,
-                intent,
+                variable_names=self.variable_names,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {
                 **converted.metadata,
                 "sqlglot_fallback_reason": str(exc),
             }
-            return
+            return False
 
         converted.metadata = {
             **converted.metadata,
             "postgres_sql": postgres_sql,
         }
+        return True
 
     def _convert_attribute(self, value):
         if isinstance(value, Statement):

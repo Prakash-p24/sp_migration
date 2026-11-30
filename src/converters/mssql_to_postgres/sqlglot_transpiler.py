@@ -1,131 +1,178 @@
-"""Translate individual embedded T-SQL statements with SQLGlot."""
+"""Translate one embedded T-SQL statement to PostgreSQL with SQLGlot."""
 
 from __future__ import annotations
+
+import re
 
 
 class SQLFragmentTranslationError(ValueError):
     """Raised when SQLGlot cannot safely translate a SQL fragment."""
 
 
+_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
 def transpile_tsql_statement_to_postgres(
     sql: str,
     statement_kind: str | None = None,
     variable_names: dict[str, str] | None = None,
-    statement_intent: str | None = None,
 ) -> str:
-    """Parse one T-SQL statement and render PostgreSQL syntax.
+    """Transpile a complete embedded statement, never a procedure body.
 
-    Stored procedure structure is intentionally handled by our IR/generator;
-    SQLGlot is only used for embedded DML statement fragments.
+    ``statement_kind`` is omitted only for an IR node ANTLR could not classify.
+    Such nodes retain the prior guard that only SQLGlot DDL/DML expressions are
+    emitted as statements.
     """
     try:
         import sqlglot
-        from sqlglot import exp
         from sqlglot.errors import ErrorLevel
     except ImportError as exc:  # pragma: no cover - dependency/configuration failure
         raise SQLFragmentTranslationError(
             "SQLGlot is required to translate T-SQL query fragments. Install project dependencies."
         ) from exc
 
-    # Parse a list so a fragment containing multiple statements is never
-    # silently truncated to its first statement.
+    if statement_kind is None:
+        _ensure_generic_statement_is_dml(sql)
+
+    sql_with_variables = _map_declared_variables(sql, variable_names or {})
     try:
-        parsed_statements = [item for item in sqlglot.parse(sql, read="tsql") if item is not None]
+        statements = sqlglot.transpile(
+            sql_with_variables,
+            read="tsql",
+            write="postgres",
+            unsupported_level=ErrorLevel.RAISE,
+        )
     except Exception as exc:
-        raise SQLFragmentTranslationError(f"SQLGlot could not parse the T-SQL statement: {exc}") from exc
-    if len(parsed_statements) != 1:
-        raise SQLFragmentTranslationError("Expected exactly one embedded SQL statement.")
-    parsed = parsed_statements[0]
-
-    expected_types = {
-        "select": exp.Query,
-        "insert": exp.Insert,
-        "update": exp.Update,
-        "delete": exp.Delete,
-        "merge": exp.Merge,
-    }
-    expected_type = expected_types.get(statement_kind.lower()) if statement_kind else None
-    if statement_kind and expected_type is None:
         raise SQLFragmentTranslationError(
-            f"SQLGlot translation is not enabled for {statement_kind!r} statements."
-        )
-    if expected_type is not None and not isinstance(parsed, expected_type):
-        raise SQLFragmentTranslationError(
-            f"Expected a {statement_kind.upper()} statement, but SQLGlot parsed "
-            f"{type(parsed).__name__}."
-        )
+            f"SQLGlot could not translate the T-SQL statement: {exc}"
+        ) from exc
 
-    # A general SQL clause can be handed to this path only when it is a single
-    # statement that does not return rows. SELECT and DML RETURNING need
-    # procedure-level handling (cursor/INTO), so never emit them as bare SQL.
-    if statement_kind is None and not isinstance(parsed, (exp.DDL, exp.DML)):
+    if len(statements) != 1 or not statements[0].strip():
+        raise SQLFragmentTranslationError(
+            "Expected exactly one embedded SQL statement."
+        )
+    postgres_sql = statements[0].strip().rstrip(";").rstrip()
+    if statement_kind and statement_kind.lower() in {"insert", "update", "delete", "merge"}:
+        _ensure_no_unhandled_returning(postgres_sql)
+    return postgres_sql
+
+
+def _ensure_generic_statement_is_dml(sql: str) -> None:
+    """Keep unmapped IR nodes from emitting SQLGlot's pass-through commands."""
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        expressions = [item for item in sqlglot.parse(sql, read="tsql") if item is not None]
+    except Exception as exc:
+        raise SQLFragmentTranslationError(
+            f"SQLGlot could not parse the T-SQL statement: {exc}"
+        ) from exc
+
+    if len(expressions) != 1 or not isinstance(expressions[0], (exp.DDL, exp.DML)):
         raise SQLFragmentTranslationError(
             "SQLGlot did not identify this as a translatable DDL or DML statement."
         )
-    if parsed.args.get("returning"):
+    if expressions[0].args.get("returning"):
         raise SQLFragmentTranslationError(
             "A statement with RETURNING needs explicit procedure-level handling."
         )
 
-    if (
-        statement_kind is not None
-        and statement_kind.lower() == "select"
-        and statement_intent == "INTO_TABLE"
-        and not (isinstance(parsed, exp.Select) and parsed.args.get("into"))
-    ):
+
+def _ensure_no_unhandled_returning(postgres_sql: str) -> None:
+    """PL/pgSQL needs an INTO target for DML that returns rows."""
+    try:
+        import sqlglot
+
+        expression = sqlglot.parse_one(postgres_sql, read="postgres")
+    except Exception as exc:
         raise SQLFragmentTranslationError(
-            "SQLGlot did not preserve the SELECT INTO table target."
+            f"SQLGlot could not check the translated DML statement: {exc}"
+        ) from exc
+    if expression and expression.args.get("returning"):
+        raise SQLFragmentTranslationError(
+            "A statement with RETURNING needs explicit procedure-level handling."
         )
-    if (
-        statement_kind is not None
-        and statement_kind.lower() == "select"
-        and statement_intent == "INTO_TABLE"
-    ):
-        into = parsed.args["into"]
-        target_table = into.find(exp.Table)
-        if target_table and target_table.name.startswith("#"):
-            target_table.set("this", exp.to_identifier(target_table.name[1:]))
-            into.set("temporary", True)
 
-    variable_names = {
-        (name[1:] if name.startswith("@") else name).casefold(): target
-        for name, target in (variable_names or {}).items()
+
+def _map_declared_variables(sql: str, variable_names: dict[str, str]) -> str:
+    """Replace only declared T-SQL variables, leaving strings/comments intact."""
+    names = {
+        (source[1:] if source.startswith("@") else source).casefold(): target
+        for source, target in variable_names.items()
     }
+    result: list[str] = []
+    index = 0
+    while index < len(sql):
+        if sql.startswith("--", index):
+            end = sql.find("\n", index + 2)
+            end = len(sql) if end < 0 else end
+            result.append(sql[index:end])
+            index = end
+            continue
 
-    def map_variables(expression):
-        if isinstance(expression, exp.SessionParameter):
+        if sql.startswith("/*", index):
+            end = _block_comment_end(sql, index)
+            result.append(sql[index:end])
+            index = end
+            continue
+
+        char = sql[index]
+        if char in "'\"[":
+            end = _quoted_end(sql, index, "]" if char == "[" else char)
+            result.append(sql[index:end])
+            index = end
+            continue
+
+        if sql.startswith("@@", index):
             raise SQLFragmentTranslationError(
-                f"SQL Server system variable {expression.sql(dialect='tsql')} "
-                "has no PostgreSQL procedure-variable mapping."
+                "SQL Server system variables need explicit PostgreSQL handling."
             )
-        if not isinstance(expression, exp.Parameter):
-            return expression
 
-        source_name = expression.this.name
-        source_name = source_name.removeprefix("@")
-        target_name = variable_names.get(source_name.casefold())
-        if target_name is None:
-            raise SQLFragmentTranslationError(
-                f"SQL Server variable @{source_name} is not declared "
-                "as a procedure parameter or local variable in the IR."
-            )
-        return exp.column(target_name)
+        if char == "@":
+            match = _VARIABLE_NAME.match(sql, index + 1)
+            if match:
+                source_name = match.group(0)
+                target_name = names.get(source_name.casefold())
+                if target_name is None:
+                    raise SQLFragmentTranslationError(
+                        f"SQL Server variable @{source_name} is not declared "
+                        "as a procedure parameter or local variable in the IR."
+                    )
+                result.append(target_name)
+                index = match.end()
+                continue
 
-    try:
-        parsed = parsed.transform(map_variables)
-    except SQLFragmentTranslationError:
-        raise
-    except Exception as exc:
-        raise SQLFragmentTranslationError(
-            f"SQLGlot could not map procedure variables: {exc}"
-        ) from exc
+        result.append(char)
+        index += 1
 
-    try:
-        return parsed.sql(
-            dialect="postgres",
-            unsupported_level=ErrorLevel.RAISE,
-        ).rstrip().rstrip(";")
-    except Exception as exc:
-        raise SQLFragmentTranslationError(
-            f"SQLGlot could not generate PostgreSQL for the statement: {exc}"
-        ) from exc
+    return "".join(result)
+
+
+def _quoted_end(sql: str, start: int, closing: str) -> int:
+    """Return the position after a quoted string or identifier."""
+    index = start + 1
+    while index < len(sql):
+        if sql[index] == closing:
+            if index + 1 < len(sql) and sql[index + 1] == closing:
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    return len(sql)
+
+
+def _block_comment_end(sql: str, start: int) -> int:
+    """Consume a possibly nested T-SQL block comment."""
+    depth = 1
+    index = start + 2
+    while index < len(sql) and depth:
+        if sql.startswith("/*", index):
+            depth += 1
+            index += 2
+        elif sql.startswith("*/", index):
+            depth -= 1
+            index += 2
+        else:
+            index += 1
+    return index

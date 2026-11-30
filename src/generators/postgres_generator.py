@@ -38,7 +38,6 @@ class PostgreSQLGenerator(BaseGenerator):
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
                 "STATEMENT_NOT_MAPPED",
-                "EXPRESSION_REQUIRES_REVIEW",
             }
         ]
         if blocking_warnings:
