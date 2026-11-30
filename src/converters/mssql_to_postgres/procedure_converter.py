@@ -5,7 +5,10 @@ from dataclasses import fields, is_dataclass
 import re
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
-from src.converters.mssql_to_postgres.statement_converter import MSSQLStatementConverter
+from src.converters.mssql_to_postgres.statement_converter import (
+    MSSQLStatementConverter,
+    build_variable_name_map,
+)
 from src.database.metadata_reader import load_data_type_mappings, load_syntax_mappings
 from src.ir.procedure import Procedure
 from src.ir.statements import Statement, UnsupportedStatement
@@ -36,7 +39,10 @@ class MSSQLProcedureConverter:
 
         converted = deepcopy(node)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
-        statement_converter = MSSQLStatementConverter(datatype_mappings)
+        statement_converter = MSSQLStatementConverter(
+            datatype_mappings,
+            build_variable_name_map(converted.parameters, converted.declarations),
+        )
         warnings: list[dict[str, str]] = []
         typed_nodes = [
             *converted.parameters,

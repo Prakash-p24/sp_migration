@@ -3,6 +3,7 @@
 import re
 from collections.abc import Iterable
 
+from src.converters.mssql_to_postgres.statement_converter import build_variable_name_map
 from src.generators.base_generator import BaseGenerator
 from src.ir.enums import SelectIntent, StatementKind
 from src.ir.procedure import (
@@ -64,6 +65,7 @@ class PostgreSQLGenerator(BaseGenerator):
                     },
                 )
             )
+        self._variable_names = build_variable_name_map(node.parameters, node.declarations)
         self._result_cursors = iter(result_cursors)
 
         parameters = [self._render_parameter(item) for item in node.parameters]
@@ -159,33 +161,16 @@ class PostgreSQLGenerator(BaseGenerator):
             return []
         if kind == StatementKind.SELECT:
             sql = self._render_select(statement)
-            return [pad + sql.replace("\n", "\n" + pad) + ";"]
+            return self._format_sql_statement(sql, pad)
         if kind == StatementKind.UPDATE:
-            table = self._render_table(attrs.get("table"))
-            assignments = attrs.get("set", {})
-            if not assignments:
-                raise PostgreSQLGenerationError("UPDATE IR has no SET assignments.")
-            set_clause = ", ".join(
-                f"{self._identifier_path(key)} = {self._fragment(str(value))}"
-                for key, value in assignments.items()
-            )
-            sql = f"UPDATE {table} SET {set_clause}"
-            if attrs.get("where"):
-                sql += f" WHERE {self._fragment(str(attrs['where']))}"
-            return [pad + sql + ";"]
+            sql = self._render_dml(statement, lambda: self._render_update_from_ir(attrs))
+            return self._format_sql_statement(sql, pad)
         if kind == StatementKind.DELETE:
-            sql = f"DELETE FROM {self._render_table(attrs.get('table'))}"
-            if attrs.get("where"):
-                sql += f" WHERE {self._fragment(str(attrs['where']))}"
-            return [pad + sql + ";"]
+            sql = self._render_dml(statement, lambda: self._render_delete_from_ir(attrs))
+            return self._format_sql_statement(sql, pad)
         if kind == StatementKind.INSERT:
-            table = self._render_table(attrs.get("table"))
-            columns = attrs.get("columns")
-            values = attrs.get("values_or_query")
-            if not values:
-                raise PostgreSQLGenerationError("INSERT IR is missing values or a query.")
-            columns_sql = self._render_insert_columns(str(columns)) if columns else ""
-            return [pad + f"INSERT INTO {table}{(' ' + columns_sql) if columns_sql else ''} {self._fragment(str(values))};"]
+            sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
+            return self._format_sql_statement(sql, pad)
         if kind == StatementKind.IF:
             condition = attrs.get("condition")
             if not condition:
@@ -219,7 +204,8 @@ class PostgreSQLGenerator(BaseGenerator):
             match = re.fullmatch(r"SET\s+(@?[\w$]+)\s*=\s*(.+)", sql, re.IGNORECASE | re.DOTALL)
             if not match:
                 raise PostgreSQLGenerationError(f"Cannot translate SET statement: {sql}")
-            return [pad + f"{self._quote(match.group(1).lstrip('@'))} := {self._fragment(match.group(2))};"]
+            target = self._target_variable(match.group(1).removeprefix("@"))
+            return [pad + f"{target} := {self._fragment(match.group(2))};"]
         if kind == StatementKind.CALL:
             return [pad + self._render_call(str(attrs.get("source_sql", ""))) + ";"]
         if kind == StatementKind.TRANSACTION:
@@ -243,21 +229,43 @@ class PostgreSQLGenerator(BaseGenerator):
     def _render_select(self, statement: Statement) -> str:
         attrs = statement.attributes
         original_sql = statement.original_sql or ""
-        if re.search(r"\b(UNION|EXCEPT|INTERSECT|OPTION)\b", original_sql, re.IGNORECASE):
+        if re.search(r"\bOPTION\b", original_sql, re.IGNORECASE):
             raise PostgreSQLGenerationError(
-                "SELECT contains MSSQL clauses not represented in the converted IR."
+                "SELECT query hints (OPTION) are not supported by PostgreSQL generation."
             )
         if attrs.get("top_percent") or attrs.get("top_with_ties"):
             raise PostgreSQLGenerationError(
                 "TOP PERCENT and TOP WITH TIES need additional ordering semantics and are not yet generated."
             )
+        intent = statement.intent or attrs.get("intent")
+        if intent == SelectIntent.INTO_TABLE.value or attrs.get("into"):
+            raise PostgreSQLGenerationError(
+                "SELECT INTO table needs explicit PostgreSQL CREATE TABLE AS conversion."
+            )
+        if intent == SelectIntent.VARIABLE_ASSIGNMENT.value:
+            sql = self._render_select_from_ir(statement, intent)
+        else:
+            sql = self._render_dml(
+                statement,
+                lambda: self._render_select_from_ir(statement, intent),
+            )
+
+        if intent == SelectIntent.RESULT_SET.value:
+            try:
+                cursor_name = next(self._result_cursors)
+            except StopIteration as exc:
+                raise PostgreSQLGenerationError("No result cursor was allocated for SELECT.") from exc
+            sql = f"OPEN {self._quote(cursor_name)} FOR\n    {sql}"
+        return sql
+
+    def _render_select_from_ir(self, statement: Statement, intent: str | None) -> str:
+        attrs = statement.attributes
         columns = attrs.get("columns", [])
         if not columns:
             raise PostgreSQLGenerationError("SELECT IR has no columns.")
         rendered_columns = ", ".join(self._render_column(item) for item in columns)
         sql = "SELECT " + ("DISTINCT " if attrs.get("distinct") else "") + rendered_columns
 
-        intent = statement.intent or attrs.get("intent")
         if intent == SelectIntent.VARIABLE_ASSIGNMENT.value:
             assignments = [item for item in columns if item.get("kind") == "VARIABLE_ASSIGNMENT"]
             if len(assignments) != 1:
@@ -265,17 +273,8 @@ class PostgreSQLGenerator(BaseGenerator):
             assignment = assignments[0]
             sql = "SELECT " + ("DISTINCT " if attrs.get("distinct") else "")
             sql += self._fragment(str(assignment.get("expression") or ""))
-            sql += f" INTO {self._quote(str(assignment['target']))}"
-        elif intent == SelectIntent.INTO_TABLE.value or attrs.get("into"):
-            raise PostgreSQLGenerationError(
-                "SELECT INTO table needs explicit PostgreSQL CREATE TABLE AS conversion."
-            )
-        elif intent == SelectIntent.RESULT_SET.value:
-            try:
-                cursor_name = next(self._result_cursors)
-            except StopIteration as exc:
-                raise PostgreSQLGenerationError("No result cursor was allocated for SELECT.") from exc
-            sql = f"OPEN {self._quote(cursor_name)} FOR\n    {sql}"
+            target = self._target_variable(str(assignment["target"]).removeprefix("@"))
+            sql += f" INTO {target}"
 
         from_clause = attrs.get("from")
         if from_clause:
@@ -308,6 +307,49 @@ class PostgreSQLGenerator(BaseGenerator):
             sql += f"\n    {row_limit_keyword} {limit}"
         return sql
 
+    @staticmethod
+    def _format_sql_statement(sql: str, pad: str) -> list[str]:
+        return [pad + sql.replace("\n", "\n" + pad).rstrip().rstrip(";") + ";"]
+
+    def _render_dml(self, statement: Statement, fallback) -> str:
+        """Use the converted SQL fragment when present, otherwise render the IR."""
+        postgres_sql = statement.metadata.get("postgres_sql")
+        if postgres_sql is not None:
+            return postgres_sql
+        return fallback()
+
+    def _render_update_from_ir(self, attrs: dict) -> str:
+        table = self._render_table(attrs.get("table"))
+        assignments = attrs.get("set", {})
+        if not assignments:
+            raise PostgreSQLGenerationError("UPDATE IR has no SET assignments.")
+        set_clause = ", ".join(
+            f"{self._identifier_path(key)} = {self._fragment(str(value))}"
+            for key, value in assignments.items()
+        )
+        sql = f"UPDATE {table} SET {set_clause}"
+        if attrs.get("where"):
+            sql += f" WHERE {self._fragment(str(attrs['where']))}"
+        return sql
+
+    def _render_delete_from_ir(self, attrs: dict) -> str:
+        sql = f"DELETE FROM {self._render_table(attrs.get('table'))}"
+        if attrs.get("where"):
+            sql += f" WHERE {self._fragment(str(attrs['where']))}"
+        return sql
+
+    def _render_insert_from_ir(self, attrs: dict) -> str:
+        table = self._render_table(attrs.get("table"))
+        columns = attrs.get("columns")
+        values = attrs.get("values_or_query")
+        if not values:
+            raise PostgreSQLGenerationError("INSERT IR is missing values or a query.")
+        columns_sql = self._render_insert_columns(str(columns)) if columns else ""
+        return (
+            f"INSERT INTO {table}"
+            f"{(' ' + columns_sql) if columns_sql else ''} {self._fragment(str(values))}"
+        )
+
     def _allocate_result_cursors(self, node: Procedure) -> list[str]:
         used = {parameter.name.lower() for parameter in node.parameters}
         used.update(
@@ -332,7 +374,6 @@ class PostgreSQLGenerator(BaseGenerator):
             yield statement
             yield from self._walk_statements(statement.body)
             yield from self._walk_statements(statement.else_body)
-            yield from self._walk_statements(statement.attributes.get("catch_body", []))
             yield from self._walk_statements(statement.attributes.get("catch_body", []))
 
     def _render_column(self, column) -> str:
@@ -409,14 +450,27 @@ class PostgreSQLGenerator(BaseGenerator):
         return sql.rstrip(";")
 
     def _fragment(self, sql: str) -> str:
-        """Translate MSSQL variable and bracketed identifier syntax in fragments."""
+        """Map bracketed identifiers and declared MSSQL variables in fragments."""
         pieces = re.split(r"('(?:''|[^'])*')", sql)
         for index in range(0, len(pieces), 2):
             part = pieces[index]
             part = re.sub(r"\[([^\]]+)\]", lambda m: self._quote(m.group(1)), part)
-            part = re.sub(r"@([A-Za-z_][\w$]*)", lambda m: self._quote(m.group(1)), part)
+            part = re.sub(
+                r"@([A-Za-z_][\w$]*)",
+                lambda match: self._target_variable(match.group(1)),
+                part,
+            )
             pieces[index] = part
         return "".join(pieces).strip()
+
+    def _target_variable(self, source_name: str) -> str:
+        target_name = self._variable_names.get(source_name.casefold())
+        if target_name is None:
+            raise PostgreSQLGenerationError(
+                f"MSSQL variable @{source_name} is not declared as a procedure "
+                "parameter or local variable in the IR."
+            )
+        return target_name
 
     @staticmethod
     def _quote(identifier: str) -> str:
