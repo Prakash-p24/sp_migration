@@ -22,6 +22,7 @@ class StatementKind(StrEnum):
     BREAK = "BREAK"
     CONTINUE = "CONTINUE"
     GOTO = "GOTO"
+    PRINT = "PRINT"
     TEMPORARY_OBJECT = "TEMPORARY_OBJECT"
     DECLARE = "DECLARE"
     BLOCK = "BLOCK"

@@ -15,13 +15,17 @@ class MigrationRequest(BaseModel):
     )
 
 
-class MigrationResponse(BaseModel):
-    """Successful PostgreSQL procedure generation response."""
+class MigrationData(BaseModel):
+    """Data payload containing conversion results."""
 
     source: str
     target: str
-    status: Literal["completed"]
-    message: str
-    procedures: list[str]
     converted_code: str
-    ir: dict[str, Any]
+
+
+class MigrationResponse(BaseModel):
+    """Successful PostgreSQL procedure generation response."""
+
+    status_code: int = 200
+    message: str = "Stored procedure converted successfully."
+    data: MigrationData
