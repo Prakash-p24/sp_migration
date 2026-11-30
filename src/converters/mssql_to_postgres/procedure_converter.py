@@ -42,7 +42,7 @@ class MSSQLProcedureConverter:
             *converted.parameters,
             *(item for item in converted.declarations if hasattr(item, "data_type")),
         ]
-        if typed_nodes and not datatype_mappings and not datatype_converter.mappings:
+        if typed_nodes and not datatype_mappings:
             warnings.append({"code": "NO_DATA_TYPE_MAPPINGS_FOUND"})
 
         for parameter in converted.parameters:

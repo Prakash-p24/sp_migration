@@ -60,12 +60,6 @@ def to_dict(value: Any) -> Any:
                 if item_value:
                     result["else_statements"] = to_dict(item_value)
                 continue
-            if item.name in ("else_clause", "else_expression"):
-                if item_value is not None:
-                    result["else"] = to_dict(item_value)
-                continue
-            if item.name == "source_text" and not item_value:
-                continue
             if item.name in {"location", "original_sql", "metadata"}:
                 if item.name == "location" and item_value is not None:
                     result["source_location"] = to_dict(item_value)

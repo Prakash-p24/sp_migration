@@ -2,52 +2,13 @@
 
 import re
 
-DEFAULT_DATA_TYPE_MAPPINGS = {
-    "INT": "INTEGER",
-    "INTEGER": "INTEGER",
-    "BIGINT": "BIGINT",
-    "SMALLINT": "SMALLINT",
-    "TINYINT": "SMALLINT",
-    "BIT": "BOOLEAN",
-    "DECIMAL": "NUMERIC",
-    "NUMERIC": "NUMERIC",
-    "FLOAT": "DOUBLE PRECISION",
-    "REAL": "REAL",
-    "MONEY": "NUMERIC(19,4)",
-    "SMALLMONEY": "NUMERIC(10,4)",
-    "VARCHAR": "VARCHAR",
-    "NVARCHAR": "VARCHAR",
-    "CHAR": "CHAR",
-    "NCHAR": "CHAR",
-    "TEXT": "TEXT",
-    "NTEXT": "TEXT",
-    "DATE": "DATE",
-    "TIME": "TIME",
-    "DATETIME": "TIMESTAMP",
-    "DATETIME2": "TIMESTAMP",
-    "SMALLDATETIME": "TIMESTAMP",
-    "DATETIMEOFFSET": "TIMESTAMP WITH TIME ZONE",
-    "BINARY": "BYTEA",
-    "VARBINARY": "BYTEA",
-    "IMAGE": "BYTEA",
-    "UNIQUEIDENTIFIER": "UUID",
-    "XML": "XML",
-    "SQL_VARIANT": "TEXT",
-    "VARCHAR(MAX)": "TEXT",
-    "NVARCHAR(MAX)": "TEXT",
-    "VARBINARY(MAX)": "BYTEA",
-    "TIMESTAMP": "BYTEA",
-    "GEOGRAPHY": "GEOGRAPHY",
-    "GEOMETRY": "GEOMETRY",
-}
-
 
 class MSSQLDataTypeConverter:
     def __init__(self, mappings: dict[str, str] | None = None):
-        self.mappings = dict(DEFAULT_DATA_TYPE_MAPPINGS)
-        if mappings:
-            for source, target in mappings.items():
-                self.mappings[" ".join(source.strip().upper().split())] = target.strip()
+        self.mappings = {
+            " ".join(source.strip().upper().split()): target.strip()
+            for source, target in (mappings or {}).items()
+        }
         self.applied_mappings: list[dict[str, str]] = []
 
     def convert(self, data_type: str) -> str:
