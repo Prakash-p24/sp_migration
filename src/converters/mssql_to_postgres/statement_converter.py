@@ -1,5 +1,6 @@
 """Convert common statement nodes into PostgreSQL-target IR nodes."""
 
+import re
 from copy import deepcopy
 
 from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressionConverter
@@ -12,13 +13,23 @@ from src.ir.statements import Statement, UnsupportedStatement
 
 
 def build_variable_name_map(parameters, declarations) -> dict[str, str]:
-    """Map declared MSSQL variable names to their PostgreSQL IR identifiers."""
+    """Map MSSQL variables to prefixed PostgreSQL identifiers."""
     result = {}
+    used_names = set()
     for item in [*parameters, *declarations]:
+        if getattr(item, "metadata", {}).get("generated_by") == "postgres_generator":
+            continue
         name = getattr(item, "name", "")
         source_name = name[1:] if name.startswith("@") else name
         if source_name:
-            result[source_name.casefold()] = source_name.lower()
+            target_name = f"p_{source_name.lower()}"
+            base_name = target_name
+            suffix = 2
+            while target_name in used_names:
+                target_name = f"{base_name}_{suffix}"
+                suffix += 1
+            used_names.add(target_name)
+            result[source_name.casefold()] = target_name
     return result
 
 
@@ -29,9 +40,13 @@ class MSSQLStatementConverter:
         self,
         datatype_mappings: dict[str, str] | None = None,
         variable_names: dict[str, str] | None = None,
+        syntax_mappings: dict[str, str] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(datatype_mappings)
         self.variable_names = variable_names or {}
+        self.syntax_mappings = {
+            key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
+        }
 
     def convert(self, node: Statement) -> Statement:
         """Translate supported SQL fragments and convert nested IR expressions."""
@@ -63,16 +78,68 @@ class MSSQLStatementConverter:
                     "conversion_status": "unsupported",
                 }
         else:
-            converted.attributes = {
-                key: self._convert_attribute(value)
-                for key, value in node.attributes.items()
-            }
-            self._translate_embedded_sql(node, converted)
+            mapped_set_option = self._map_set_option(node, converted)
+            if mapped_set_option:
+                converted.attributes = deepcopy(node.attributes)
+                translated = True
+            else:
+                translated = self._translate_embedded_sql(node, converted)
+            if translated:
+                # SQLGlot's complete statement is authoritative on this path.
+                # Keep source attributes for IR structure/intention, but don't
+                # run a second syntax rewrite over expressions SQLGlot handled.
+                converted.attributes = deepcopy(node.attributes)
+            else:
+                # SQLGlot failed or this is procedural IR, so prepare the
+                # structured expressions for the Python generator fallback.
+                converted.attributes = {
+                    key: self._convert_attribute(value)
+                    for key, value in node.attributes.items()
+                }
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
 
-    def _translate_embedded_sql(self, source: Statement, converted: Statement) -> None:
+    def _map_set_option(self, source: Statement, converted: Statement) -> bool:
+        """Use a database rule for SET options, otherwise omit the directive."""
+        if source.statement_type != StatementKind.ASSIGNMENT:
+            return False
+        source_sql = source.attributes.get("source_sql") or source.original_sql or ""
+        match = re.fullmatch(
+            r"\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<state>ON|OFF)\s*;?\s*",
+            source_sql,
+            re.IGNORECASE,
+        )
+        if not match:
+            return False
+
+        option = match.group("option").upper()
+        state = match.group("state").upper()
+        mapping = next(
+            (
+                self.syntax_mappings[key]
+                for key in (f"SET {option} {state}", f"SET {option}", option)
+                if key in self.syntax_mappings
+            ),
+            None,
+        )
+        if mapping is None or not mapping.strip():
+            converted.metadata = {
+                **converted.metadata,
+                "conversion_status": "omitted_unmapped_set_option",
+                "source_set_option": source_sql.strip().rstrip(";"),
+                "skip_generation": True,
+            }
+            return True
+
+        converted.metadata = {
+            **converted.metadata,
+            "conversion_status": "mapped_set_option",
+            "postgres_sql": mapping.strip().rstrip(";"),
+        }
+        return True
+
+    def _translate_embedded_sql(self, source: Statement, converted: Statement) -> bool:
         """Translate a DML statement fragment, never the enclosing procedure."""
         statement_kind = source.statement_type
         if statement_kind not in {
@@ -82,52 +149,38 @@ class MSSQLStatementConverter:
             StatementKind.DELETE,
             StatementKind.MERGE,
         } or not source.original_sql:
-            return
+            return False
 
         intent = source.intent or source.attributes.get("intent")
         if (
             statement_kind == StatementKind.SELECT
-            and intent == SelectIntent.VARIABLE_ASSIGNMENT.value
+            and intent in {
+                SelectIntent.VARIABLE_ASSIGNMENT.value,
+                SelectIntent.INTO_TABLE.value,
+            }
         ):
-            # SQLGlot can parse this syntax, but its SELECT alias is not a
-            # PL/pgSQL assignment. Keep rendering that intent from the IR.
-            try:
-                transpile_tsql_statement_to_postgres(
-                    source.original_sql,
-                    statement_kind.value.lower(),
-                    self.variable_names,
-                    intent,
-                )
-            except SQLFragmentTranslationError as exc:
-                converted.metadata = {
-                    **converted.metadata,
-                    "sqlglot_fallback_reason": str(exc),
-                }
-            else:
-                converted.metadata = {
-                    **converted.metadata,
-                    "sqlglot_fallback_reason": "SELECT variable assignment is rendered from IR.",
-                }
-            return
+            # These SELECT intents have procedure/table-creation semantics;
+            # the IR and PostgreSQL generator handle them explicitly.
+            return False
 
         try:
             postgres_sql = transpile_tsql_statement_to_postgres(
                 source.original_sql,
                 statement_kind.value.lower(),
-                self.variable_names,
-                intent,
+                variable_names=self.variable_names,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {
                 **converted.metadata,
                 "sqlglot_fallback_reason": str(exc),
             }
-            return
+            return False
 
         converted.metadata = {
             **converted.metadata,
             "postgres_sql": postgres_sql,
         }
+        return True
 
     def _convert_attribute(self, value):
         if isinstance(value, Statement):

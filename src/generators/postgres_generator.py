@@ -38,7 +38,6 @@ class PostgreSQLGenerator(BaseGenerator):
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
                 "STATEMENT_NOT_MAPPED",
-                "EXPRESSION_REQUIRES_REVIEW",
             }
         ]
         if blocking_warnings:
@@ -106,7 +105,10 @@ class PostgreSQLGenerator(BaseGenerator):
             raise PostgreSQLGenerationError(
                 f"Parameter {parameter.name} has no converted PostgreSQL data type."
             )
-        rendered = f"{mode} {self._quote(parameter.name)} {parameter.data_type}"
+        target_name = self._variable_names.get(
+            parameter.name.casefold(), parameter.name.lower()
+        )
+        rendered = f"{mode} {self._quote(target_name)} {parameter.data_type}"
         if parameter.default_value:
             if mode == "OUT":
                 raise PostgreSQLGenerationError(
@@ -123,12 +125,14 @@ class PostgreSQLGenerator(BaseGenerator):
                     raise PostgreSQLGenerationError(
                         f"Variable {item.name} has no converted PostgreSQL data type."
                     )
-                line = f"{self._quote(item.name)} {item.data_type}"
+                target_name = self._variable_names.get(item.name.casefold(), item.name.lower())
+                line = f"{self._quote(target_name)} {item.data_type}"
                 if item.initial_value is not None:
                     line += f" := {self._fragment(item.initial_value)}"
                 declarations.append("    " * indent + line + ";")
             elif isinstance(item, CursorDeclaration):
-                declarations.append("    " * indent + f"{self._quote(item.name)} refcursor;")
+                target_name = self._variable_names.get(item.name.casefold(), item.name.lower())
+                declarations.append("    " * indent + f"{self._quote(target_name)} refcursor;")
             else:
                 raise PostgreSQLGenerationError(
                     f"Unsupported declaration node: {type(item).__name__}."
@@ -142,6 +146,8 @@ class PostgreSQLGenerator(BaseGenerator):
         return output
 
     def _render_statement(self, statement: Statement, indent: int) -> list[str]:
+        if statement.metadata.get("skip_generation"):
+            return []
         if isinstance(statement, UnsupportedStatement):
             translated = statement.metadata.get("postgres_sql")
             if translated is not None:
@@ -206,6 +212,9 @@ class PostgreSQLGenerator(BaseGenerator):
             result.append(pad + "END;")
             return result
         if kind == StatementKind.ASSIGNMENT:
+            mapped_sql = statement.metadata.get("postgres_sql")
+            if mapped_sql is not None:
+                return self._format_sql_statement(mapped_sql, pad)
             sql = str(attrs.get("source_sql", "")).strip().rstrip(";")
             match = re.fullmatch(r"SET\s+(@?[\w$]+)\s*=\s*(.+)", sql, re.IGNORECASE | re.DOTALL)
             if not match:
@@ -243,7 +252,7 @@ class PostgreSQLGenerator(BaseGenerator):
                 "TOP PERCENT and TOP WITH TIES need additional ordering semantics and are not yet generated."
             )
         if sqlglot_sql is None and re.search(
-            r"\b(OPTION|UNION|EXCEPT|INTERSECT|JOIN|APPLY|PIVOT|UNPIVOT)\b",
+            r"\b(OPTION|UNION|EXCEPT|INTERSECT|APPLY|PIVOT|UNPIVOT)\b",
             original_sql,
             re.IGNORECASE,
         ):
@@ -293,8 +302,24 @@ class PostgreSQLGenerator(BaseGenerator):
         from_clause = attrs.get("from")
         if from_clause:
             sql += "\n    FROM " + self._render_table(from_clause)
-        if attrs.get("joins"):
-            raise PostgreSQLGenerationError("JOIN nodes are not yet represented by the generator.")
+        for join in attrs.get("joins", []):
+            join_type = str(join.get("type", "INNER")).upper()
+            if join_type == "UNSUPPORTED":
+                raise PostgreSQLGenerationError(
+                    f"Unsupported JOIN form cannot be generated: {join.get('source_sql', '')}"
+                )
+            if join_type == "CROSS":
+                sql += f"\n    CROSS JOIN {self._render_table(join.get('table'))}"
+                continue
+            if join_type not in {"INNER", "LEFT", "RIGHT", "FULL"}:
+                raise PostgreSQLGenerationError(
+                    f"Unsupported JOIN type in SELECT IR: {join_type}"
+                )
+            table = self._render_table(join.get("table"))
+            condition = join.get("condition")
+            if not condition:
+                raise PostgreSQLGenerationError(f"{join_type} JOIN IR has no ON condition.")
+            sql += f"\n    {join_type} JOIN {table} ON {self._fragment(str(condition))}"
         if attrs.get("where"):
             sql += "\n    WHERE " + self._fragment(str(attrs["where"]))
         if attrs.get("group_by"):
