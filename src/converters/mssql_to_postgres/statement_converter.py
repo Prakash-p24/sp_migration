@@ -13,13 +13,23 @@ from src.ir.statements import Statement, UnsupportedStatement
 
 
 def build_variable_name_map(parameters, declarations) -> dict[str, str]:
-    """Map declared MSSQL variable names to their PostgreSQL IR identifiers."""
+    """Map MSSQL variables to prefixed PostgreSQL identifiers."""
     result = {}
+    used_names = set()
     for item in [*parameters, *declarations]:
+        if getattr(item, "metadata", {}).get("generated_by") == "postgres_generator":
+            continue
         name = getattr(item, "name", "")
         source_name = name[1:] if name.startswith("@") else name
         if source_name:
-            result[source_name.casefold()] = source_name.lower()
+            target_name = f"p_{source_name.lower()}"
+            base_name = target_name
+            suffix = 2
+            while target_name in used_names:
+                target_name = f"{base_name}_{suffix}"
+                suffix += 1
+            used_names.add(target_name)
+            result[source_name.casefold()] = target_name
     return result
 
 

@@ -317,13 +317,25 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 query.allOrDistinct
                 and query.allOrDistinct.text.upper() == "DISTINCT"
             ),
-            "from": self._table_reference(query.from_) if query.from_ else None,
+            "from": None,
             "joins": [],
             "where": self._source_text(query.where) if query.where else None,
             "group_by": [self._source_text(item) for item in query.groupBys],
             "having": self._source_text(query.having) if query.having else None,
             "order_by": order_by,
         }
+        if query.from_:
+            non_ansi = query.from_.non_ansi_join()
+            table_sources = non_ansi.source if non_ansi else query.from_.source
+            if table_sources:
+                attrs["from"], attrs["joins"] = self._table_source_ir(table_sources[0])
+                # Comma-separated sources are legacy cross joins in T-SQL.
+                for source in table_sources[1:]:
+                    attrs["joins"].append({
+                        "type": "CROSS",
+                        "table": self._table_reference(source.table_source_item()),
+                        "condition": None,
+                    })
         if query.top:
             top = query.top
             if top.top_count():
@@ -405,6 +417,41 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         if alias:
             alias = alias.strip("[]")
         return {"kind": "TABLE", "name": name, "schema": schema, "alias": alias}
+
+    def _table_source_ir(self, ctx) -> tuple[dict, list[dict]]:
+        """Represent a table source and its supported ANSI joins in SELECT IR."""
+        base = self._table_reference(ctx.table_source_item())
+        joins = []
+        for part in ctx.join_part():
+            join = part.join_on()
+            if join is None:
+                cross_join = part.cross_join()
+                if cross_join:
+                    joins.append({
+                        "type": "CROSS",
+                        "table": self._table_reference(cross_join.table_source_item()),
+                        "condition": None,
+                    })
+                    continue
+                # Preserve unsupported join forms so generation fails clearly.
+                joins.append({"type": "UNSUPPORTED", "source_sql": self._source_text(part)})
+                continue
+            source_table = self._table_reference(join.source.table_source_item())
+            join_type = (
+                join.join_type.text.upper() if join.join_type
+                else "INNER"
+            )
+            joins.append({
+                "type": join_type,
+                "table": source_table,
+                "condition": self._source_text(join.cond),
+            })
+            if join.source.join_part():
+                joins.append({
+                    "type": "UNSUPPORTED",
+                    "source_sql": self._source_text(join.source),
+                })
+        return base, joins
 
     def _build_clauses(self, clauses, procedure: Procedure) -> list[Statement]:
         result = []
