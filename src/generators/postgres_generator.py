@@ -458,19 +458,21 @@ class PostgreSQLGenerator(BaseGenerator):
     def _render_column(self, column) -> str:
         kind = column.get("kind")
         if kind == "COLUMN":
-            name = self._identifier_path(column.get("name", ""))
+            rendered = self._identifier_path(column.get("name", ""))
             if column.get("table"):
-                name = self._identifier_path(column["table"]) + "." + name
-            if column.get("alias"):
-                name += " AS " + self._quote(column["alias"])
-            return name
-        if kind == "VARIABLE_ASSIGNMENT":
+                rendered = self._identifier_path(column["table"]) + "." + rendered
+        elif kind == "EXPRESSION":
+            rendered = self._fragment(str(column.get("source_text", "")))
+        elif kind == "VARIABLE_ASSIGNMENT":
             return self._fragment(str(column.get("expression") or ""))
-        if kind == "EXPRESSION":
-            return self._fragment(str(column.get("source_text", "")))
-        if kind == "STAR":
+        elif kind == "STAR":
             return "*"
-        raise PostgreSQLGenerationError(f"Unsupported SELECT column node: {kind!r}.")
+        else:
+            raise PostgreSQLGenerationError(f"Unsupported SELECT column node: {kind!r}.")
+
+        if column.get("alias"):
+            rendered += " AS " + self._quote(column["alias"])
+        return rendered
 
     def _render_table(self, table) -> str:
         if isinstance(table, dict):

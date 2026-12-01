@@ -382,7 +382,9 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         if ctx.expression_elem():
             expression_elem = ctx.expression_elem()
             alias_context = expression_elem.as_column_alias()
-            alias = self._source_text(alias_context).strip() if alias_context else None
+            if alias_context:
+                col_alias_ctx = alias_context.column_alias() if hasattr(alias_context, "column_alias") else None
+                alias = self._source_text(col_alias_ctx or alias_context).strip().strip("[]")
             source = self._source_text(expression_elem.expressionAs).strip()
 
         identifier = r"(?:\[[^\]]+\]|[A-Za-z_][\w$]*)"
