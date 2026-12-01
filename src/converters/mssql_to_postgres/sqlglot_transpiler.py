@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
 from src.converters.mssql_to_postgres.function_handlers import (
     FunctionHandlerError,
     apply_mssql_function_handler,
@@ -23,6 +24,7 @@ def transpile_tsql_statement_to_postgres(
     statement_kind: str | None = None,
     variable_names: dict[str, str] | None = None,
     function_handlers: dict[str, str] | None = None,
+    datatype_mappings: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -50,6 +52,16 @@ def transpile_tsql_statement_to_postgres(
     )
     try:
         expressions = sqlglot.parse(sql_with_markers, read="tsql")
+        datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
+        expressions = [
+            item.transform(
+                lambda node: _apply_data_type_mapping(
+                    node, datatype_converter, sqlglot
+                )
+            )
+            for item in expressions
+            if item is not None
+        ]
         matched_handlers: set[str] = set()
         expressions = [
             item.transform(
@@ -90,6 +102,35 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete", "merge"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def extract_tsql_data_types(sql: str) -> set[str]:
+    """Find source type nodes in a T-SQL statement for metadata lookup."""
+    try:
+        import sqlglot
+        from sqlglot.errors import ErrorLevel
+    except ImportError as exc:  # pragma: no cover - dependency/configuration failure
+        raise SQLFragmentTranslationError(
+            "SQLGlot is required to inspect T-SQL data types. Install project dependencies."
+        ) from exc
+
+    expressions = sqlglot.parse(sql, read="tsql", error_level=ErrorLevel.IGNORE)
+    return {
+        data_type.sql(dialect="tsql")
+        for expression in expressions
+        if expression is not None
+        for data_type in expression.find_all(sqlglot.exp.DataType)
+    }
+
+
+def _apply_data_type_mapping(node, datatype_converter, sqlglot):
+    if not isinstance(node, sqlglot.exp.DataType):
+        return node
+    source_type = node.sql(dialect="tsql")
+    target_type, found = datatype_converter.convert_with_status(source_type)
+    if not found:
+        return node
+    return sqlglot.exp.DataType.build(target_type)
 
 
 def _apply_function_handler(

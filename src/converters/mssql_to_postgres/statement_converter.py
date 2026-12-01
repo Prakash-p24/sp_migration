@@ -49,6 +49,7 @@ class MSSQLStatementConverter:
             datatype_mappings,
             function_mappings,
         )
+        self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
         self.function_handlers = {
             key.strip().upper(): value
@@ -70,6 +71,7 @@ class MSSQLStatementConverter:
                         source_sql,
                         variable_names=self.variable_names,
                         function_handlers=self.function_handlers,
+                        datatype_mappings=self.datatype_mappings,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -183,6 +185,7 @@ class MSSQLStatementConverter:
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
                 function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {

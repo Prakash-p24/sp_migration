@@ -10,12 +10,14 @@ from src.converters.mssql_to_postgres.statement_converter import (
     MSSQLStatementConverter,
     build_variable_name_map,
 )
+from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
 from src.database.metadata_reader import (
     load_data_type_mappings,
     load_function_rules,
     load_syntax_mappings,
 )
 from src.ir.procedure import Procedure
+from src.ir.enums import StatementKind
 from src.ir.statements import Statement, UnsupportedStatement
 from src.mappings.operator_mapping import MSSQL_TO_POSTGRES as OPERATOR_MAPPINGS
 
@@ -250,10 +252,20 @@ class MSSQLProcedureConverter:
 
     @classmethod
     def _collect_source_types(cls, value) -> set[str]:
-        """Collect data types represented in this procedure IR only."""
+        """Collect IR data types and types from embedded T-SQL statements."""
         found: set[str] = set()
 
         def visit(item):
+            if isinstance(item, Statement):
+                source_sql = item.original_sql or item.attributes.get("source_sql", "")
+                if item.statement_type in {
+                    StatementKind.SELECT,
+                    StatementKind.INSERT,
+                    StatementKind.UPDATE,
+                    StatementKind.DELETE,
+                    StatementKind.MERGE,
+                } and source_sql:
+                    found.update(extract_tsql_data_types(source_sql))
             if isinstance(item, dict):
                 for key, child in item.items():
                     if key == "data_type" and isinstance(child, str):
