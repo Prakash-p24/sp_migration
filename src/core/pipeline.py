@@ -39,6 +39,7 @@ class MigrationPipeline:
             tree = MSSQLParser().parse(source_sql)
             stage = "ir_visitation"
             procedures = MSSQLIRVisitor().visit(tree)
+            logger.info("SQL Server IR generated successfully for procedure %s.", procedures)
             if procedures:
                 procedure_names = [self._procedure_name(item) for item in procedures]
                 procedure_name = ", ".join(name for name in procedure_names if name) or None
@@ -53,10 +54,11 @@ class MigrationPipeline:
             procedure_name = self._procedure_name(procedures[0]) or procedure_name
             stage = "ir_conversion"
             postgres_ir = MSSQLProcedureConverter().convert(procedures[0])
-            issues.extend(
-                {"severity": "warning", "stage": stage, **warning}
-                for warning in postgres_ir.metadata.get("warnings", [])
-            )
+            logger.info("PostgreSQL IR generated successfully for procedure %s.", postgres_ir)
+            # issues.extend(
+            #     {"severity": "warning", "stage": stage, **warning}
+            #     for warning in postgres_ir.metadata.get("warnings", [])
+            # )
 
             stage = "sql_generation"
             converted_code = PostgreSQLGenerator().generate(postgres_ir)
