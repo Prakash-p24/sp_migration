@@ -38,6 +38,9 @@ class PostgreSQLGenerator(BaseGenerator):
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
                 "STATEMENT_NOT_MAPPED",
+                "FUNCTION_HANDLER_NOT_FOUND",
+                "FUNCTION_HANDLER_REQUIRES_REVIEW",
+                "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
             }
         ]
         if blocking_warnings:
@@ -148,6 +151,13 @@ class PostgreSQLGenerator(BaseGenerator):
     def _render_statement(self, statement: Statement, indent: int) -> list[str]:
         if statement.metadata.get("skip_generation"):
             return []
+        if statement.metadata.get("semantic_function_translation_failed"):
+            reason = statement.metadata.get("sqlglot_fallback_reason")
+            detail = f" Details: {reason}" if reason else ""
+            raise PostgreSQLGenerationError(
+                "A mapped SQL Server function could not be translated safely; "
+                "the source expression cannot be used as a PostgreSQL fallback." + detail
+            )
         if isinstance(statement, UnsupportedStatement):
             translated = statement.metadata.get("postgres_sql")
             if translated is not None:

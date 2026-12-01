@@ -6,6 +6,7 @@ from copy import deepcopy
 from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressionConverter
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
+    find_mapped_function_calls,
     transpile_tsql_statement_to_postgres,
 )
 from src.ir.enums import SelectIntent, StatementKind
@@ -41,9 +42,18 @@ class MSSQLStatementConverter:
         datatype_mappings: dict[str, str] | None = None,
         variable_names: dict[str, str] | None = None,
         syntax_mappings: dict[str, str] | None = None,
+        function_mappings: dict[str, str] | None = None,
+        function_handlers: dict[str, str] | None = None,
     ):
-        self.expression_converter = MSSQLExpressionConverter(datatype_mappings)
+        self.expression_converter = MSSQLExpressionConverter(
+            datatype_mappings,
+            function_mappings,
+        )
         self.variable_names = variable_names or {}
+        self.function_handlers = {
+            key.strip().upper(): value
+            for key, value in (function_handlers or {}).items()
+        }
         self.syntax_mappings = {
             key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
         }
@@ -59,6 +69,7 @@ class MSSQLStatementConverter:
                     postgres_sql = transpile_tsql_statement_to_postgres(
                         source_sql,
                         variable_names=self.variable_names,
+                        function_handlers=self.function_handlers,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -96,6 +107,9 @@ class MSSQLStatementConverter:
                     key: self._convert_attribute(value)
                     for key, value in node.attributes.items()
                 }
+                source_sql = node.original_sql or node.attributes.get("source_sql", "")
+                if find_mapped_function_calls(source_sql, self.function_handlers):
+                    converted.metadata["semantic_function_translation_failed"] = True
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
@@ -168,12 +182,17 @@ class MSSQLStatementConverter:
                 source.original_sql,
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
+                function_handlers=self.function_handlers,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {
                 **converted.metadata,
                 "sqlglot_fallback_reason": str(exc),
             }
+            if find_mapped_function_calls(
+                source.original_sql, self.function_handlers
+            ):
+                converted.metadata["semantic_function_translation_failed"] = True
             return False
 
         converted.metadata = {

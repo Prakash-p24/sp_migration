@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+
+from src.converters.mssql_to_postgres.function_handlers import (
+    FunctionHandlerError,
+    apply_mssql_function_handler,
+)
 
 
 class SQLFragmentTranslationError(ValueError):
     """Raised when SQLGlot cannot safely translate a SQL fragment."""
 
 
-_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_IDENTIFIER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 
 def transpile_tsql_statement_to_postgres(
     sql: str,
     statement_kind: str | None = None,
     variable_names: dict[str, str] | None = None,
+    function_handlers: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -34,14 +41,42 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind is None:
         _ensure_generic_statement_is_dml(sql)
 
-    sql_with_variables = _map_declared_variables(sql, variable_names or {})
+    handlers = {
+        name.strip().upper().removesuffix("()"): value
+        for name, value in (function_handlers or {}).items()
+    }
+    sql_with_markers, function_aliases = _map_sql_tokens(
+        sql, variable_names or {}, handlers
+    )
     try:
-        statements = sqlglot.transpile(
-            sql_with_variables,
-            read="tsql",
-            write="postgres",
-            unsupported_level=ErrorLevel.RAISE,
-        )
+        expressions = sqlglot.parse(sql_with_markers, read="tsql")
+        matched_handlers: set[str] = set()
+        expressions = [
+            item.transform(
+                lambda node: _apply_function_handler(
+                    node,
+                    handlers,
+                    function_aliases,
+                    sqlglot,
+                    matched_handlers,
+                )
+            )
+            for item in expressions
+            if item is not None
+        ]
+        requested_handlers = set(function_aliases.values())
+        missed_handlers = requested_handlers - matched_handlers
+        if missed_handlers:
+            raise SQLFragmentTranslationError(
+                "SQLGlot did not expose mapped function call(s) as supported AST nodes: "
+                + ", ".join(sorted(missed_handlers))
+            )
+        statements = [
+            expression.sql(dialect="postgres", unsupported_level=ErrorLevel.RAISE)
+            for expression in expressions
+        ]
+    except SQLFragmentTranslationError:
+        raise
     except Exception as exc:
         raise SQLFragmentTranslationError(
             f"SQLGlot could not translate the T-SQL statement: {exc}"
@@ -55,6 +90,149 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete", "merge"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _apply_function_handler(
+    node,
+    handlers: dict[str, str],
+    aliases: dict[str, str],
+    sqlglot,
+    matched_handlers: set[str],
+):
+    try:
+        return apply_mssql_function_handler(
+            node, handlers, aliases, sqlglot, matched_handlers
+        )
+    except FunctionHandlerError as exc:
+        raise SQLFragmentTranslationError(str(exc)) from exc
+
+
+def find_mapped_function_calls(
+    sql: str,
+    function_names: Iterable[str],
+) -> set[str]:
+    """Find mapped call names present in SQL text."""
+    _, aliases = _map_sql_tokens(
+        sql, None, {name: "" for name in function_names}
+    )
+    return set(aliases.values())
+
+
+def _map_sql_tokens(
+    sql: str,
+    variable_names: dict[str, str] | None,
+    function_handlers: dict[str, str],
+) -> tuple[str, dict[str, str]]:
+    """Map declared variables and mark mapped function calls outside literals."""
+    names = {
+        name.strip().upper().removesuffix("()")
+        for name in function_handlers
+        if name.strip()
+    }
+    variables = (
+        {
+            (source[1:] if source.startswith("@") else source).casefold(): target
+            for source, target in variable_names.items()
+        }
+        if variable_names is not None
+        else None
+    )
+
+    output: list[str] = []
+    aliases: dict[str, str] = {}
+    marker_prefix = "__sp_migration_mssql_fn_"
+    while marker_prefix.casefold() in sql.casefold():
+        marker_prefix = f"_{marker_prefix}"
+    index = 0
+    while index < len(sql):
+        if sql.startswith("--", index):
+            end = sql.find("\n", index + 2)
+            end = len(sql) if end < 0 else end
+            output.append(sql[index:end])
+            index = end
+            continue
+        if sql.startswith("/*", index):
+            end = _block_comment_end(sql, index)
+            output.append(sql[index:end])
+            index = end
+            continue
+
+        char = sql[index]
+        if char in {'[', '"'}:
+            end = _quoted_end(sql, index, "]" if char == "[" else char)
+            source_name = sql[index + 1:end - 1]
+            if char == "[":
+                source_name = source_name.replace("]]", "]")
+            source_name = source_name.upper()
+            next_index = _next_call_paren(sql, end)
+            if source_name in names and next_index < len(sql) and sql[next_index] == "(":
+                marker = f"{marker_prefix}{len(aliases)}"
+                aliases[marker.upper()] = source_name
+                output.append(marker)
+            else:
+                output.append(sql[index:end])
+            index = end
+            continue
+        if char == "'":
+            end = _quoted_end(sql, index, char)
+            output.append(sql[index:end])
+            index = end
+            continue
+
+        if char == "@":
+            if sql.startswith("@@", index) and variables is not None:
+                raise SQLFragmentTranslationError(
+                    "SQL Server system variables need explicit PostgreSQL handling."
+                )
+            match = _IDENTIFIER_NAME.match(sql, index + 1)
+            if match:
+                if variables is None:
+                    output.append(sql[index:match.end()])
+                else:
+                    source_name = match.group(0)
+                    target_name = variables.get(source_name.casefold())
+                    if target_name is None:
+                        raise SQLFragmentTranslationError(
+                            f"SQL Server variable @{source_name} is not declared "
+                            "as a procedure parameter or local variable in the IR."
+                        )
+                    output.append(target_name)
+                index = match.end()
+                continue
+
+        match = _IDENTIFIER_NAME.match(sql, index)
+        if match:
+            source_name = match.group(0).upper()
+            next_index = _next_call_paren(sql, match.end())
+            if source_name in names and next_index < len(sql) and sql[next_index] == "(":
+                marker = f"{marker_prefix}{len(aliases)}"
+                aliases[marker.upper()] = source_name
+                output.append(marker)
+            else:
+                output.append(match.group(0))
+            index = match.end()
+            continue
+
+        output.append(char)
+        index += 1
+
+    return "".join(output), aliases
+
+
+def _next_call_paren(sql: str, index: int) -> int:
+    while index < len(sql):
+        if sql[index].isspace():
+            index += 1
+        elif sql.startswith("--", index):
+            newline = sql.find("\n", index + 2)
+            if newline < 0:
+                return len(sql)
+            index = newline + 1
+        elif sql.startswith("/*", index):
+            index = _block_comment_end(sql, index)
+        else:
+            break
+    return index
 
 
 def _ensure_generic_statement_is_dml(sql: str) -> None:
@@ -93,60 +271,6 @@ def _ensure_no_unhandled_returning(postgres_sql: str) -> None:
         raise SQLFragmentTranslationError(
             "A statement with RETURNING needs explicit procedure-level handling."
         )
-
-
-def _map_declared_variables(sql: str, variable_names: dict[str, str]) -> str:
-    """Replace only declared T-SQL variables, leaving strings/comments intact."""
-    names = {
-        (source[1:] if source.startswith("@") else source).casefold(): target
-        for source, target in variable_names.items()
-    }
-    result: list[str] = []
-    index = 0
-    while index < len(sql):
-        if sql.startswith("--", index):
-            end = sql.find("\n", index + 2)
-            end = len(sql) if end < 0 else end
-            result.append(sql[index:end])
-            index = end
-            continue
-
-        if sql.startswith("/*", index):
-            end = _block_comment_end(sql, index)
-            result.append(sql[index:end])
-            index = end
-            continue
-
-        char = sql[index]
-        if char in "'\"[":
-            end = _quoted_end(sql, index, "]" if char == "[" else char)
-            result.append(sql[index:end])
-            index = end
-            continue
-
-        if sql.startswith("@@", index):
-            raise SQLFragmentTranslationError(
-                "SQL Server system variables need explicit PostgreSQL handling."
-            )
-
-        if char == "@":
-            match = _VARIABLE_NAME.match(sql, index + 1)
-            if match:
-                source_name = match.group(0)
-                target_name = names.get(source_name.casefold())
-                if target_name is None:
-                    raise SQLFragmentTranslationError(
-                        f"SQL Server variable @{source_name} is not declared "
-                        "as a procedure parameter or local variable in the IR."
-                    )
-                result.append(target_name)
-                index = match.end()
-                continue
-
-        result.append(char)
-        index += 1
-
-    return "".join(result)
 
 
 def _quoted_end(sql: str, start: int, closing: str) -> int:

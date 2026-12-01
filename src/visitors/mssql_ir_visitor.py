@@ -46,7 +46,10 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             parameters=[self.visitProcedure_param(param) for param in ctx.procedure_param()],
             location=self._location(ctx),
             original_sql=self._source_text(ctx),
-            metadata={"source_language": "TSQL"},
+            metadata={
+                "source_language": "TSQL",
+                "source_function_calls": self._collect_function_calls(ctx),
+            },
         )
         for clause in ctx.sql_clauses():
             statement = self._build_clause(clause, procedure)
@@ -127,6 +130,32 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                     )
             return self._unsupported(clause, "sql_clauses")
         return self._build_control(control, procedure)
+
+    @classmethod
+    def _collect_function_calls(cls, procedure_context) -> list[dict[str, str]]:
+        """Collect function calls from parsed T-SQL nodes, not raw text patterns."""
+        calls = []
+        seen = set()
+        for node in cls._walk(procedure_context):
+            if not isinstance(node, TSqlParser.Function_callContext):
+                continue
+            if isinstance(node, TSqlParser.SCALAR_FUNCTIONContext):
+                name_context = node.scalar_function_name()
+                raw_name = name_context.getText() if name_context else node.start.text
+                kind = "SCALAR_FUNCTION"
+            else:
+                raw_name = node.start.text
+                kind = type(node).__name__.removesuffix("Context")
+            name = raw_name.split(".")[-1].strip("[]").upper()
+            key = (name, kind)
+            if name and key not in seen:
+                calls.append({
+                    "name": name,
+                    "kind": kind,
+                    "location": f"{node.start.line}:{node.start.column}",
+                })
+                seen.add(key)
+        return calls
 
     def _build_control(self, node, procedure: Procedure) -> Statement:
         if isinstance(node, TSqlParser.Block_statementContext):

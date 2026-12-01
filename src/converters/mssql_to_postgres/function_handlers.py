@@ -1,0 +1,638 @@
+"""Semantic SQLGlot rewrites for mapped SQL Server built-in functions."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Any, NamedTuple
+
+
+class FunctionHandlerError(ValueError):
+    """A mapped function cannot be safely represented for this call shape."""
+
+
+class _FunctionCall(NamedTuple):
+    source_name: str
+    arguments: list[Any]
+    exp: Any
+    sqlglot: Any
+
+
+def apply_mssql_function_handler(
+    node,
+    handlers: dict[str, str],
+    aliases: dict[str, str],
+    sqlglot,
+    matched: set[str],
+):
+    """Rewrite a marked source-function call using its registered handler."""
+    from sqlglot import exp
+
+    if not isinstance(node, exp.Anonymous):
+        return node
+    source_name = aliases.get(str(node.this).upper())
+    if source_name is None:
+        return node
+
+    handler_name = handlers.get(source_name)
+    if not handler_name:
+        return node
+    matched.add(source_name)
+
+    handler = _HANDLER_REGISTRY.get(handler_name.casefold())
+    if handler is None:
+        raise FunctionHandlerError(
+            f"Database mapping for {source_name} names unimplemented handler "
+            f"{handler_name!r}."
+        )
+    if isinstance(handler, str):
+        raise FunctionHandlerError(handler)
+    arguments = [
+        argument.transform(
+            lambda child: apply_mssql_function_handler(
+                child, handlers, aliases, sqlglot, matched
+            )
+        )
+        if isinstance(argument, exp.Expression)
+        else argument
+        for argument in node.expressions
+    ]
+    return handler(_FunctionCall(source_name, arguments, exp, sqlglot))
+
+
+def _unit(value) -> str:
+    raw = getattr(value, "name", None) or getattr(value, "this", None) or str(value or "")
+    raw = str(raw).strip().strip("'\"").lower()
+    aliases = {
+        "yy": "year", "yyyy": "year", "yr": "year",
+        "qq": "quarter", "q": "quarter",
+        "mm": "month", "m": "month",
+        "dy": "day", "y": "day", "dd": "day", "d": "day",
+        "wk": "week", "ww": "week",
+        "hh": "hour", "mi": "minute", "n": "minute",
+        "ss": "second", "s": "second", "ms": "millisecond",
+        "mcs": "microsecond", "doy": "doy", "dw": "dow",
+        "weekday": "dow",
+    }
+    units = {
+        "year", "quarter", "month", "day", "week", "hour", "minute",
+        "second", "millisecond", "microsecond", "doy", "dow",
+    }
+    if raw not in aliases and raw not in units:
+        raise FunctionHandlerError(f"Unsupported SQL Server datepart {raw!r}.")
+    return aliases.get(raw, raw)
+
+
+def _parse(template: str, sqlglot):
+    return sqlglot.parse_one(template, read="postgres")
+
+
+def _substitute(template, replacements, exp):
+    return template.transform(
+        lambda item: replacements[item.name].copy()
+        if isinstance(item, exp.Column) and item.name in replacements
+        else item
+    )
+
+
+def _dateadd(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 3:
+        raise FunctionHandlerError("DATEADD requires datepart, number, and date arguments.")
+    unit = _unit(args[0])
+    if unit in {"doy", "dow"}:
+        unit = "day"
+    interval = {
+        "quarter": "INTERVAL '3 months'",
+        "week": "INTERVAL '7 days'",
+        "millisecond": "INTERVAL '1 millisecond'",
+        "microsecond": "INTERVAL '1 microsecond'",
+    }.get(unit, f"INTERVAL '1 {unit}'")
+    return _substitute(
+        _parse(f"CAST(__dt AS TIMESTAMP) + (__n * {interval})", sqlglot),
+        {"__dt": args[2], "__n": args[1]},
+        exp,
+    )
+
+
+def _datediff(call: _FunctionCall):
+    name = call.source_name
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 3:
+        raise FunctionHandlerError(f"{name} requires datepart, start, and end arguments.")
+    unit = _unit(args[0])
+    start, end = args[1], args[2]
+    if unit in {"day", "doy", "dow"}:
+        template = "CAST(__end AS DATE) - CAST(__start AS DATE)"
+    elif unit == "year":
+        template = "EXTRACT(YEAR FROM __end) - EXTRACT(YEAR FROM __start)"
+    elif unit == "quarter":
+        template = (
+            "(EXTRACT(YEAR FROM __end)*4+EXTRACT(QUARTER FROM __end))"
+            "-(EXTRACT(YEAR FROM __start)*4+EXTRACT(QUARTER FROM __start))"
+        )
+    elif unit == "month":
+        template = (
+            "(EXTRACT(YEAR FROM __end)*12+EXTRACT(MONTH FROM __end))"
+            "-(EXTRACT(YEAR FROM __start)*12+EXTRACT(MONTH FROM __start))"
+        )
+    elif unit == "week":
+        template = (
+            "FLOOR((CAST(__end AS DATE)-DATE '1900-01-07')::numeric/7)"
+            "-FLOOR((CAST(__start AS DATE)-DATE '1900-01-07')::numeric/7)"
+        )
+    else:
+        divisor = {
+            "hour": 3600,
+            "minute": 60,
+            "second": 1,
+            "millisecond": 0.001,
+            "microsecond": 0.000001,
+        }.get(unit)
+        if divisor is None:
+            raise FunctionHandlerError(f"DATEDIFF does not support datepart {unit!r}.")
+        template = (
+            f"FLOOR(EXTRACT(EPOCH FROM "
+            f"(DATE_TRUNC('{unit}', __end)-DATE_TRUNC('{unit}', __start)))"
+            f"/{divisor})"
+        )
+    result = _substitute(
+        _parse(template, sqlglot),
+        {"__start": start, "__end": end},
+        exp,
+    )
+    target_type = "BIGINT" if name == "DATEDIFF_BIG" else "INTEGER"
+    return exp.Cast(this=result, to=exp.DataType.build(target_type))
+
+
+def _datepart(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("DATEPART requires datepart and date arguments.")
+    unit = _unit(args[0])
+    if unit == "dow":
+        raise FunctionHandlerError(
+            "DATEPART weekday depends on SQL Server's session DATEFIRST setting; "
+            "configure DATEFIRST semantics explicitly."
+        )
+    unit = {"doy": "DOY"}.get(unit, unit.upper())
+    return exp.Extract(this=exp.Var(this=unit), expression=args[1].copy())
+
+
+def _datename(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("DATENAME requires datepart and date arguments.")
+    unit = _unit(args[0])
+    if unit in {"month", "dow"}:
+        raise FunctionHandlerError(
+            "DATENAME month/weekday output depends on SQL Server language and "
+            "PostgreSQL lc_time; configure an explicit locale mapping."
+        )
+    patterns = {
+        "year": "YYYY",
+        "quarter": "Q",
+        "day": "FMDD",
+        "doy": "DDD",
+        "hour": "HH24",
+        "minute": "MI",
+        "second": "SS",
+    }
+    pattern = patterns.get(unit)
+    if pattern is None:
+        raise FunctionHandlerError(f"DATENAME does not support datepart {unit!r}.")
+    return exp.Anonymous(
+        this="TO_CHAR",
+        expressions=[args[1].copy(), exp.Literal.string(pattern)],
+    )
+
+
+def _charindex(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError(
+            "CHARINDEX requires search and source strings, optionally a start position."
+        )
+    needle, haystack = args[:2]
+    if len(args) == 3:
+        template = (
+            "CASE WHEN __start IS NULL THEN NULL "
+            "WHEN POSITION(__needle IN SUBSTRING(__haystack FROM GREATEST(__start, 1))) = 0 THEN 0 "
+            "ELSE POSITION(__needle IN SUBSTRING(__haystack FROM GREATEST(__start, 1))) "
+            "+ GREATEST(__start, 1) - 1 END"
+        )
+        return _substitute(
+            _parse(template, sqlglot),
+            {"__needle": needle, "__haystack": haystack, "__start": args[2]},
+            exp,
+        )
+    return exp.Position(this=needle.copy(), expression=haystack.copy())
+
+
+def _timefromparts(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 5:
+        raise FunctionHandlerError(
+            "TIMEFROMPARTS requires hour, minute, second, fractions, and precision arguments."
+        )
+    try:
+        precision = int(getattr(args[4], "this", None))
+    except (TypeError, ValueError):
+        precision = -1
+    if not 0 <= precision <= 6:
+        raise FunctionHandlerError(
+            "TIMEFROMPARTS requires a literal precision from 0 through 6."
+        )
+    fraction = args[3].copy()
+    if precision < 6:
+        fraction = exp.Mul(
+            this=fraction,
+            expression=exp.Literal.number(10 ** (6 - precision)),
+        )
+    return exp.Anonymous(
+        this="MAKE_TIME",
+        expressions=[item.copy() for item in args[:3]] + [fraction],
+    )
+
+
+def _eomonth(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {1, 2}:
+        raise FunctionHandlerError("EOMONTH requires a date and optional month offset.")
+    offset = args[1] if len(args) == 2 else exp.Literal.number(0)
+    template = (
+        "(DATE_TRUNC('month', CAST(__date AS DATE) + "
+        "(__offset * INTERVAL '1 month')) + INTERVAL '1 month - 1 day')::date"
+    )
+    return _substitute(
+        _parse(template, sqlglot),
+        {"__date": args[0], "__offset": offset},
+        exp,
+    )
+
+
+def _quotename(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {1, 2}:
+        raise FunctionHandlerError(
+            "QUOTENAME requires an identifier and optional quote character."
+        )
+    if len(args) == 2:
+        delimiter = args[1]
+        if not isinstance(delimiter, exp.Literal) or not delimiter.is_string:
+            raise FunctionHandlerError(
+                "QUOTENAME's delimiter must be a supported literal."
+            )
+        if delimiter.this not in {'"', "[", "]"}:
+            raise FunctionHandlerError(
+                "Only SQL identifier double-quote or bracket delimiters are supported by QUOTENAME."
+            )
+    template = (
+        "CASE WHEN CHAR_LENGTH(__identifier) > 128 THEN NULL "
+        "ELSE QUOTE_IDENT(__identifier) END"
+    )
+    return _substitute(
+        _parse(template, sqlglot),
+        {"__identifier": args[0]},
+        exp,
+    )
+
+
+def _string_split(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError(
+            "STRING_SPLIT requires a string, separator, and optional ordinal flag."
+        )
+    if len(args) == 3:
+        ordinal = getattr(args[2], "this", None)
+        if ordinal not in {0, "0", 1, "1"}:
+            raise FunctionHandlerError("STRING_SPLIT ordinal must be a literal 0 or 1.")
+        if str(ordinal) == "1":
+            raise FunctionHandlerError(
+                "STRING_SPLIT ordinal output has no direct single-column PostgreSQL equivalent."
+            )
+    return exp.Anonymous(
+        this="STRING_TO_TABLE",
+        expressions=[args[0].copy(), args[1].copy()],
+    )
+
+
+def _stuff(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 4:
+        raise FunctionHandlerError(
+            "STUFF requires source, start, length, and replacement arguments."
+        )
+    template = (
+        "CASE WHEN __start <= 0 OR __length < 0 OR __start > CHAR_LENGTH(__source) "
+        "THEN NULL ELSE OVERLAY(__source PLACING __replacement FROM __start FOR __length) END"
+    )
+    return _substitute(
+        _parse(template, sqlglot),
+        {
+            "__source": args[0],
+            "__start": args[1],
+            "__length": args[2],
+            "__replacement": args[3],
+        },
+        exp,
+    )
+
+
+def _parse_json_path(path, exp, *, allow_append: bool = False):
+    if not isinstance(path, exp.Literal) or not path.is_string:
+        raise FunctionHandlerError(
+            "JSON path must be a string literal for safe conversion."
+        )
+    raw = str(path.this).strip()
+    append = False
+    if raw.casefold().startswith("append "):
+        if not allow_append:
+            raise FunctionHandlerError(
+                "The JSON path append modifier is only valid for JSON_MODIFY."
+            )
+        append = True
+        raw = raw[len("append"):].lstrip()
+
+    mode = "lax"
+    for candidate in ("lax", "strict"):
+        if (
+            raw.casefold().startswith(candidate)
+            and len(raw) > len(candidate)
+            and raw[len(candidate)].isspace()
+        ):
+            mode = candidate
+            raw = raw[len(candidate):].lstrip()
+            break
+    if not raw.startswith("$"):
+        raise FunctionHandlerError(f"Unsupported SQL Server JSON path {raw!r}.")
+
+    parts: list[str] = []
+    index = 1
+    while index < len(raw):
+        if raw[index] == ".":
+            index += 1
+            if index < len(raw) and raw[index] == '"':
+                try:
+                    key, index = json.JSONDecoder().raw_decode(raw, index)
+                except json.JSONDecodeError as exc:
+                    raise FunctionHandlerError(
+                        f"Unsupported SQL Server JSON path {raw!r}."
+                    ) from exc
+                if not isinstance(key, str):
+                    raise FunctionHandlerError(
+                        f"Unsupported SQL Server JSON path {raw!r}."
+                    )
+                parts.append(key)
+                continue
+            end = index
+            while end < len(raw) and raw[end] not in ".[":
+                end += 1
+            if end == index:
+                raise FunctionHandlerError(f"Unsupported SQL Server JSON path {raw!r}.")
+            key = raw[index:end]
+            if any(character.isspace() for character in key):
+                raise FunctionHandlerError(f"Unsupported SQL Server JSON path {raw!r}.")
+            parts.append(key)
+            index = end
+        elif raw[index] == "[":
+            end = raw.find("]", index + 1)
+            if end < 0 or not raw[index + 1:end].isdigit():
+                raise FunctionHandlerError(f"Unsupported SQL Server JSON path {raw!r}.")
+            parts.append(raw[index + 1:end])
+            index = end + 1
+        else:
+            raise FunctionHandlerError(f"Unsupported SQL Server JSON path {raw!r}.")
+    return parts, mode, append
+
+
+def _json_path_expression(parts: list[str], exp, sqlglot):
+    if not parts:
+        return _parse("ARRAY[]::TEXT[]", sqlglot)
+    return exp.Array(expressions=[exp.Literal.string(part) for part in parts])
+
+
+def _jsonb_document(expression, exp):
+    return exp.Cast(
+        this=expression.copy(),
+        to=exp.DataType.build("JSONB"),
+    )
+
+
+def _jsonb_value(expression, exp):
+    if isinstance(expression, exp.Literal) and expression.is_string:
+        return exp.Cast(
+            this=expression.copy(),
+            to=exp.DataType.build("TEXT"),
+        )
+    return expression
+
+
+def _json_value(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError("JSON_VALUE requires JSON text and a path.")
+    parts, mode, append = _parse_json_path(args[1], exp)
+    if mode == "strict":
+        raise FunctionHandlerError(
+            "JSON_VALUE strict paths raise errors for missing or non-scalar values; "
+            "the current PostgreSQL expression handler supports lax paths only."
+        )
+    if append:
+        raise FunctionHandlerError("JSON_VALUE does not support append paths.")
+    template = (
+        "CASE WHEN JSONB_TYPEOF(__json #> __path) "
+        "IN ('string', 'number', 'boolean') "
+        "AND CHAR_LENGTH(__json #>> __path) <= 4000 "
+        "THEN __json #>> __path ELSE NULL END"
+    )
+    path = _json_path_expression(parts, exp, sqlglot)
+    return _substitute(
+        _parse(template, sqlglot),
+        {"__json": _jsonb_document(args[0], exp), "__path": path},
+        exp,
+    )
+
+
+def _json_query(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {1, 2}:
+        raise FunctionHandlerError(
+            "JSON_QUERY requires JSON text and an optional path."
+        )
+    if len(args) == 1:
+        parts, mode, append = [], "lax", False
+    else:
+        parts, mode, append = _parse_json_path(args[1], exp)
+    if mode == "strict":
+        raise FunctionHandlerError(
+            "JSON_QUERY strict paths raise errors for missing or scalar values; "
+            "the current PostgreSQL expression handler supports lax paths only."
+        )
+    if append:
+        raise FunctionHandlerError("JSON_QUERY does not support append paths.")
+    path = _json_path_expression(parts, exp, sqlglot)
+    template = (
+        "CASE WHEN JSONB_TYPEOF(__json #> __path) "
+        "IN ('object', 'array') "
+        "THEN __json #> __path ELSE NULL::JSONB END"
+    )
+    return _substitute(
+        _parse(template, sqlglot),
+        {"__json": _jsonb_document(args[0], exp), "__path": path},
+        exp,
+    )
+
+
+def _json_modify(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 3:
+        raise FunctionHandlerError(
+            "JSON_MODIFY requires JSON text, a path, and a new value."
+        )
+    parts, mode, append = _parse_json_path(args[1], exp, allow_append=True)
+    if mode == "strict":
+        raise FunctionHandlerError(
+            "JSON_MODIFY strict paths raise when a property is missing; "
+            "the current PostgreSQL expression handler supports lax paths only."
+        )
+    path = _json_path_expression(parts, exp, sqlglot)
+    if append:
+        if not isinstance(args[2], (exp.Literal, exp.Boolean)):
+            raise FunctionHandlerError(
+                "JSON_MODIFY append requires a non-NULL literal value to preserve "
+                "SQL Server NULL semantics."
+            )
+        template = (
+            "JSONB_SET(__json, "
+            "__path || ARRAY[JSONB_ARRAY_LENGTH(__json #> __path)::TEXT], "
+            "TO_JSONB(__new_value), TRUE)"
+        )
+    elif not parts:
+        raise FunctionHandlerError(
+            "JSON_MODIFY does not support replacing the JSON document root."
+        )
+    elif isinstance(args[2], exp.Null):
+        template = "__json #- __path"
+    else:
+        template = (
+            "CASE WHEN __new_value IS NULL THEN __json #- __path "
+            "ELSE JSONB_SET(__json, __path, TO_JSONB(__new_value), TRUE) END"
+        )
+    return _substitute(
+        _parse(template, sqlglot),
+        {
+            "__json": _jsonb_document(args[0], exp),
+            "__path": path,
+            "__new_value": _jsonb_value(args[2], exp),
+        },
+        exp,
+    )
+
+
+def _hashbytes(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2 or not isinstance(args[0], exp.Literal) or not args[0].is_string:
+        raise FunctionHandlerError(
+            "HASHBYTES requires a literal algorithm name and input value."
+        )
+    binary_input = args[1]
+    if not isinstance(binary_input, (exp.Cast, exp.Convert)):
+        raise FunctionHandlerError(
+            "HASHBYTES input must be explicitly converted to VARBINARY/BINARY; "
+            "SQL Server text encoding is not inferable from the expression IR."
+        )
+    binary_type = (
+        binary_input.args.get("to")
+        if isinstance(binary_input, exp.Cast)
+        else binary_input.args.get("this")
+    )
+    if "BINARY" not in str(binary_type).upper():
+        raise FunctionHandlerError(
+            "HASHBYTES input must be explicitly converted to VARBINARY/BINARY; "
+            "SQL Server text encoding is not inferable from the expression IR."
+        )
+    binary_value = (
+        binary_input.args.get("expression")
+        if isinstance(binary_input, exp.Convert)
+        else binary_input.args.get("this")
+    )
+    if not isinstance(binary_value, exp.Expression):
+        raise FunctionHandlerError("HASHBYTES input has an unsupported conversion shape.")
+    algorithms = {
+        "MD5": "md5",
+        "SHA": "sha1",
+        "SHA1": "sha1",
+        "SHA2_256": "sha256",
+        "SHA2_512": "sha512",
+    }
+    algorithm = algorithms.get(str(args[0].this).upper())
+    if algorithm is None:
+        raise FunctionHandlerError(
+            f"Unsupported HASHBYTES algorithm {args[0].this!r}."
+        )
+    return exp.Anonymous(
+        this="DIGEST",
+        expressions=[
+            exp.Cast(this=binary_value.copy(), to=exp.DataType.build("BYTEA")),
+            exp.Literal.string(algorithm),
+        ],
+    )
+
+
+_Handler = Callable[[_FunctionCall], object]
+_HANDLER_REGISTRY: dict[str, _Handler | str] = {
+    "dateadd_handler": _dateadd,
+    "datediff_handler": _datediff,
+    "datediff_big_handler": _datediff,
+    "datepart_handler": _datepart,
+    "datename_handler": _datename,
+    "charindex_handler": _charindex,
+    "timefromparts_handler": _timefromparts,
+    "eomonth_handler": _eomonth,
+    "quotename_handler": _quotename,
+    "string_split_handler": _string_split,
+    "stuff_handler": _stuff,
+    "json_value_handler": _json_value,
+    "json_query_handler": _json_query,
+    "json_modify_handler": _json_modify,
+    "hashbytes_handler": _hashbytes,
+    "str_handler": (
+        "STR formatting includes SQL Server width, rounding, overflow, and "
+        "right-padding rules; no plain cast is equivalent."
+    ),
+    "isdate_handler": (
+        "ISDATE depends on SQL Server language/dateformat and cannot be "
+        "represented by a generic PostgreSQL cast."
+    ),
+    "try_convert_handler": (
+        "TRY_CONVERT needs a safe-cast helper that catches PostgreSQL input "
+        "errors and depends on target type semantics."
+    ),
+    "try_cast_handler": (
+        "TRY_CAST needs a safe-cast helper that catches PostgreSQL input "
+        "errors and depends on target type semantics."
+    ),
+    "format_handler": (
+        "FORMAT uses .NET culture and format strings; convert its "
+        "format/culture explicitly."
+    ),
+    "patindex_handler": (
+        "PATINDEX wildcard semantics require translating SQL Server patterns "
+        "to PostgreSQL regular expressions."
+    ),
+    "openjson_handler": (
+        "OPENJSON is a table-valued function with schema and type-conversion "
+        "semantics not represented by this expression IR."
+    ),
+    "newsequentialid_handler": (
+        "NEWSEQUENTIALID is restricted to SQL Server defaults and has no "
+        "equivalent sequential PostgreSQL UUID generator."
+    ),
+}
+
+REGISTERED_HANDLERS = frozenset(_HANDLER_REGISTRY)
+IMPLEMENTED_HANDLERS = frozenset(
+    name for name, handler in _HANDLER_REGISTRY.items() if callable(handler)
+)

@@ -125,3 +125,75 @@ def load_syntax_mappings(
     for source_value, target_value in rows:
         mappings.setdefault(source_value.strip().upper(), target_value.strip())
     return mappings
+
+
+def load_function_rules(
+    source_dialect: str,
+    target_dialect: str,
+    functions: set[str] | list[str] | tuple[str, ...],
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """Load used function mappings and handler metadata in one query."""
+    from src.database.connection import SessionLocal
+    from src.database.models import ConversionCategory, ConversionMapping, RdbmsDialect
+
+    requested_names = {
+        item.strip().upper().removesuffix("()")
+        for item in functions
+        if item.strip()
+    }
+    if not requested_names:
+        return {}, {}, set()
+    requested_values = requested_names | {f"{name}()" for name in requested_names}
+
+    source_model = aliased(RdbmsDialect)
+    target_model = aliased(RdbmsDialect)
+    source_code = source_dialect.strip().upper()
+    target_code = target_dialect.strip().upper()
+    source_codes = {source_code}
+    target_codes = {target_code}
+    if source_codes & {"MSSQL", "SQLSERVER", "TSQL"}:
+        source_codes.update({"MSSQL", "SQLSERVER", "TSQL"})
+    if target_codes & {"POSTGRES", "POSTGRESQL", "PG"}:
+        target_codes.update({"POSTGRES", "POSTGRESQL", "PG"})
+
+    statement = (
+        select(
+            ConversionMapping.source_value,
+            ConversionMapping.target_value,
+            ConversionMapping.metadata_,
+        )
+        .join(ConversionCategory, ConversionCategory.category_id == ConversionMapping.category_id)
+        .join(source_model, source_model.dialect_id == ConversionMapping.source_dialect_id)
+        .join(target_model, target_model.dialect_id == ConversionMapping.target_dialect_id)
+        .where(
+            ConversionMapping.is_active.is_(True),
+            func.upper(ConversionCategory.category_name) == "FUNCTION",
+            func.upper(source_model.dialect_code).in_(source_codes),
+            func.upper(target_model.dialect_code).in_(target_codes),
+            func.upper(ConversionMapping.source_value).in_(requested_values),
+            source_model.is_active.is_(True),
+            target_model.is_active.is_(True),
+        )
+        .order_by(ConversionMapping.priority.asc(), ConversionMapping.mapping_id.asc())
+    )
+    with SessionLocal() as session:
+        rows = session.execute(statement).all()
+
+    mappings: dict[str, str] = {}
+    handlers: dict[str, str] = {}
+    handler_required: set[str] = set()
+    for source_value, target_value, mapping_metadata in rows:
+        source_name = source_value.strip().upper().removesuffix("()")
+        target = target_value.strip() if target_value else None
+        handler_name = (mapping_metadata or {}).get("handler_name")
+        handler_name = handler_name.strip() if handler_name else None
+        simple_function_target = bool(
+            target and re.fullmatch(r"[A-Za-z_][\w$]*\s*(?:\(\s*\))?", target)
+        )
+        if handler_name:
+            handlers.setdefault(source_name, handler_name)
+        if target and not (handler_name and simple_function_target):
+            mappings.setdefault(source_name, target)
+        if target and not handler_name and not simple_function_target:
+            handler_required.add(source_name)
+    return mappings, handlers, handler_required.difference(handlers)
