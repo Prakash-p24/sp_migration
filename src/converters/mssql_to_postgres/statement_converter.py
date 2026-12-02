@@ -2,10 +2,12 @@
 
 import re
 from copy import deepcopy
+from typing import Any
 
 from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressionConverter
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
+    find_mapped_function_calls,
     transpile_tsql_statement_to_postgres,
 )
 from src.ir.enums import SelectIntent, StatementKind
@@ -13,7 +15,7 @@ from src.ir.statements import Statement, UnsupportedStatement
 
 
 def build_variable_name_map(parameters, declarations) -> dict[str, str]:
-    """Map MSSQL variables to prefixed PostgreSQL identifiers."""
+    """Map MSSQL variables to PostgreSQL identifiers."""
     result = {}
     used_names = set()
     for item in [*parameters, *declarations]:
@@ -22,7 +24,10 @@ def build_variable_name_map(parameters, declarations) -> dict[str, str]:
         name = getattr(item, "name", "")
         source_name = name[1:] if name.startswith("@") else name
         if source_name:
-            target_name = f"p_{source_name.lower()}"
+            if getattr(item, "metadata", {}).get("declaration_kind") == "TABLE_VARIABLE":
+                target_name = source_name.lower()
+            else:
+                target_name = f"p_{source_name.lower()}"
             base_name = target_name
             suffix = 2
             while target_name in used_names:
@@ -41,9 +46,21 @@ class MSSQLStatementConverter:
         datatype_mappings: dict[str, str] | None = None,
         variable_names: dict[str, str] | None = None,
         syntax_mappings: dict[str, str] | None = None,
+        function_mappings: dict[str, str] | None = None,
+        function_handlers: dict[str, str] | None = None,
+        function_handler_options: dict[str, dict[str, Any]] | None = None,
     ):
-        self.expression_converter = MSSQLExpressionConverter(datatype_mappings)
+        self.expression_converter = MSSQLExpressionConverter(
+            datatype_mappings,
+            function_mappings,
+        )
+        self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
+        self.function_handlers = {
+            key.strip().upper(): value
+            for key, value in (function_handlers or {}).items()
+        }
+        self.function_handler_options = function_handler_options or {}
         self.syntax_mappings = {
             key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
         }
@@ -59,6 +76,9 @@ class MSSQLStatementConverter:
                     postgres_sql = transpile_tsql_statement_to_postgres(
                         source_sql,
                         variable_names=self.variable_names,
+                        function_handlers=self.function_handlers,
+                        datatype_mappings=self.datatype_mappings,
+                        function_handler_options=self.function_handler_options,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -168,12 +188,19 @@ class MSSQLStatementConverter:
                 source.original_sql,
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
+                function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {
                 **converted.metadata,
                 "sqlglot_fallback_reason": str(exc),
             }
+            if find_mapped_function_calls(
+                source.original_sql, self.function_handlers
+            ):
+                converted.metadata["semantic_function_translation_failed"] = True
             return False
 
         converted.metadata = {

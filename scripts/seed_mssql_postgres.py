@@ -101,7 +101,7 @@ CATEGORIES = [
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 454
+# Total Unique Rules: 455
 # =========================================================
 
 MAPPINGS = [
@@ -109,6 +109,7 @@ MAPPINGS = [
     ('DATA_TYPE', 'DECIMAL', 'NUMERIC', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TINYINT', 'SMALLINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BIT', 'BOOLEAN', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'VARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NVARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NCHAR', 'CHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NTEXT', 'TEXT', 'EXACT', None, 100, {}),
@@ -167,7 +168,20 @@ MAPPINGS = [
     ('FUNCTION', 'DATEDIFF()', 'date/time difference', 'PATTERN', 'datediff_handler', 90, {}),
     ('FUNCTION', 'DATEDIFF_BIG()', 'date/time difference', 'PATTERN', 'datediff_big_handler', 90, {}),
     ('FUNCTION', 'DATEPART()', 'EXTRACT()', 'PATTERN', 'datepart_handler', 90, {}),
-    ('FUNCTION', 'DATENAME()', 'TO_CHAR()', 'PATTERN', 'datename_handler', 90, {}),
+    ('FUNCTION', 'DATENAME()', 'TO_CHAR()', 'PATTERN', 'datename_handler', 90, {
+        'handler_options': {
+            'format_function': 'TO_CHAR',
+            'datepart_formats': {
+                'year': 'YYYY',
+                'quarter': 'Q',
+                'day': 'FMDD',
+                'doy': 'DDD',
+                'hour': 'HH24',
+                'minute': 'MI',
+                'second': 'SS',
+            },
+        },
+    }),
     ('FUNCTION', 'EOMONTH()', 'month end date expression', 'PATTERN', 'eomonth_handler', 90, {}),
     ('FUNCTION', 'DATEFROMPARTS()', 'MAKE_DATE()', 'PATTERN', 'datefromparts_handler', 90, {}),
     ('FUNCTION', 'TIMEFROMPARTS()', 'MAKE_TIME()', 'PATTERN', 'timefromparts_handler', 90, {}),
@@ -210,7 +224,18 @@ MAPPINGS = [
     ('SYSTEM_VARIABLE', 'SESSION_CONTEXT()', 'current_setting()', 'PATTERN', 'session_context_handler', 90, {}),
     ('EXPRESSION', 'STRING CONCATENATION (+)', '||', 'PATTERN', 'string_concat_handler', 90, {}),
     ('EXPRESSION', 'CAST()', 'CAST()', 'PATTERN', 'cast_handler', 100, {}),
-    ('EXPRESSION', 'CONVERT()', 'CAST() / TO_CHAR()', 'PATTERN', 'convert_handler', 90, {}),
+    ('EXPRESSION', 'CONVERT()', 'CAST() / TO_CHAR()', 'PATTERN', 'convert_handler', 90, {
+        'handler_options': {
+            'character_types': [
+                'CHAR', 'CHARACTER', 'VARCHAR', 'CHARACTER VARYING',
+                'NCHAR', 'NVARCHAR', 'TEXT',
+            ],
+            'format_function': 'TO_CHAR',
+            'style_formats': {
+                '120': 'YYYY-MM-DD HH24:MI:SS',
+            },
+        },
+    }),
     ('EXPRESSION', 'CASE', 'CASE', 'PATTERN', 'case_handler', 100, {}),
     ('EXPRESSION', 'NOT IN', 'NOT IN with NULL review', 'PATTERN', 'null_semantics_handler', 90, {}),
     ('CONSTRAINT', 'DEFAULT GETDATE()', 'DEFAULT CURRENT_TIMESTAMP', 'PATTERN', 'default_handler', 90, {}),

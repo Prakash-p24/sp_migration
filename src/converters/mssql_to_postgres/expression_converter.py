@@ -19,7 +19,6 @@ from src.ir.expressions import (
     WindowExpression,
 )
 from src.ir.procedure import VariableDeclaration
-from src.mappings.function_mapping import MSSQL_TO_POSTGRES as FUNCTION_MAPPING
 from src.mappings.operator_mapping import MSSQL_TO_POSTGRES as OPERATOR_MAPPING
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
 
@@ -27,8 +26,16 @@ from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeCon
 class MSSQLExpressionConverter:
     """Apply known function/operator mappings recursively to expression IR."""
 
-    def __init__(self, datatype_mappings: dict[str, str] | None = None):
+    def __init__(
+        self,
+        datatype_mappings: dict[str, str] | None = None,
+        function_mappings: dict[str, str] | None = None,
+    ):
         self.datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
+        self.function_mappings = {
+            source.strip().upper().removesuffix("()"): target.strip()
+            for source, target in (function_mappings or {}).items()
+        }
         self.applied_function_mappings: list[dict[str, str]] = []
         self.applied_operator_mappings: list[dict[str, str]] = []
 
@@ -46,18 +53,21 @@ class MSSQLExpressionConverter:
             return converted
         if isinstance(node, FunctionCall):
             converted = deepcopy(node)
-            mapped_name = FUNCTION_MAPPING.get(node.name.upper(), node.name)
-            if mapped_name != node.name and "(" not in mapped_name:
-                self._record(self.applied_function_mappings, node.name, mapped_name)
-            if "(" in mapped_name:
-                self._record(self.applied_function_mappings, node.name, mapped_name)
+            mapping = self.function_mappings.get(node.name.upper())
+            mapped_function = self._mapped_function_name(mapping) if mapping else None
+            if mapped_function and mapping and mapping.strip().endswith("()"):
+                self._record(self.applied_function_mappings, node.name, mapping)
+                converted.name = mapped_function
+                converted.arguments = [self.convert(item) for item in node.arguments]
+                return converted
+            if mapping and not node.arguments:
+                self._record(self.applied_function_mappings, node.name, mapping)
                 return RawExpression(
-                    source_text=mapped_name,
+                    source_text=mapping,
                     location=node.location,
                     original_sql=node.original_sql,
                     metadata=dict(node.metadata),
                 )
-            converted.name = mapped_name
             converted.arguments = [self.convert(item) for item in node.arguments]
             return converted
         if isinstance(node, BinaryExpression):
@@ -106,18 +116,17 @@ class MSSQLExpressionConverter:
 
     def _map_text(self, text: str) -> str:
         result = text
-        for source, target in FUNCTION_MAPPING.items():
-            if source in {"GETDATE", "GETUTCDATE"}:
-                result, count = re.subn(
-                    rf"\b{source}\s*\(\s*\)", target, result, flags=re.IGNORECASE
-                )
+        for source, target in self.function_mappings.items():
+            function_name = self._mapped_function_name(target)
+            if function_name and target.rstrip().endswith("()"):
+                pattern = rf"\b{re.escape(source)}\s*\("
+                replacement = f"{function_name}("
             else:
-                result, count = re.subn(
-                    rf"\b{source}\s*\(",
-                    f"{target}(",
-                    result,
-                    flags=re.IGNORECASE,
-                )
+                # Expression-valued DB rules can be applied generically when
+                # the source function has no arguments (for example GETUTCDATE).
+                pattern = rf"\b{re.escape(source)}\s*\(\s*\)"
+                replacement = target
+            result, count = re.subn(pattern, replacement, result, flags=re.IGNORECASE)
             if count:
                 self._record(self.applied_function_mappings, source, target)
         for source, target in OPERATOR_MAPPING.items():
@@ -125,6 +134,15 @@ class MSSQLExpressionConverter:
             if count:
                 self._record(self.applied_operator_mappings, source, target)
         return result
+
+    @staticmethod
+    def _mapped_function_name(target: str) -> str | None:
+        """Return a simple target function name; expressions need a handler."""
+        match = re.fullmatch(r"\s*([A-Za-z_][\w$]*)\s*\(\s*\)\s*", target)
+        if match:
+            return match.group(1)
+        match = re.fullmatch(r"\s*([A-Za-z_][\w$]*)\s*", target)
+        return match.group(1) if match else None
 
     @staticmethod
     def _record(collection: list[dict[str, str]], source: str, target: str) -> None:
