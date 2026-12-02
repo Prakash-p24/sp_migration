@@ -277,9 +277,9 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                     else self._source_text(ctx.rowset_function_limited()),
                     "set": assignments,
                     "set_expressions": assignment_expressions,
-                    **({"where": self._source_text(ctx.search_condition(0))}
+                    **({"where": self._source_text(ctx.search_condition())}
                        if ctx.search_condition() else {}),
-                    **({"where_expression": self._raw_expression(ctx.search_condition(0))}
+                    **({"where_expression": self._raw_expression(ctx.search_condition())}
                        if ctx.search_condition() else {}),
                 },
                 location=self._location(ctx),
@@ -307,7 +307,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 statement_type=StatementKind.DELETE,
                 attributes={
                     "table": self._source_text(ctx.delete_statement_from()),
-                    **({"where": self._source_text(ctx.search_condition(0))}
+                    **({"where": self._source_text(ctx.search_condition())}
                        if ctx.search_condition() else {}),
                 },
                 location=self._location(ctx),
