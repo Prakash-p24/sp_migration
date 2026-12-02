@@ -101,7 +101,13 @@ class MSSQLProcedureConverter:
                 })
         typed_nodes = [
             *converted.parameters,
-            *(item for item in converted.declarations if hasattr(item, "data_type")),
+            *(
+                item
+                for item in converted.declarations
+                if hasattr(item, "data_type")
+                and getattr(item, "metadata", {}).get("declaration_kind")
+                != "TABLE_VARIABLE"
+            ),
         ]
         if typed_nodes and not datatype_mappings:
             warnings.append({"code": "NO_DATA_TYPE_MAPPINGS_FOUND"})
@@ -123,6 +129,39 @@ class MSSQLProcedureConverter:
 
         for declaration in converted.declarations:
             if not hasattr(declaration, "data_type"):
+                continue
+            if (
+                getattr(declaration, "metadata", {}).get("declaration_kind")
+                == "TABLE_VARIABLE"
+            ):
+                if declaration.metadata.get("unsupported_features"):
+                    warnings.append({
+                        "code": "TABLE_VARIABLE_REQUIRES_REVIEW",
+                        "variable_name": declaration.name,
+                        "features": declaration.metadata["unsupported_features"],
+                        "location": self._location_text(declaration.location),
+                    })
+                columns = declaration.metadata.get("columns", [])
+                if not columns:
+                    warnings.append({
+                        "code": "TABLE_VARIABLE_REQUIRES_REVIEW",
+                        "variable_name": declaration.name,
+                        "features": ["No supported table-variable columns were found"],
+                        "location": self._location_text(declaration.location),
+                    })
+                for column in columns:
+                    source_type = column["data_type"]
+                    mapped, found = datatype_converter.convert_with_status(source_type)
+                    if found:
+                        column["target_data_type"] = mapped
+                    else:
+                        warnings.append({
+                            "code": "TYPE_MAPPING_NOT_FOUND",
+                            "source_type": source_type,
+                            "variable_name": declaration.name,
+                            "column_name": column["name"],
+                            "location": self._location_text(declaration.location),
+                        })
                 continue
             source_type = declaration.data_type
             mapped, found = datatype_converter.convert_with_status(source_type)
@@ -182,6 +221,7 @@ class MSSQLProcedureConverter:
                 "EXPRESSION_REQUIRES_REVIEW",
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
+                "TABLE_VARIABLE_REQUIRES_REVIEW",
                 "FUNCTION_HANDLER_REQUIRES_REVIEW",
                 "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
             }
@@ -262,6 +302,15 @@ class MSSQLProcedureConverter:
         found: set[str] = set()
 
         def visit(item):
+            if (
+                getattr(item, "metadata", {}).get("declaration_kind")
+                == "TABLE_VARIABLE"
+            ):
+                found.update(
+                    column["data_type"]
+                    for column in item.metadata.get("columns", [])
+                )
+                return
             if isinstance(item, Statement):
                 source_sql = item.original_sql or item.attributes.get("source_sql", "")
                 if item.statement_type in {

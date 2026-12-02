@@ -538,19 +538,50 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 )
             )
         if not declarations and ctx.LOCAL_ID():
-            type_context = (
-                ctx.table_type_definition()
-                or ctx.table_name()
-                or ctx.xml_type_definition()
-            )
+            table_type = ctx.table_type_definition()
+            type_context = table_type or ctx.table_name() or ctx.xml_type_definition()
             if type_context:
+                metadata = {"declaration_kind": "COMPLEX"}
+                if table_type:
+                    columns = []
+                    unsupported_features = []
+                    constraints = table_type.column_def_table_constraints()
+                    if constraints:
+                        for item in constraints.column_def_table_constraint():
+                            column = item.column_definition()
+                            if column is None or column.data_type() is None:
+                                unsupported_features.append(
+                                    f"Unsupported table-variable definition: {item.getText()}"
+                                )
+                                continue
+                            column_name = column.id_().getText()
+                            if column.column_definition_element():
+                                unsupported_features.append(
+                                    f"Unsupported column features for {column_name}"
+                                )
+                            columns.append(
+                                {
+                                    "name": column_name,
+                                    "data_type": column.data_type().getText(),
+                                    "quoted": column_name.startswith(("[", '"')),
+                                }
+                            )
+                    if table_type.table_type_indices():
+                        unsupported_features.append(
+                            "Table-variable indexes and table constraints are not supported"
+                        )
+                    metadata = {
+                        "declaration_kind": "TABLE_VARIABLE",
+                        "columns": columns,
+                        "unsupported_features": unsupported_features,
+                    }
                 declarations.append(
                     VariableDeclaration(
                         name=ctx.LOCAL_ID().getText().lstrip("@"),
                         data_type=self._source_text(type_context),
                         location=self._location(ctx),
                         original_sql=self._source_text(ctx),
-                        metadata={"declaration_kind": "COMPLEX"},
+                        metadata=metadata,
                     )
                 )
         return declarations

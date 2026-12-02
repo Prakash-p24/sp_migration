@@ -8,6 +8,8 @@ from src.database.migration_history import (
     create_migration_history,
     finish_migration_history,
 )
+from src.formatters.base import OutputFormattingError
+from src.formatters.registry import output_formatter_registry
 from src.generators.postgres_generator import PostgreSQLGenerator
 from src.parsers.mssql_parser import MSSQLParser
 from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
@@ -61,13 +63,31 @@ class MigrationPipeline:
             )
 
             stage = "sql_generation"
-            converted_code = PostgreSQLGenerator().generate(postgres_ir)
+            generated_code = PostgreSQLGenerator().generate(postgres_ir)
+            stage = "sql_formatting"
+            formatter = output_formatter_registry.get(target)
+            formatting_issues = []
+            try:
+                converted_code = formatter.format(generated_code)
+            except OutputFormattingError as exc:
+                converted_code = generated_code
+                formatting_issues.append({
+                    "severity": "warning",
+                    "stage": stage,
+                    "code": "OUTPUT_FORMATTING_SKIPPED",
+                    "message": str(exc),
+                })
+                logger.warning(
+                    "SQL formatting was skipped for migration %s; retaining generated SQL: %s",
+                    migration_id,
+                    exc,
+                )
             finish_migration_history(
                 migration_id,
                 status="COMPLETED",
                 procedure_name=procedure_name,
                 converted_code=converted_code,
-                issues=[],
+                issues=formatting_issues,
             )
         except Exception as exc:
             issues.append({
@@ -98,6 +118,7 @@ class MigrationPipeline:
                 "source": source,
                 "target": target,
                 "converted_code": converted_code,
+                "issues": formatting_issues,
             },
         }
 

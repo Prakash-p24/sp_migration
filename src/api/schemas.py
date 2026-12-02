@@ -21,6 +21,7 @@ class MigrationData(BaseModel):
     source: str
     target: str
     converted_code: str
+    issues: list[dict[str, str]] = Field(default_factory=list)
 
 
 class MigrationResponse(BaseModel):

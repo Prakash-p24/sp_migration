@@ -15,7 +15,7 @@ from src.ir.statements import Statement, UnsupportedStatement
 
 
 def build_variable_name_map(parameters, declarations) -> dict[str, str]:
-    """Map MSSQL variables to prefixed PostgreSQL identifiers."""
+    """Map MSSQL variables to PostgreSQL identifiers."""
     result = {}
     used_names = set()
     for item in [*parameters, *declarations]:
@@ -24,7 +24,10 @@ def build_variable_name_map(parameters, declarations) -> dict[str, str]:
         name = getattr(item, "name", "")
         source_name = name[1:] if name.startswith("@") else name
         if source_name:
-            target_name = f"p_{source_name.lower()}"
+            if getattr(item, "metadata", {}).get("declaration_kind") == "TABLE_VARIABLE":
+                target_name = source_name.lower()
+            else:
+                target_name = f"p_{source_name.lower()}"
             base_name = target_name
             suffix = 2
             while target_name in used_names:
