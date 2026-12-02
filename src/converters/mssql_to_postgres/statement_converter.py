@@ -2,6 +2,7 @@
 
 import re
 from copy import deepcopy
+from typing import Any
 
 from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressionConverter
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
@@ -44,6 +45,7 @@ class MSSQLStatementConverter:
         syntax_mappings: dict[str, str] | None = None,
         function_mappings: dict[str, str] | None = None,
         function_handlers: dict[str, str] | None = None,
+        function_handler_options: dict[str, dict[str, Any]] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(
             datatype_mappings,
@@ -55,6 +57,7 @@ class MSSQLStatementConverter:
             key.strip().upper(): value
             for key, value in (function_handlers or {}).items()
         }
+        self.function_handler_options = function_handler_options or {}
         self.syntax_mappings = {
             key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
         }
@@ -72,6 +75,7 @@ class MSSQLStatementConverter:
                         variable_names=self.variable_names,
                         function_handlers=self.function_handlers,
                         datatype_mappings=self.datatype_mappings,
+                        function_handler_options=self.function_handler_options,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -183,6 +187,7 @@ class MSSQLStatementConverter:
                 variable_names=self.variable_names,
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {

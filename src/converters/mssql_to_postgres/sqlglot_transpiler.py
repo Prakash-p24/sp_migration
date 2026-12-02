@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import Any
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
 from src.converters.mssql_to_postgres.function_handlers import (
@@ -25,6 +26,7 @@ def transpile_tsql_statement_to_postgres(
     variable_names: dict[str, str] | None = None,
     function_handlers: dict[str, str] | None = None,
     datatype_mappings: dict[str, str] | None = None,
+    function_handler_options: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -71,6 +73,8 @@ def transpile_tsql_statement_to_postgres(
                     function_aliases,
                     sqlglot,
                     matched_handlers,
+                    function_handler_options,
+                    datatype_mappings,
                 )
             )
             for item in expressions
@@ -139,10 +143,18 @@ def _apply_function_handler(
     aliases: dict[str, str],
     sqlglot,
     matched_handlers: set[str],
+    handler_options: dict[str, dict[str, Any]] | None = None,
+    datatype_mappings: dict[str, str] | None = None,
 ):
     try:
         return apply_mssql_function_handler(
-            node, handlers, aliases, sqlglot, matched_handlers
+            node,
+            handlers,
+            aliases,
+            sqlglot,
+            matched_handlers,
+            handler_options,
+            datatype_mappings,
         )
     except FunctionHandlerError as exc:
         raise SQLFragmentTranslationError(str(exc)) from exc

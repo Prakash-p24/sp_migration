@@ -48,7 +48,12 @@ class MSSQLProcedureConverter:
             for item in node.metadata.get("source_function_calls", [])
             if item.get("name")
         }
-        function_mappings, function_handlers, handler_required = load_function_rules(
+        (
+            function_mappings,
+            function_handlers,
+            handler_required,
+            function_handler_options,
+        ) = load_function_rules(
             node.header.source_dialect or "mssql",
             node.header.target_dialect or "postgres",
             source_functions,
@@ -62,6 +67,7 @@ class MSSQLProcedureConverter:
             syntax_mappings,
             function_mappings,
             function_handlers,
+            function_handler_options,
         )
         warnings: list[dict[str, str]] = []
         warned_functions: set[str] = set()

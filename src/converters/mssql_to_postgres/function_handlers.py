@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any, NamedTuple
+
+from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
 
 
 class FunctionHandlerError(ValueError):
@@ -16,6 +19,8 @@ class _FunctionCall(NamedTuple):
     arguments: list[Any]
     exp: Any
     sqlglot: Any
+    options: dict[str, Any]
+    datatype_mappings: dict[str, str]
 
 
 def apply_mssql_function_handler(
@@ -24,6 +29,8 @@ def apply_mssql_function_handler(
     aliases: dict[str, str],
     sqlglot,
     matched: set[str],
+    handler_options: dict[str, dict[str, Any]] | None = None,
+    datatype_mappings: dict[str, str] | None = None,
 ):
     """Rewrite a marked source-function call using its registered handler."""
     from sqlglot import exp
@@ -50,14 +57,29 @@ def apply_mssql_function_handler(
     arguments = [
         argument.transform(
             lambda child: apply_mssql_function_handler(
-                child, handlers, aliases, sqlglot, matched
+                child,
+                handlers,
+                aliases,
+                sqlglot,
+                matched,
+                handler_options,
+                datatype_mappings,
             )
         )
         if isinstance(argument, exp.Expression)
         else argument
         for argument in node.expressions
     ]
-    return handler(_FunctionCall(source_name, arguments, exp, sqlglot))
+    return handler(
+        _FunctionCall(
+            source_name,
+            arguments,
+            exp,
+            sqlglot,
+            (handler_options or {}).get(source_name, {}),
+            datatype_mappings or {},
+        )
+    )
 
 
 def _unit(value) -> str:
@@ -93,6 +115,17 @@ def _substitute(template, replacements, exp):
         if isinstance(item, exp.Column) and item.name in replacements
         else item
     )
+
+
+def _configured_function_name(call: _FunctionCall, option_name: str) -> str:
+    function_name = call.options.get(option_name)
+    if not isinstance(function_name, str) or not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_$]*", function_name
+    ):
+        raise FunctionHandlerError(
+            f"{call.source_name} requires a valid {option_name!r} in handler metadata."
+        )
+    return function_name
 
 
 def _dateadd(call: _FunctionCall):
@@ -179,6 +212,63 @@ def _datepart(call: _FunctionCall):
     return exp.Extract(this=exp.Var(this=unit), expression=args[1].copy())
 
 
+def _convert(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError(
+            "CONVERT requires a target type, expression, and optional style."
+        )
+
+    source_type = args[0].sql(dialect="tsql")
+    target_type, found_mapping = MSSQLDataTypeConverter(
+        call.datatype_mappings
+    ).convert_with_status(source_type)
+    if not found_mapping and source_type.upper().endswith("(MAX)"):
+        raise FunctionHandlerError(
+            f"CONVERT target type {source_type!r} requires a PostgreSQL type mapping."
+        )
+    target = exp.DataType.build(target_type)
+
+    if len(args) == 2:
+        return exp.Cast(this=args[1].copy(), to=target)
+
+    style = args[2]
+    if not isinstance(style, exp.Literal) or style.is_string:
+        raise FunctionHandlerError(
+            "CONVERT style must be a supported integer literal."
+        )
+    style_formats = call.options.get("style_formats", {})
+    if not isinstance(style_formats, dict):
+        raise FunctionHandlerError(
+            "CONVERT style_formats handler metadata must be a mapping."
+        )
+    format_string = style_formats.get(str(style.this))
+    if not isinstance(format_string, str) or not format_string:
+        raise FunctionHandlerError(
+            f"CONVERT style {style.this!r} has no configured PostgreSQL format."
+        )
+
+    character_types = call.options.get("character_types", [])
+    if not isinstance(character_types, list):
+        raise FunctionHandlerError(
+            "CONVERT character_types handler metadata must be a list."
+        )
+    target_base = target_type.split("(", 1)[0].strip().upper()
+    if target_base not in {str(item).strip().upper() for item in character_types}:
+        raise FunctionHandlerError(
+            "CONVERT styles are configured only for character target types."
+        )
+
+    formatted = exp.Anonymous(
+        this=_configured_function_name(call, "format_function"),
+        expressions=[
+            args[1].copy(),
+            exp.Literal.string(format_string),
+        ],
+    )
+    return exp.Cast(this=formatted, to=target)
+
+
 def _datename(call: _FunctionCall):
     args, exp = call.arguments, call.exp
     if len(args) != 2:
@@ -189,20 +279,22 @@ def _datename(call: _FunctionCall):
             "DATENAME month/weekday output depends on SQL Server language and "
             "PostgreSQL lc_time; configure an explicit locale mapping."
         )
-    patterns = {
-        "year": "YYYY",
-        "quarter": "Q",
-        "day": "FMDD",
-        "doy": "DDD",
-        "hour": "HH24",
-        "minute": "MI",
-        "second": "SS",
-    }
+    patterns = call.options.get("datepart_formats")
+    if not isinstance(patterns, dict):
+        raise FunctionHandlerError(
+            "DATENAME datepart_formats handler metadata must be a mapping."
+        )
     pattern = patterns.get(unit)
     if pattern is None:
-        raise FunctionHandlerError(f"DATENAME does not support datepart {unit!r}.")
+        raise FunctionHandlerError(
+            f"DATENAME datepart {unit!r} has no configured PostgreSQL format."
+        )
+    if not isinstance(pattern, str) or not pattern:
+        raise FunctionHandlerError(
+            f"DATENAME format for datepart {unit!r} must be a non-empty string."
+        )
     return exp.Anonymous(
-        this="TO_CHAR",
+        this=_configured_function_name(call, "format_function"),
         expressions=[args[1].copy(), exp.Literal.string(pattern)],
     )
 
@@ -587,6 +679,7 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "datediff_handler": _datediff,
     "datediff_big_handler": _datediff,
     "datepart_handler": _datepart,
+    "convert_handler": _convert,
     "datename_handler": _datename,
     "charindex_handler": _charindex,
     "timefromparts_handler": _timefromparts,
