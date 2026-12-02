@@ -1,4 +1,4 @@
-"""PostgreSQL-aware formatting for generated procedures and embedded DML."""
+"""PostgreSQL-aware formatting for generated procedures and embedded SQL."""
 
 import re
 
@@ -17,7 +17,7 @@ _BODY_END = re.compile(r"(?m)^\$sp_migration\$;?[ \t]*$")
 
 
 class PostgreSQLFormatter(BaseOutputFormatter):
-    """Pretty-print generated PostgreSQL DML without rewriting PL/pgSQL blocks."""
+    """Pretty-print generated SQL without rewriting PL/pgSQL control flow."""
 
     def format(self, generated_sql: str) -> str:
         try:
@@ -108,15 +108,34 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 + pretty_query.replace("\n", "\n" + query_indent)
             )
         else:
-            pretty_statement = self._render_dml(statement, sqlglot, exp)
+            pretty_statement = self._render_dml(
+                statement,
+                sqlglot,
+                exp,
+                allow_plpgsql_select_into=kind in {"SELECT", "WITH"},
+            )
             formatted = indent + pretty_statement.replace(
                 "\n", "\n" + indent
             )
         return formatted + (";" if semicolon else "")
 
-    def _render_dml(self, statement: str, sqlglot, exp) -> str:
-        original_expression = sqlglot.parse_one(statement, read="postgres")
-        protected, replacements = self._protect_literals(statement)
+    def _render_dml(
+        self,
+        statement: str,
+        sqlglot,
+        exp,
+        *,
+        allow_plpgsql_select_into: bool = False,
+    ) -> str:
+        parseable_statement = statement
+        into_restore = None
+        if allow_plpgsql_select_into:
+            parseable_statement, into_restore = self._replace_plpgsql_into_targets(
+                statement
+            )
+
+        original_expression = sqlglot.parse_one(parseable_statement, read="postgres")
+        protected, replacements = self._protect_literals(parseable_statement)
         expression = sqlglot.parse_one(protected, read="postgres")
         if not isinstance(
             expression,
@@ -134,7 +153,141 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 "Formatting changed the parsed PostgreSQL statement; "
                 "the original statement must be retained."
             )
+        if into_restore is not None:
+            marker, original_clause = into_restore
+            marker_pattern = re.compile(
+                rf"\bINTO\s+{re.escape(marker)}\b",
+                flags=re.IGNORECASE,
+            )
+            if len(marker_pattern.findall(formatted)) != 1:
+                raise OutputFormattingError(
+                    "Could not safely restore PL/pgSQL SELECT INTO targets."
+                )
+            formatted = marker_pattern.sub(
+                lambda _: original_clause,
+                formatted,
+            )
         return formatted
+
+    @classmethod
+    def _replace_plpgsql_into_targets(
+        cls, statement: str
+    ) -> tuple[str, tuple[str, str] | None]:
+        keywords = cls._top_level_keyword_positions(statement)
+        into = next(
+            ((start, end) for word, start, end in keywords if word == "INTO"),
+            None,
+        )
+        if into is None:
+            return statement, None
+
+        into_start, into_end = into
+        clause_end = next(
+            (
+                start
+                for word, start, _ in keywords
+                if start > into_end
+                and word in {
+                    "FROM",
+                    "WHERE",
+                    "GROUP",
+                    "HAVING",
+                    "WINDOW",
+                    "ORDER",
+                    "LIMIT",
+                    "OFFSET",
+                    "FETCH",
+                    "FOR",
+                }
+            ),
+            len(statement),
+        )
+        clause = statement[into_start:clause_end].rstrip()
+        target_text = statement[into_end:clause_end]
+        strict_match = re.match(r"\s*STRICT\b", target_text, flags=re.IGNORECASE)
+        if strict_match:
+            target_text = target_text[strict_match.end():]
+        if not cls._has_top_level_comma(target_text):
+            return statement, None
+
+        marker = "__spmig_plpgsql_into_targets"
+        while marker.casefold() in statement.casefold():
+            marker = "_" + marker
+        rewritten = (
+            statement[:into_start]
+            + f"INTO {marker} "
+            + statement[clause_end:]
+        )
+        return rewritten, (marker, clause)
+
+    @classmethod
+    def _top_level_keyword_positions(
+        cls, statement: str
+    ) -> list[tuple[str, int, int]]:
+        positions = []
+        index = 0
+        depth = 0
+        while index < len(statement):
+            if statement.startswith("--", index):
+                newline = statement.find("\n", index + 2)
+                index = len(statement) if newline < 0 else newline + 1
+                continue
+            if statement.startswith("/*", index):
+                index = cls._block_comment_end(statement, index)
+                continue
+            if statement[index] in {"'", '"'}:
+                index = cls._quoted_end(statement, index, statement[index])
+                continue
+            if statement[index] == "$":
+                index = cls._dollar_quoted_end(statement, index)
+                continue
+            if statement[index] in "([":
+                depth += 1
+                index += 1
+                continue
+            if statement[index] in ")]":
+                depth = max(0, depth - 1)
+                index += 1
+                continue
+            if statement[index].isalpha() or statement[index] == "_":
+                start = index
+                index += 1
+                while index < len(statement) and (
+                    statement[index].isalnum() or statement[index] in "_$"
+                ):
+                    index += 1
+                if depth == 0:
+                    positions.append((statement[start:index].upper(), start, index))
+                continue
+            index += 1
+        return positions
+
+    @classmethod
+    def _has_top_level_comma(cls, statement: str) -> bool:
+        index = 0
+        depth = 0
+        while index < len(statement):
+            if statement.startswith("--", index):
+                newline = statement.find("\n", index + 2)
+                index = len(statement) if newline < 0 else newline + 1
+                continue
+            if statement.startswith("/*", index):
+                index = cls._block_comment_end(statement, index)
+                continue
+            if statement[index] in {"'", '"'}:
+                index = cls._quoted_end(statement, index, statement[index])
+                continue
+            if statement[index] == "$":
+                index = cls._dollar_quoted_end(statement, index)
+                continue
+            if statement[index] in "([":
+                depth += 1
+            elif statement[index] in ")]":
+                depth = max(0, depth - 1)
+            elif statement[index] == "," and depth == 0:
+                return True
+            index += 1
+        return False
 
     @classmethod
     def _protect_literals(cls, statement: str) -> tuple[str, list[tuple[str, str]]]:
