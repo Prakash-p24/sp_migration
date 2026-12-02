@@ -117,6 +117,25 @@ class MSSQLIRVisitor(TSqlParserVisitor):
 
         control = self._find_outer_control(clause)
         if control is None:
+            print_statement = next(
+                (
+                    node
+                    for node in self._walk(clause)
+                    if isinstance(node, TSqlParser.Print_statementContext)
+                ),
+                None,
+            )
+            if print_statement and print_statement.expression():
+                return Statement(
+                    statement_type=StatementKind.OUTPUT,
+                    attributes={
+                        "output_kind": "PRINT",
+                        "message": self._source_text(print_statement.expression()),
+                    },
+                    location=self._location(print_statement),
+                    original_sql=self._source_text(print_statement),
+                    metadata={"source_dialect": "mssql"},
+                )
             if clause.ddl_clause():
                 source_sql = self._source_text(clause.ddl_clause())
                 normalized = source_sql.lstrip().upper()
@@ -172,7 +191,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 statement_type=StatementKind.IF,
                 attributes={
                     "condition": self._source_text(node.search_condition()),
-                    "condition_expression": self._raw_expression(
+                    "condition_expression": self._condition_expression(
                         node.search_condition()
                     ),
                 },
@@ -194,7 +213,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 attributes={
                     "loop_type": "WHILE",
                     "condition": self._source_text(node.search_condition()),
-                    "condition_expression": self._raw_expression(
+                    "condition_expression": self._condition_expression(
                         node.search_condition()
                     ),
                 },
@@ -629,6 +648,54 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             original_sql=text,
             metadata={"source_dialect": "mssql", "expression_unclassified": True},
         )
+
+    @classmethod
+    def _condition_expression(cls, ctx):
+        expression = cls._raw_expression(ctx)
+        if expression is None:
+            return None
+
+        import sqlglot
+        from sqlglot import exp
+        from sqlglot.errors import SqlglotError
+
+        try:
+            parsed = sqlglot.parse_one(
+                f"SELECT {expression.source_text}",
+                read="tsql",
+            )
+        except SqlglotError:
+            return expression
+
+        condition = parsed.expressions[0] if isinstance(parsed, exp.Select) else None
+        boolean_nodes = (
+            exp.And,
+            exp.Or,
+            exp.Not,
+            exp.EQ,
+            exp.NEQ,
+            exp.GT,
+            exp.GTE,
+            exp.LT,
+            exp.LTE,
+        )
+        supported_nodes = (
+            *boolean_nodes,
+            exp.Paren,
+            exp.Parameter,
+            exp.Var,
+            exp.Literal,
+            exp.Boolean,
+            exp.Null,
+            exp.Column,
+            exp.Identifier,
+        )
+        if (
+            isinstance(condition, boolean_nodes)
+            and all(isinstance(node, supported_nodes) for node in condition.walk())
+        ):
+            expression.metadata["expression_unclassified"] = False
+        return expression
 
     @staticmethod
     def _children(node):

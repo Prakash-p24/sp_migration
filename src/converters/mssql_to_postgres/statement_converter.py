@@ -39,7 +39,7 @@ def build_variable_name_map(parameters, declarations) -> dict[str, str]:
 
 
 class MSSQLStatementConverter:
-    """Convert embedded DML while retaining IR for generator fallbacks."""
+    """Convert common statements and procedural output nodes."""
 
     def __init__(
         self,
@@ -49,6 +49,7 @@ class MSSQLStatementConverter:
         function_mappings: dict[str, str] | None = None,
         function_handlers: dict[str, str] | None = None,
         function_handler_options: dict[str, dict[str, Any]] | None = None,
+        output_mappings: dict[str, dict[str, str]] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(
             datatype_mappings,
@@ -61,6 +62,10 @@ class MSSQLStatementConverter:
             for key, value in (function_handlers or {}).items()
         }
         self.function_handler_options = function_handler_options or {}
+        self.output_mappings = {
+            key.strip().upper(): value
+            for key, value in (output_mappings or {}).items()
+        }
         self.syntax_mappings = {
             key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
         }
@@ -98,27 +103,78 @@ class MSSQLStatementConverter:
                     "conversion_status": "unsupported",
                 }
         else:
-            mapped_set_option = self._map_set_option(node, converted)
-            if mapped_set_option:
-                converted.attributes = deepcopy(node.attributes)
-                translated = True
-            else:
-                translated = self._translate_embedded_sql(node, converted)
-            if translated:
-                # SQLGlot's complete statement is authoritative on this path.
-                # Keep source attributes for IR structure/intention, but don't
-                # run a second syntax rewrite over expressions SQLGlot handled.
-                converted.attributes = deepcopy(node.attributes)
-            else:
-                # SQLGlot failed or this is procedural IR, so prepare the
-                # structured expressions for the Python generator fallback.
-                converted.attributes = {
-                    key: self._convert_attribute(value)
-                    for key, value in node.attributes.items()
-                }
+            mapped_output = self._map_output_statement(node, converted)
+            if not mapped_output:
+                mapped_set_option = self._map_set_option(node, converted)
+                if mapped_set_option:
+                    converted.attributes = deepcopy(node.attributes)
+                    translated = True
+                else:
+                    translated = self._translate_embedded_sql(node, converted)
+                if translated:
+                    # SQLGlot's complete statement is authoritative on this path.
+                    # Keep source attributes for IR structure/intention, but don't
+                    # run a second syntax rewrite over expressions SQLGlot handled.
+                    converted.attributes = deepcopy(node.attributes)
+                else:
+                    # SQLGlot failed or this is procedural IR, so prepare the
+                    # structured expressions for the Python generator fallback.
+                    converted.attributes = {
+                        key: self._convert_attribute(value)
+                        for key, value in node.attributes.items()
+                    }
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
+
+    def _map_output_statement(self, source: Statement, converted: Statement) -> bool:
+        if source.statement_type != StatementKind.OUTPUT:
+            return False
+
+        output_kind = str(source.attributes.get("output_kind", "")).upper()
+        mapping = self.output_mappings.get(output_kind)
+        converted.attributes = deepcopy(source.attributes)
+        if mapping is None:
+            converted.metadata = {
+                **converted.metadata,
+                "output_mapping_missing": True,
+            }
+            return True
+
+        message = str(source.attributes.get("message", "")).strip()
+        try:
+            postgres_select = transpile_tsql_statement_to_postgres(
+                f"SELECT {message}",
+                "select",
+                variable_names=self.variable_names,
+                function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
+            )
+        except SQLFragmentTranslationError as exc:
+            converted.metadata = {
+                **converted.metadata,
+                "output_translation_error": str(exc),
+                "output_mapping": mapping,
+            }
+            return True
+
+        select_match = re.match(r"(?is)^\s*SELECT\s+(.*)$", postgres_select)
+        if select_match is None:
+            converted.metadata = {
+                **converted.metadata,
+                "output_translation_error": (
+                    "Could not extract the translated PRINT expression."
+                ),
+                "output_mapping": mapping,
+            }
+            return True
+        converted.attributes["postgres_message"] = select_match.group(1).strip()
+        converted.metadata = {
+            **converted.metadata,
+            "output_mapping": mapping,
+        }
+        return True
 
     def _map_set_option(self, source: Statement, converted: Statement) -> bool:
         """Use a database rule for SET options, otherwise omit the directive."""

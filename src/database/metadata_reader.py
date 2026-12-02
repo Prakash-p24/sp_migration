@@ -1,10 +1,24 @@
 """Read conversion metadata required by the migration pipeline."""
 
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import aliased
+
+
+@dataclass(frozen=True)
+class ProcedureMappings:
+    data_types: dict[str, str] = field(default_factory=dict)
+    syntax: dict[str, str] = field(default_factory=dict)
+    outputs: dict[str, dict[str, str]] = field(default_factory=dict)
+    function_mappings: dict[str, str] = field(default_factory=dict)
+    function_handlers: dict[str, str] = field(default_factory=dict)
+    handler_required: set[str] = field(default_factory=set)
+    function_handler_options: dict[str, dict[str, Any]] = field(
+        default_factory=dict
+    )
 
 
 def _dialect_codes(source_dialect: str, target_dialect: str) -> tuple[set[str], set[str]]:
@@ -69,16 +83,15 @@ def _load_mapping_rows(
         return session.execute(statement).all()
 
 
-def load_data_type_mappings(
-    source_dialect: str,
-    target_dialect: str,
-    source_types: set[str] | list[str] | tuple[str, ...],
-) -> dict[str, str]:
-    """Load only DATA_TYPE rules needed by this procedure, in one query.
+def _normalize_constructs(
+    values: set[str] | list[str] | tuple[str, ...],
+) -> set[str]:
+    return {value.strip().upper() for value in values if value.strip()}
 
-    The returned keys are normalized source type names. Priority ordering makes
-    the selected target deterministic if legacy data contains duplicate rules.
-    """
+
+def _normalize_data_types(
+    source_types: set[str] | list[str] | tuple[str, ...],
+) -> set[str]:
     lookup_types: set[str] = set()
     for source_type in source_types:
         normalized = " ".join(source_type.strip().upper().split())
@@ -88,83 +101,85 @@ def load_data_type_mappings(
         base_match = re.match(r"^([A-Z_][A-Z0-9_ ]*)\s*\(", normalized)
         if base_match:
             lookup_types.add(" ".join(base_match.group(1).split()))
-    if not lookup_types:
-        return {}
-
-    rows = _load_mapping_rows(
-        source_dialect,
-        target_dialect,
-        lookup_types,
-        {"DATA_TYPE"},
-    )
-
-    mappings: dict[str, str] = {}
-    for source_value, target_value, _, _ in rows:
-        if target_value is None:
-            continue
-        normalized = " ".join(source_value.strip().upper().split())
-        mappings.setdefault(normalized, target_value.strip())
-    return mappings
+    return lookup_types
 
 
-def load_syntax_mappings(
-    source_dialect: str,
-    target_dialect: str,
-    constructs: set[str] | list[str] | tuple[str, ...],
-) -> dict[str, str]:
-    """Load only syntax rules needed by the supplied procedure from metadata."""
-    requested = {item.strip().upper() for item in constructs if item.strip()}
-    if not requested:
-        return {}
-
-    rows = _load_mapping_rows(
-        source_dialect,
-        target_dialect,
-        requested,
-        {"SYNTAX"},
-    )
-
-    mappings: dict[str, str] = {}
-    for source_value, target_value, _, _ in rows:
-        if target_value is None:
-            continue
-        mappings.setdefault(source_value.strip().upper(), target_value.strip())
-    return mappings
-
-
-def load_function_rules(
-    source_dialect: str,
-    target_dialect: str,
+def _normalize_function_values(
     functions: set[str] | list[str] | tuple[str, ...],
-) -> tuple[
-    dict[str, str],
-    dict[str, str],
-    set[str],
-    dict[str, dict[str, Any]],
-]:
-    """Load handler rules for source function names across mapping categories."""
-    from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
-
-    requested_names = {
-        item.strip().upper().removesuffix("()")
-        for item in functions
-        if item.strip()
+) -> set[str]:
+    names = {
+        function.strip().upper().removesuffix("()")
+        for function in functions
+        if function.strip()
     }
-    if not requested_names:
-        return {}, {}, set(), {}
-    requested_values = requested_names | {f"{name}()" for name in requested_names}
+    return names | {f"{name}()" for name in names}
 
-    rows = _load_mapping_rows(
-        source_dialect,
-        target_dialect,
-        requested_values,
-    )
+
+def _matching_rows(rows, requested: set[str], category: str | None = None):
+    normalized_category = category.upper() if category else None
+    for row in rows:
+        source_value, _, _, category_name = row
+        if source_value.strip().upper() not in requested:
+            continue
+        if (
+            normalized_category is not None
+            and category_name.strip().upper() != normalized_category
+        ):
+            continue
+        yield row
+
+
+def _build_data_type_mappings(rows, requested: set[str]) -> dict[str, str]:
+    mappings = {}
+    for source_value, target_value, _, _ in _matching_rows(
+        rows, requested, "DATA_TYPE"
+    ):
+        if target_value is not None:
+            normalized = " ".join(source_value.strip().upper().split())
+            mappings.setdefault(normalized, target_value.strip())
+    return mappings
+
+
+def _build_syntax_mappings(rows, requested: set[str]) -> dict[str, str]:
+    mappings = {}
+    for source_value, target_value, _, _ in _matching_rows(
+        rows, requested, "SYNTAX"
+    ):
+        if target_value is not None:
+            mappings.setdefault(source_value.strip().upper(), target_value.strip())
+    return mappings
+
+
+def _build_output_mappings(
+    rows, requested: set[str]
+) -> dict[str, dict[str, str]]:
+    mappings = {}
+    for source_value, target_value, mapping_metadata, _ in _matching_rows(
+        rows, requested, "OUTPUT"
+    ):
+        if target_value is None:
+            continue
+        handler_name = (mapping_metadata or {}).get("handler_name")
+        mappings.setdefault(
+            source_value.strip().upper(),
+            {
+                "target": target_value.strip(),
+                "handler_name": handler_name.strip() if handler_name else "",
+            },
+        )
+    return mappings
+
+
+def _build_function_rules(rows, requested_values: set[str]):
+    from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
 
     mappings: dict[str, str] = {}
     handlers: dict[str, str] = {}
     handler_required: set[str] = set()
     handler_options: dict[str, dict[str, Any]] = {}
-    for source_value, target_value, mapping_metadata, category_name in rows:
+    for source_value, target_value, mapping_metadata, category_name in _matching_rows(
+        rows, requested_values
+    ):
         source_name = source_value.strip().upper().removesuffix("()")
         target = target_value.strip() if target_value else None
         handler_name = (mapping_metadata or {}).get("handler_name")
@@ -188,3 +203,42 @@ def load_function_rules(
         if target and not handler_name and not simple_function_target:
             handler_required.add(source_name)
     return mappings, handlers, handler_required.difference(handlers), handler_options
+
+
+def load_procedure_mappings(
+    source_dialect: str,
+    target_dialect: str,
+    *,
+    source_types: set[str] | list[str] | tuple[str, ...],
+    syntax_constructs: set[str] | list[str] | tuple[str, ...],
+    outputs: set[str] | list[str] | tuple[str, ...],
+    functions: set[str] | list[str] | tuple[str, ...],
+) -> ProcedureMappings:
+    """Load all mappings used by a procedure with one database query."""
+    data_type_values = _normalize_data_types(source_types)
+    syntax_values = _normalize_constructs(syntax_constructs)
+    output_values = _normalize_constructs(outputs)
+    function_values = _normalize_function_values(functions)
+    requested_values = (
+        data_type_values | syntax_values | output_values | function_values
+    )
+    rows = _load_mapping_rows(
+        source_dialect,
+        target_dialect,
+        requested_values,
+    )
+    (
+        function_mappings,
+        function_handlers,
+        handler_required,
+        function_handler_options,
+    ) = _build_function_rules(rows, function_values)
+    return ProcedureMappings(
+        data_types=_build_data_type_mappings(rows, data_type_values),
+        syntax=_build_syntax_mappings(rows, syntax_values),
+        outputs=_build_output_mappings(rows, output_values),
+        function_mappings=function_mappings,
+        function_handlers=function_handlers,
+        handler_required=handler_required,
+        function_handler_options=function_handler_options,
+    )

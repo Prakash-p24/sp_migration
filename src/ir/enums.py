@@ -12,6 +12,7 @@ class StatementKind(StrEnum):
     IF = "IF"
     LOOP = "LOOP"
     ASSIGNMENT = "ASSIGNMENT"
+    OUTPUT = "OUTPUT"
     CALL = "CALL"
     CURSOR = "CURSOR"
     TRANSACTION = "TRANSACTION"
