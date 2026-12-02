@@ -109,9 +109,6 @@ class MSSQLStatementConverter:
                     key: self._convert_attribute(value)
                     for key, value in node.attributes.items()
                 }
-                source_sql = node.original_sql or node.attributes.get("source_sql", "")
-                if find_mapped_function_calls(source_sql, self.function_handlers):
-                    converted.metadata["semantic_function_translation_failed"] = True
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted

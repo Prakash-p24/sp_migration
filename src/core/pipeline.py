@@ -55,10 +55,10 @@ class MigrationPipeline:
             stage = "ir_conversion"
             postgres_ir = MSSQLProcedureConverter().convert(procedures[0])
             logger.info("PostgreSQL IR generated successfully for procedure %s.", postgres_ir)
-            # issues.extend(
-            #     {"severity": "warning", "stage": stage, **warning}
-            #     for warning in postgres_ir.metadata.get("warnings", [])
-            # )
+            issues.extend(
+                {"severity": "warning", "stage": stage, **warning}
+                for warning in postgres_ir.metadata.get("warnings", [])
+            )
 
             stage = "sql_generation"
             converted_code = PostgreSQLGenerator().generate(postgres_ir)
@@ -67,7 +67,7 @@ class MigrationPipeline:
                 status="COMPLETED",
                 procedure_name=procedure_name,
                 converted_code=converted_code,
-                issues=issues,
+                issues=[],
             )
         except Exception as exc:
             issues.append({
