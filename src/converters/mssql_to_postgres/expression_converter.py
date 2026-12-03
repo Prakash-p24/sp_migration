@@ -19,8 +19,8 @@ from src.ir.expressions import (
     WindowExpression,
 )
 from src.ir.procedure import VariableDeclaration
-from src.mappings.operator_mapping import MSSQL_TO_POSTGRES as OPERATOR_MAPPING
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
+from src.converters.mssql_to_postgres.sqlglot_transpiler import rewrite_tsql_operators
 
 
 class MSSQLExpressionConverter:
@@ -30,11 +30,16 @@ class MSSQLExpressionConverter:
         self,
         datatype_mappings: dict[str, str] | None = None,
         function_mappings: dict[str, str] | None = None,
+        operator_mappings: dict[str, str] | None = None,
     ):
         self.datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         self.function_mappings = {
             source.strip().upper().removesuffix("()"): target.strip()
             for source, target in (function_mappings or {}).items()
+        }
+        self.operator_mappings = {
+            source.strip().upper(): target
+            for source, target in (operator_mappings or {}).items()
         }
         self.applied_function_mappings: list[dict[str, str]] = []
         self.applied_operator_mappings: list[dict[str, str]] = []
@@ -72,7 +77,9 @@ class MSSQLExpressionConverter:
             return converted
         if isinstance(node, BinaryExpression):
             converted = deepcopy(node)
-            converted.operator = OPERATOR_MAPPING.get(node.operator, node.operator)
+            converted.operator = self.operator_mappings.get(
+                node.operator.strip().upper(), node.operator
+            )
             converted.left = self.convert(node.left) if node.left else None
             converted.right = self.convert(node.right) if node.right else None
             return converted
@@ -129,10 +136,15 @@ class MSSQLExpressionConverter:
             result, count = re.subn(pattern, replacement, result, flags=re.IGNORECASE)
             if count:
                 self._record(self.applied_function_mappings, source, target)
-        for source, target in OPERATOR_MAPPING.items():
-            result, count = re.subn(re.escape(source), target, result)
-            if count:
-                self._record(self.applied_operator_mappings, source, target)
+        result, applied_operators = rewrite_tsql_operators(
+            result, self.operator_mappings
+        )
+        for mapping in applied_operators:
+            self._record(
+                self.applied_operator_mappings,
+                mapping["source"],
+                mapping["target"],
+            )
         return result
 
     @staticmethod

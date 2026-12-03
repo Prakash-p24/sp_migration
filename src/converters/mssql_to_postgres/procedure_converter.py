@@ -15,7 +15,6 @@ from src.database.metadata_reader import load_procedure_mappings
 from src.ir.procedure import Procedure
 from src.ir.enums import StatementKind
 from src.ir.statements import Statement, UnsupportedStatement
-from src.mappings.operator_mapping import MSSQL_TO_POSTGRES as OPERATOR_MAPPINGS
 
 
 class MSSQLProcedureConverter:
@@ -54,6 +53,7 @@ class MSSQLProcedureConverter:
         function_handlers = loaded_mappings.function_handlers
         handler_required = loaded_mappings.handler_required
         function_handler_options = loaded_mappings.function_handler_options
+        operator_mappings = loaded_mappings.operator_mappings
 
         converted = deepcopy(node)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
@@ -65,6 +65,7 @@ class MSSQLProcedureConverter:
             function_handlers,
             function_handler_options,
             output_mappings,
+            operator_mappings,
         )
         warnings: list[dict[str, str]] = []
         warned_functions: set[str] = set()
@@ -186,22 +187,24 @@ class MSSQLProcedureConverter:
         warnings.extend(self._raw_expression_warnings(converted.body))
         converted.header.target_dialect = "postgres"
         expression_converter = statement_converter.expression_converter
-        source_sql = node.original_sql or ""
         available_functions = function_mappings
-        available_operators = {
-            source: target
-            for source, target in OPERATOR_MAPPINGS.items()
-            if source in source_sql
-        }
+        available_operators = operator_mappings
         applied_types = [
             *datatype_converter.applied_mappings,
             *expression_converter.datatype_converter.applied_mappings,
         ]
         applied_types = list({(item["source"], item["target"]): item for item in applied_types}.values())
+        applied_operators = list({
+            (item["source"], item["target"]): item
+            for item in (
+                *expression_converter.applied_operator_mappings,
+                *statement_converter.applied_operator_mappings,
+            )
+        }.values())
         applied_mappings = {
             "data_types": applied_types,
             "functions": expression_converter.applied_function_mappings,
-            "operators": expression_converter.applied_operator_mappings,
+            "operators": applied_operators,
             "syntax_rules": ([{"source": key, "target": value} for key, value in syntax_mappings.items()]
                              if syntax_constructs else []),
         }

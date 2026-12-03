@@ -101,7 +101,7 @@ CATEGORIES = [
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 455
+# Total Unique Rules: 466
 # =========================================================
 
 MAPPINGS = [
@@ -455,13 +455,24 @@ MAPPINGS = [
     ('AGGREGATE', 'VAR', 'var_samp', 'EXACT', 'aggregate_sample_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'VARP', 'var_pop', 'EXACT', 'aggregate_population_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'CHECKSUM_AGG', 'custom aggregate / review', 'CONTEXT', 'checksum_agg_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'No equivalent checksum aggregate; define validation-specific replacement.'}),
-    ('OPERATOR', '! =', '<>', 'EXACT', 'operator_spacing_normalizer', 40, {'level': 4, 'auto_convert': True}),
+    ('OPERATOR', '!<', '>=', 'EXACT', None, 100, {}),
+    ('OPERATOR', '!>', '<=', 'EXACT', None, 100, {}),
+    ('OPERATOR', '!=', '<>', 'EXACT', None, 100, {}),
     ('OPERATOR', '+=', 'x := x + value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'T-SQL compound assignment must be rewritten as an assignment expression/statement.'}),
     ('OPERATOR', '-=', 'x := x - value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '*=', 'x := x * value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '/=', 'x := x / value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('OPERATOR', '%', '%', 'EXACT', 'modulo_operator_conversion', 40, {'level': 4, 'auto_convert': True}),
-    ('OPERATOR', 'ISNULL predicate', 'IS NULL', 'CONTEXT', 'null_predicate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '%', '%', 'EXACT', None, 100, {}),
+    ('OPERATOR', '^', '#', 'EXACT', None, 100, {}),
+    ('OPERATOR', '%=', 'x := x % value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '&=', 'x := x & value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '|=', 'x := x | value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '^=', 'x := x # value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', 'NOT LIKE', 'NOT LIKE', 'EXACT', None, 100, {}),
+    ('OPERATOR', 'IS NULL', 'IS NULL', 'EXACT', None, 100, {}),
+    ('OPERATOR', 'IS NOT NULL', 'IS NOT NULL', 'EXACT', None, 100, {}),
+    ('OPERATOR', "LIKE '[A-Z]%'", "value ~ '^[A-Z].*$'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server bracket ranges must be translated to PostgreSQL regular expressions; verify collation semantics.'}),
+    ('OPERATOR', "LIKE '%[^0-9]%'", "value ~ '.*[^0-9].*'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server negated bracket classes must be translated to PostgreSQL regular expressions.'}),
     ('DATE_TIME', 'SYSDATETIME()', 'CURRENT_TIMESTAMP', 'CONTEXT', 'sysdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Review precision and local-time semantics.'}),
     ('DATE_TIME', 'SYSUTCDATETIME()', "CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", 'CONTEXT', 'sysutcdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Use appropriate timestamptz semantics; expression type and session timezone matter.'}),
     ('DATE_TIME', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', 'getdate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),

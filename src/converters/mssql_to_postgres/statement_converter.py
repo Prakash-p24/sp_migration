@@ -8,6 +8,7 @@ from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressio
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
     find_mapped_function_calls,
+    rewrite_tsql_operators,
     transpile_tsql_statement_to_postgres,
 )
 from src.ir.enums import SelectIntent, StatementKind
@@ -50,10 +51,12 @@ class MSSQLStatementConverter:
         function_handlers: dict[str, str] | None = None,
         function_handler_options: dict[str, dict[str, Any]] | None = None,
         output_mappings: dict[str, dict[str, str]] | None = None,
+        operator_mappings: dict[str, str] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(
             datatype_mappings,
             function_mappings,
+            operator_mappings,
         )
         self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
@@ -66,6 +69,11 @@ class MSSQLStatementConverter:
             key.strip().upper(): value
             for key, value in (output_mappings or {}).items()
         }
+        self.operator_mappings = {
+            source.strip().upper(): target
+            for source, target in (operator_mappings or {}).items()
+        }
+        self.applied_operator_mappings: list[dict[str, str]] = []
         self.syntax_mappings = {
             key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
         }
@@ -79,7 +87,7 @@ class MSSQLStatementConverter:
             if source_sql:
                 try:
                     postgres_sql = transpile_tsql_statement_to_postgres(
-                        source_sql,
+                        self._map_operator_text(source_sql),
                         variable_names=self.variable_names,
                         function_handlers=self.function_handlers,
                         datatype_mappings=self.datatype_mappings,
@@ -144,7 +152,7 @@ class MSSQLStatementConverter:
         message = str(source.attributes.get("message", "")).strip()
         try:
             postgres_select = transpile_tsql_statement_to_postgres(
-                f"SELECT {message}",
+                f"SELECT {self._map_operator_text(message)}",
                 "select",
                 variable_names=self.variable_names,
                 function_handlers=self.function_handlers,
@@ -241,7 +249,7 @@ class MSSQLStatementConverter:
 
         try:
             postgres_sql = transpile_tsql_statement_to_postgres(
-                source.original_sql,
+                self._map_operator_text(source.original_sql),
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
                 function_handlers=self.function_handlers,
@@ -264,6 +272,29 @@ class MSSQLStatementConverter:
             "postgres_sql": postgres_sql,
         }
         return True
+
+    def _map_operator_text(self, sql: str) -> str:
+        sql_mappings = self.operator_mappings
+        native_xor = (
+            {"^": "#"}
+            if self.operator_mappings.get("^") == "#"
+            else {}
+        )
+        if native_xor:
+            # SQLGlot understands T-SQL XOR and renders PostgreSQL's # itself.
+            sql_mappings = {
+                source: target
+                for source, target in self.operator_mappings.items()
+                if source != "^"
+            }
+        mapped_sql, applied = rewrite_tsql_operators(sql, sql_mappings)
+        if native_xor:
+            _, xor_mappings = rewrite_tsql_operators(sql, native_xor)
+            applied.extend(xor_mappings)
+        for mapping in applied:
+            if mapping not in self.applied_operator_mappings:
+                self.applied_operator_mappings.append(mapping)
+        return mapped_sql
 
     def _convert_attribute(self, value):
         if isinstance(value, Statement):

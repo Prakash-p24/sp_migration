@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import aliased
 
 
@@ -13,6 +13,7 @@ class ProcedureMappings:
     data_types: dict[str, str] = field(default_factory=dict)
     syntax: dict[str, str] = field(default_factory=dict)
     outputs: dict[str, dict[str, str]] = field(default_factory=dict)
+    operator_mappings: dict[str, str] = field(default_factory=dict)
     function_mappings: dict[str, str] = field(default_factory=dict)
     function_handlers: dict[str, str] = field(default_factory=dict)
     handler_required: set[str] = field(default_factory=set)
@@ -36,9 +37,15 @@ def _load_mapping_rows(
     target_dialect: str,
     source_values: set[str],
     categories: set[str] | None = None,
+    include_categories: set[str] | None = None,
+    include_symbolic_operators: bool = False,
 ):
     """Fetch exact active mapping rows for requested source constructs."""
-    if not source_values:
+    if (
+        not source_values
+        and not include_categories
+        and not include_symbolic_operators
+    ):
         return []
 
     from src.database.connection import SessionLocal
@@ -47,6 +54,26 @@ def _load_mapping_rows(
     source_codes, target_codes = _dialect_codes(source_dialect, target_dialect)
     source_model = aliased(RdbmsDialect)
     target_model = aliased(RdbmsDialect)
+    requested_filters = []
+    if source_values:
+        requested_filters.append(
+            func.upper(ConversionMapping.source_value).in_(
+                {value.strip().upper() for value in source_values}
+            )
+        )
+    if include_categories:
+        requested_filters.append(
+            func.upper(ConversionCategory.category_name).in_(
+                {category.strip().upper() for category in include_categories}
+            )
+        )
+    if include_symbolic_operators:
+        requested_filters.append(
+            ConversionMapping.source_value.op("~")(
+                r"^[[:space:]]*[!<>=~^&#|+*/%-]+[[:space:]]*$"
+            )
+        )
+
     statement = (
         select(
             ConversionMapping.source_value,
@@ -64,9 +91,7 @@ def _load_mapping_rows(
             ConversionMapping.is_active.is_(True),
             func.upper(source_model.dialect_code).in_(source_codes),
             func.upper(target_model.dialect_code).in_(target_codes),
-            func.upper(ConversionMapping.source_value).in_(
-                {value.strip().upper() for value in source_values}
-            ),
+            or_(*requested_filters),
             source_model.is_active.is_(True),
             target_model.is_active.is_(True),
         )
@@ -117,16 +142,28 @@ def _normalize_function_values(
 
 def _matching_rows(rows, requested: set[str], category: str | None = None):
     normalized_category = category.upper() if category else None
+    preferred_rows = []
+    fallback_rows = []
+    preferred_sources = set()
     for row in rows:
-        source_value, _, _, category_name = row
-        if source_value.strip().upper() not in requested:
+        source_value, _, _, row_category = row
+        normalized_source = source_value.strip().upper()
+        if normalized_source not in requested:
             continue
         if (
-            normalized_category is not None
-            and category_name.strip().upper() != normalized_category
+            normalized_category is None
+            or row_category.strip().upper() == normalized_category
         ):
-            continue
-        yield row
+            preferred_rows.append(row)
+            preferred_sources.add(normalized_source)
+        else:
+            fallback_rows.append(row)
+    yield from preferred_rows
+    yield from (
+        row
+        for row in fallback_rows
+        if row[0].strip().upper() not in preferred_sources
+    )
 
 
 def _build_data_type_mappings(rows, requested: set[str]) -> dict[str, str]:
@@ -170,6 +207,22 @@ def _build_output_mappings(
     return mappings
 
 
+def _is_operator_token(value: str) -> bool:
+    return bool(re.fullmatch(r"[!<>=~^&#|+*/%\-]+", value.strip()))
+
+
+def _build_operator_mappings(rows) -> dict[str, str]:
+    mappings = {}
+    for source_value, target_value, _, _ in rows:
+        if target_value is None:
+            continue
+        source = source_value.strip().upper()
+        target = target_value.strip()
+        if _is_operator_token(source) and _is_operator_token(target):
+            mappings.setdefault(source, target)
+    return mappings
+
+
 def _build_function_rules(rows, requested_values: set[str]):
     from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
 
@@ -177,8 +230,8 @@ def _build_function_rules(rows, requested_values: set[str]):
     handlers: dict[str, str] = {}
     handler_required: set[str] = set()
     handler_options: dict[str, dict[str, Any]] = {}
-    for source_value, target_value, mapping_metadata, category_name in _matching_rows(
-        rows, requested_values
+    for source_value, target_value, mapping_metadata, _ in _matching_rows(
+        rows, requested_values, "FUNCTION"
     ):
         source_name = source_value.strip().upper().removesuffix("()")
         target = target_value.strip() if target_value else None
@@ -189,8 +242,6 @@ def _build_function_rules(rows, requested_values: set[str]):
             handler_name is not None
             and handler_name.casefold() in IMPLEMENTED_HANDLERS
         )
-        if category_name.strip().upper() != "FUNCTION" and not supported_handler:
-            continue
         simple_function_target = bool(
             target and re.fullmatch(r"[A-Za-z_][\w$]*\s*(?:\(\s*\))?", target)
         )
@@ -237,6 +288,8 @@ def load_procedure_mappings(
         source_dialect,
         target_dialect,
         requested_values,
+        include_categories={"OPERATOR"},
+        include_symbolic_operators=True,
     )
     (
         function_mappings,
@@ -248,6 +301,7 @@ def load_procedure_mappings(
         data_types=_build_data_type_mappings(rows, data_type_values),
         syntax=_build_syntax_mappings(rows, syntax_values),
         outputs=_build_output_mappings(rows, output_values),
+        operator_mappings=_build_operator_mappings(rows),
         function_mappings=function_mappings,
         function_handlers=function_handlers,
         handler_required=handler_required,
