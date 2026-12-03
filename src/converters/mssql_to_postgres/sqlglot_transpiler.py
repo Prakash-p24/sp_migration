@@ -54,6 +54,16 @@ def transpile_tsql_statement_to_postgres(
     )
     try:
         expressions = sqlglot.parse(sql_with_markers, read="tsql")
+        expressions = [
+            _normalize_tsql_top_with_ties(expression, sqlglot.exp)
+            for expression in expressions
+            if expression is not None
+        ]
+        expressions = [
+            _mark_recursive_ctes(expression, sqlglot.exp)
+            for expression in expressions
+            if expression is not None
+        ]
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         expressions = [
             item.transform(
@@ -106,6 +116,68 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete", "merge"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _normalize_tsql_top_with_ties(expression, exp):
+    """Render TOP ... WITH TIES through SQLGlot's FETCH AST node."""
+    for limit in list(expression.find_all(exp.Limit)):
+        limit_options = limit.args.get("limit_options")
+        if not limit_options or not limit_options.args.get("with_ties"):
+            continue
+
+        query = limit.parent
+        if query is None or not isinstance(query, exp.Query):
+            raise SQLFragmentTranslationError(
+                "TOP WITH TIES could not be attached to its query expression."
+            )
+        if not query.args.get("order"):
+            raise SQLFragmentTranslationError(
+                "TOP WITH TIES requires ORDER BY to preserve tied rows."
+            )
+        if limit_options.args.get("percent"):
+            raise SQLFragmentTranslationError(
+                "TOP PERCENT WITH TIES has no direct PostgreSQL FETCH equivalent."
+            )
+
+        count = limit.args.get("expression")
+        if count is None:
+            raise SQLFragmentTranslationError(
+                "TOP WITH TIES requires a row count."
+            )
+        query.set(
+            "limit",
+            exp.Fetch(
+                direction=exp.Var(this="FIRST"),
+                count=count.copy(),
+                limit_options=exp.LimitOptions(rows=True, with_ties=True),
+            ),
+        )
+    return expression
+
+
+def _mark_recursive_ctes(expression, exp):
+    """Set WITH RECURSIVE only when a CTE body references its own name."""
+    for with_clause in expression.find_all(exp.With):
+        recursive = False
+        for cte in with_clause.expressions:
+            alias = cte.args.get("alias")
+            cte_name = getattr(getattr(alias, "this", None), "this", None)
+            if not isinstance(cte_name, str) or not cte_name:
+                continue
+            normalized_name = cte_name.casefold()
+            for table in cte.this.find_all(exp.Table):
+                # A qualified table is a relation name, not a reference to
+                # this WITH clause's local CTE.
+                if table.args.get("db") or table.args.get("catalog"):
+                    continue
+                if table.name.casefold() == normalized_name:
+                    recursive = True
+                    break
+            if recursive:
+                break
+        if recursive:
+            with_clause.set("recursive", True)
+    return expression
 
 
 def extract_tsql_data_types(sql: str) -> set[str]:
