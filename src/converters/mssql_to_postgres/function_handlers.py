@@ -323,6 +323,21 @@ def _datename(call: _FunctionCall):
     )
 
 
+def _isnumeric(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 1:
+        raise FunctionHandlerError("ISNUMERIC requires exactly one expression.")
+    validation_function = _configured_function_name(call, "validation_function")
+    input_type = call.options.get("input_type")
+    if not isinstance(input_type, str) or not input_type.strip():
+        raise FunctionHandlerError("ISNUMERIC requires input_type in handler metadata.")
+    template = (
+        f"CASE WHEN {validation_function}(CAST(__value AS TEXT), "
+        f"'{input_type}') THEN 1 ELSE 0 END"
+    )
+    return _substitute(_parse(template, sqlglot), {"__value": args[0]}, exp)
+
+
 def _charindex(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) not in {2, 3}:
@@ -718,6 +733,7 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "day_conversion": _date_part_integer("DAY"),
     "convert_handler": _convert,
     "datename_handler": _datename,
+    "isnumeric_handler": _isnumeric,
     "charindex_handler": _charindex,
     "timefromparts_handler": _timefromparts,
     "eomonth_handler": _eomonth,

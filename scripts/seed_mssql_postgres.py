@@ -10,7 +10,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from dotenv import load_dotenv
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -267,6 +267,12 @@ MAPPINGS = [
     ('FUNCTION', 'ISDATE()', 'date validation', 'PATTERN', 'isdate_handler', 80, {
         'handler_options': {
             'unsupported_reason': 'ISDATE depends on SQL Server language/dateformat and cannot be represented by a generic PostgreSQL cast.',
+        },
+    }),
+    ('FUNCTION', 'ISNUMERIC()', 'numeric input validation', 'PATTERN', 'isnumeric_handler', 90, {
+        'handler_options': {
+            'validation_function': 'pg_input_is_valid',
+            'input_type': 'NUMERIC',
         },
     }),
     ('FUNCTION', 'TRY_CONVERT()', 'safe cast', 'PATTERN', 'try_convert_handler', 90, {
@@ -779,7 +785,7 @@ def seed_mappings(
     session: Session, source_dialect_id: int, target_dialect_id: int
 ) -> int:
     """
-    Batch insert all conversion mappings using SQLAlchemy insert with conflict safety.
+    Insert new mappings and synchronize existing rows with the seed definitions.
     """
     category_map = get_category_map(session)
 
@@ -820,23 +826,28 @@ def seed_mappings(
     if not records:
         return 0
 
-    stmt = (
-        insert(ConversionMapping.__table__)
-        .values(records)
-        .on_conflict_do_nothing(
-            index_elements=[
-                "source_dialect_id",
-                "target_dialect_id",
-                "category_id",
-                "source_value",
-            ]
-        )
-        .returning(ConversionMapping.mapping_id)
-    )
+    mapping_table = ConversionMapping.__table__
+    insert_stmt = insert(mapping_table).values(records)
+    stmt = insert_stmt.on_conflict_do_update(
+        index_elements=[
+            "source_dialect_id",
+            "target_dialect_id",
+            "category_id",
+            "source_value",
+        ],
+        set_={
+            "target_value": insert_stmt.excluded.target_value,
+            "match_type": insert_stmt.excluded.match_type,
+            "priority": insert_stmt.excluded.priority,
+            "metadata": insert_stmt.excluded.metadata,
+            "is_active": insert_stmt.excluded.is_active,
+            "updated_at": func.now(),
+        },
+    ).returning(mapping_table.c.mapping_id)
 
     result = session.execute(stmt)
-    inserted_rows = result.all()
-    return len(inserted_rows)
+    affected_rows = result.all()
+    return len(affected_rows)
 
 
 # =========================================================
@@ -872,17 +883,14 @@ def main():
                 source_id, target_id = get_dialect_ids(session)
 
                 # 4. Batch seed deduplicated mappings
-                inserted_count = seed_mappings(session, source_id, target_id)
+                processed_count = seed_mappings(session, source_id, target_id)
                 print("[3/3] Conversion mappings processed.")
 
             elapsed = time.perf_counter() - start_time
-            skipped_count = len(MAPPINGS) - inserted_count
-
             print("-" * 65)
             print(f"Seed completed successfully in {elapsed:.2f}s.")
             print(f"Total Mapping Rules Defined: {len(MAPPINGS)}")
-            print(f"New Mappings Inserted:       {inserted_count}")
-            print(f"Skipped (Already Existing):  {skipped_count}")
+            print(f"Mappings Inserted/Updated:   {processed_count}")
             print("=" * 65)
 
     except Exception as error:
