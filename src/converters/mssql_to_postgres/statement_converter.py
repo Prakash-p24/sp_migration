@@ -53,6 +53,7 @@ class MSSQLStatementConverter:
         output_mappings: dict[str, dict[str, str]] | None = None,
         operator_mappings: dict[str, str] | None = None,
         compound_assignment_mappings: dict[str, str] | None = None,
+        syntax_metadata: dict[str, dict[str, Any]] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(
             datatype_mappings,
@@ -81,6 +82,11 @@ class MSSQLStatementConverter:
         self.applied_operator_mappings: list[dict[str, str]] = []
         self.syntax_mappings = {
             key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
+        }
+        self.syntax_metadata = {
+            key.strip().upper(): dict(value)
+            for key, value in (syntax_metadata or {}).items()
+            if isinstance(value, dict)
         }
 
     def convert(self, node: Statement) -> Statement:
@@ -274,7 +280,7 @@ class MSSQLStatementConverter:
         return True
 
     def _map_set_option(self, source: Statement, converted: Statement) -> bool:
-        """Use a database rule for SET options, otherwise omit the directive."""
+        """Use a database rule for SET options, omitting unsupported/unmapped directives."""
         if source.statement_type != StatementKind.ASSIGNMENT:
             return False
         source_sql = source.attributes.get("source_sql") or source.original_sql or ""
@@ -283,34 +289,81 @@ class MSSQLStatementConverter:
             source_sql,
             re.IGNORECASE,
         )
-        if not match:
-            return False
+        if match:
+            option = match.group("option").upper()
+            state = match.group("state").upper()
+            candidate_keys = (f"SET {option} {state}", f"SET {option}", option)
+            matched_key = next(
+                (
+                    key
+                    for key in candidate_keys
+                    if key in self.syntax_mappings or key in self.syntax_metadata
+                ),
+                None,
+            )
+            mapping = (
+                self.syntax_mappings.get(matched_key)
+                if matched_key is not None
+                else None
+            )
+            rule_metadata = (
+                self.syntax_metadata.get(matched_key, {})
+                if matched_key is not None
+                else {}
+            )
+            if (
+                rule_metadata.get("skip_generation")
+                or mapping is None
+                or not mapping.strip()
+            ):
+                converted.metadata = {
+                    **converted.metadata,
+                    "conversion_status": (
+                        "omitted_unsupported_set_option"
+                        if rule_metadata.get("skip_generation")
+                        else "omitted_unmapped_set_option"
+                    ),
+                    "source_set_option": source_sql.strip().rstrip(";"),
+                    "skip_generation": True,
+                }
+                return True
 
-        option = match.group("option").upper()
-        state = match.group("state").upper()
-        mapping = next(
-            (
-                self.syntax_mappings[key]
-                for key in (f"SET {option} {state}", f"SET {option}", option)
-                if key in self.syntax_mappings
-            ),
-            None,
-        )
-        if mapping is None or not mapping.strip():
             converted.metadata = {
                 **converted.metadata,
-                "conversion_status": "omitted_unmapped_set_option",
-                "source_set_option": source_sql.strip().rstrip(";"),
-                "skip_generation": True,
+                "conversion_status": "mapped_set_option",
+                "postgres_sql": mapping.strip().rstrip(";"),
             }
             return True
 
-        converted.metadata = {
-            **converted.metadata,
-            "conversion_status": "mapped_set_option",
-            "postgres_sql": mapping.strip().rstrip(";"),
-        }
-        return True
+        directive_match = re.fullmatch(
+            r"\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<rest>[^=;]+?)\s*;?\s*",
+            source_sql,
+            re.IGNORECASE,
+        )
+        if not directive_match:
+            return False
+
+        option = directive_match.group("option").upper()
+        directive_keys: list[str] = [f"SET {option}", option]
+        state_match = re.search(
+            r"\b(ON|OFF)\s*$",
+            directive_match.group("rest"),
+            re.IGNORECASE,
+        )
+        if state_match:
+            directive_keys.append(f"{option} {state_match.group(1).upper()}")
+
+        for key in directive_keys:
+            if self.syntax_metadata.get(key, {}).get("skip_generation"):
+                converted.metadata = {
+                    **converted.metadata,
+                    "conversion_status": "omitted_unsupported_set_option",
+                    "source_set_option": source_sql.strip().rstrip(";"),
+                    "skip_generation": True,
+                }
+                return True
+
+        return False
 
     def _translate_embedded_sql(self, source: Statement, converted: Statement) -> bool:
         """Translate a DML statement fragment, never the enclosing procedure."""

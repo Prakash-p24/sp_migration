@@ -12,6 +12,7 @@ from sqlalchemy.orm import aliased
 class ProcedureMappings:
     data_types: dict[str, str] = field(default_factory=dict)
     syntax: dict[str, str] = field(default_factory=dict)
+    syntax_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     outputs: dict[str, dict[str, str]] = field(default_factory=dict)
     operator_mappings: dict[str, str] = field(default_factory=dict)
     function_mappings: dict[str, str] = field(default_factory=dict)
@@ -178,13 +179,26 @@ def _build_data_type_mappings(rows, requested: set[str]) -> dict[str, str]:
     return mappings
 
 
-def _build_syntax_mappings(rows, requested: set[str]) -> dict[str, str]:
-    mappings = {}
-    for source_value, target_value, _, _ in _matching_rows(
+def _build_syntax_rules(
+    rows, requested: set[str]
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    mappings: dict[str, str] = {}
+    metadata: dict[str, dict[str, Any]] = {}
+    for source_value, target_value, mapping_metadata, _ in _matching_rows(
         rows, requested, "SYNTAX"
     ):
+        normalized = source_value.strip().upper()
+        if normalized in mappings or normalized in metadata:
+            continue
         if target_value is not None:
-            mappings.setdefault(source_value.strip().upper(), target_value.strip())
+            mappings[normalized] = target_value.strip()
+        if isinstance(mapping_metadata, dict) and mapping_metadata:
+            metadata[normalized] = dict(mapping_metadata)
+    return mappings, metadata
+
+
+def _build_syntax_mappings(rows, requested: set[str]) -> dict[str, str]:
+    mappings, _ = _build_syntax_rules(rows, requested)
     return mappings
 
 
@@ -320,9 +334,11 @@ def load_procedure_mappings(
         handler_required,
         function_handler_options,
     ) = _build_function_rules(rows, function_values)
+    syntax_mappings, syntax_metadata = _build_syntax_rules(rows, syntax_values)
     return ProcedureMappings(
         data_types=_build_data_type_mappings(rows, data_type_values),
-        syntax=_build_syntax_mappings(rows, syntax_values),
+        syntax=syntax_mappings,
+        syntax_metadata=syntax_metadata,
         outputs=_build_output_mappings(rows, output_values),
         operator_mappings=_build_operator_mappings(rows),
         function_mappings=function_mappings,

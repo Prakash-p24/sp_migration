@@ -48,6 +48,7 @@ class MSSQLProcedureConverter:
         if datatype_mappings is None:
             datatype_mappings = loaded_mappings.data_types
         syntax_mappings = loaded_mappings.syntax
+        syntax_metadata = loaded_mappings.syntax_metadata
         output_mappings = loaded_mappings.outputs
         function_mappings = loaded_mappings.function_mappings
         function_handlers = loaded_mappings.function_handlers
@@ -69,6 +70,7 @@ class MSSQLProcedureConverter:
             compound_assignment_mappings=(
                 loaded_mappings.compound_assignment_mappings
             ),
+            syntax_metadata=syntax_metadata,
         )
         warnings: list[dict[str, str]] = []
         warned_functions: set[str] = set()
@@ -286,6 +288,7 @@ class MSSQLProcedureConverter:
                         loaded_mappings.compound_assignment_mappings
                     ),
                     "syntax_rules": syntax_mappings,
+                    "syntax_metadata": syntax_metadata,
                 },
                 "applied": applied_mappings,
             },
@@ -363,10 +366,14 @@ class MSSQLProcedureConverter:
 
     @classmethod
     def _collect_set_option_rules(cls, statements: list[Statement]) -> set[str]:
-        """Collect database syntax-rule keys used by SET <option> ON/OFF."""
+        """Collect database syntax-rule keys used by SET option/directive statements."""
         requested: set[str] = set()
         option_pattern = re.compile(
             r"^\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<state>ON|OFF)\s*;?\s*$",
+            re.IGNORECASE,
+        )
+        directive_pattern = re.compile(
+            r"^\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<rest>[^=;]+?)\s*;?\s*$",
             re.IGNORECASE,
         )
 
@@ -378,6 +385,19 @@ class MSSQLProcedureConverter:
                     option = match.group("option").upper()
                     state = match.group("state").upper()
                     requested.update({option, f"SET {option}", f"SET {option} {state}"})
+                elif statement.statement_type == StatementKind.ASSIGNMENT:
+                    directive_match = directive_pattern.fullmatch(source_sql)
+                    if directive_match:
+                        option = directive_match.group("option").upper()
+                        requested.update({option, f"SET {option}"})
+                        state_match = re.search(
+                            r"\b(ON|OFF)\s*$",
+                            directive_match.group("rest"),
+                            re.IGNORECASE,
+                        )
+                        if state_match:
+                            state = state_match.group(1).upper()
+                            requested.add(f"{option} {state}")
                 visit(statement.body)
                 visit(statement.else_body)
                 visit(statement.attributes.get("catch_body", []))
