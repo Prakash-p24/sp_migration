@@ -20,6 +20,7 @@ class ProcedureMappings:
     function_handler_options: dict[str, dict[str, Any]] = field(
         default_factory=dict
     )
+    compound_assignment_mappings: dict[str, str] = field(default_factory=dict)
 
 
 def _dialect_codes(source_dialect: str, target_dialect: str) -> tuple[set[str], set[str]]:
@@ -223,6 +224,27 @@ def _build_operator_mappings(rows) -> dict[str, str]:
     return mappings
 
 
+def _build_compound_assignment_mappings(rows) -> dict[str, str]:
+    mappings = {}
+    source_pattern = re.compile(r"[!<>=~^&#|+*/%-]+=")
+    target_pattern = re.compile(
+        r"\s*x\s*:=\s*x\s*[!<>=~^&#|+*/%-]+\s*value\s*",
+        re.IGNORECASE,
+    )
+    for source_value, target_value, _, category_name in rows:
+        source = source_value.strip().upper()
+        if (
+            category_name.strip().upper() != "OPERATOR"
+            or source == "="
+            or source_pattern.fullmatch(source) is None
+            or target_value is None
+            or target_pattern.fullmatch(target_value) is None
+        ):
+            continue
+        mappings.setdefault(source, target_value.strip())
+    return mappings
+
+
 def _build_function_rules(rows, requested_values: set[str]):
     from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
 
@@ -250,11 +272,12 @@ def _build_function_rules(rows, requested_values: set[str]):
             options = (mapping_metadata or {}).get("handler_options")
             if isinstance(options, dict) and options:
                 handler_options.setdefault(source_name, options)
-        elif handler_name:
+        elif handler_name and not simple_function_target:
             handler_required.add(source_name)
         if target and (
             not handler_name
             or (supported_handler and not simple_function_target)
+            or (not supported_handler and simple_function_target)
         ):
             mappings.setdefault(source_name, target)
         if (
@@ -306,4 +329,5 @@ def load_procedure_mappings(
         function_handlers=function_handlers,
         handler_required=handler_required,
         function_handler_options=function_handler_options,
+        compound_assignment_mappings=_build_compound_assignment_mappings(rows),
     )

@@ -223,7 +223,7 @@ MAPPINGS = [
     ('SYSTEM_VARIABLE', '@@NESTLEVEL', 'call depth strategy', 'EXACT', 'nestlevel_handler', 80, {}),
     ('SYSTEM_VARIABLE', 'SESSION_CONTEXT()', 'current_setting()', 'PATTERN', 'session_context_handler', 90, {}),
     ('EXPRESSION', 'STRING CONCATENATION (+)', '||', 'PATTERN', 'string_concat_handler', 90, {}),
-    ('EXPRESSION', 'CAST()', 'CAST()', 'PATTERN', 'cast_handler', 100, {}),
+    ('EXPRESSION', 'CAST()', 'CAST()', 'PATTERN', None, 100, {}),
     ('EXPRESSION', 'CONVERT()', 'CAST() / TO_CHAR()', 'PATTERN', 'convert_handler', 90, {
         'handler_options': {
             'character_types': [

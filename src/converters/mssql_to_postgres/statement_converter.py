@@ -52,6 +52,7 @@ class MSSQLStatementConverter:
         function_handler_options: dict[str, dict[str, Any]] | None = None,
         output_mappings: dict[str, dict[str, str]] | None = None,
         operator_mappings: dict[str, str] | None = None,
+        compound_assignment_mappings: dict[str, str] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(
             datatype_mappings,
@@ -72,6 +73,10 @@ class MSSQLStatementConverter:
         self.operator_mappings = {
             source.strip().upper(): target
             for source, target in (operator_mappings or {}).items()
+        }
+        self.compound_assignment_mappings = {
+            source.strip().upper(): target
+            for source, target in (compound_assignment_mappings or {}).items()
         }
         self.applied_operator_mappings: list[dict[str, str]] = []
         self.syntax_mappings = {
@@ -113,12 +118,19 @@ class MSSQLStatementConverter:
         else:
             mapped_output = self._map_output_statement(node, converted)
             if not mapped_output:
-                mapped_set_option = self._map_set_option(node, converted)
-                if mapped_set_option:
+                mapped_compound_assignment = self._map_compound_assignment(
+                    node, converted
+                )
+                if mapped_compound_assignment:
                     converted.attributes = deepcopy(node.attributes)
                     translated = True
                 else:
-                    translated = self._translate_embedded_sql(node, converted)
+                    mapped_set_option = self._map_set_option(node, converted)
+                    if mapped_set_option:
+                        converted.attributes = deepcopy(node.attributes)
+                        translated = True
+                    else:
+                        translated = self._translate_embedded_sql(node, converted)
                 if translated:
                     # SQLGlot's complete statement is authoritative on this path.
                     # Keep source attributes for IR structure/intention, but don't
@@ -182,6 +194,83 @@ class MSSQLStatementConverter:
             **converted.metadata,
             "output_mapping": mapping,
         }
+        return True
+
+    def _map_compound_assignment(
+        self, source: Statement, converted: Statement
+    ) -> bool:
+        if source.statement_type != StatementKind.ASSIGNMENT:
+            return False
+        source_sql = source.attributes.get("source_sql") or source.original_sql or ""
+        match = re.fullmatch(
+            r"\s*SET\s+@?(?P<variable>[A-Za-z_][\w$]*)\s*"
+            r"(?P<operator>[!<>=~^&#|+*/%-]+)\s*(?P<value>.+?)\s*;?\s*",
+            source_sql,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if match is None:
+            return False
+
+        source_operator = match.group("operator").upper()
+        if source_operator == "=" or not source_operator.endswith("="):
+            return False
+        target_template = self.compound_assignment_mappings.get(source_operator)
+        if target_template is None:
+            return False
+
+        target_match = re.fullmatch(
+            r"\s*x\s*:=\s*x\s*(?P<operator>[!<>=~^&#|+*/%-]+)\s*value\s*",
+            target_template,
+            re.IGNORECASE,
+        )
+        if target_match is None:
+            raise ValueError(
+                f"Invalid database compound-assignment mapping for "
+                f"{source_operator!r}: {target_template!r}."
+            )
+
+        source_variable = match.group("variable")
+        target_variable = self.variable_names.get(source_variable.casefold())
+        if target_variable is None:
+            raise ValueError(
+                f"MSSQL variable @{source_variable} is not declared as a procedure "
+                "parameter or local variable in the IR."
+            )
+
+        try:
+            postgres_select = transpile_tsql_statement_to_postgres(
+                f"SELECT {self._map_operator_text(match.group('value'))}",
+                "select",
+                variable_names=self.variable_names,
+                function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
+            )
+        except SQLFragmentTranslationError as exc:
+            raise ValueError(
+                f"Could not translate the right-hand expression of "
+                f"compound assignment {source_operator!r}: {exc}"
+            ) from exc
+
+        select_match = re.match(r"(?is)^\s*SELECT\s+(.*)$", postgres_select)
+        if select_match is None:
+            raise ValueError(
+                "Could not extract the translated compound-assignment expression."
+            )
+
+        converted.metadata = {
+            **converted.metadata,
+            "postgres_sql": (
+                f"{target_variable} := {target_variable} "
+                f"{target_match.group('operator')} {select_match.group(1).strip()}"
+            ),
+        }
+        applied_mapping = {
+            "source": source_operator,
+            "target": target_template,
+        }
+        if applied_mapping not in self.applied_operator_mappings:
+            self.applied_operator_mappings.append(applied_mapping)
         return True
 
     def _map_set_option(self, source: Statement, converted: Statement) -> bool:

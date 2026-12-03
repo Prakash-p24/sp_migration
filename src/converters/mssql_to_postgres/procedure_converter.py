@@ -66,6 +66,9 @@ class MSSQLProcedureConverter:
             function_handler_options,
             output_mappings,
             operator_mappings,
+            compound_assignment_mappings=(
+                loaded_mappings.compound_assignment_mappings
+            ),
         )
         warnings: list[dict[str, str]] = []
         warned_functions: set[str] = set()
@@ -279,6 +282,9 @@ class MSSQLProcedureConverter:
                     "functions": available_functions,
                     "function_handlers": function_handlers,
                     "operators": available_operators,
+                    "compound_assignments": (
+                        loaded_mappings.compound_assignment_mappings
+                    ),
                     "syntax_rules": syntax_mappings,
                 },
                 "applied": applied_mappings,

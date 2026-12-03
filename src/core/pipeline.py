@@ -17,6 +17,10 @@ from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
 logger = logging.getLogger(__name__)
 
 
+class MigrationHistoryPersistenceError(RuntimeError):
+    """Raised when a failed migration cannot be recorded in the history table."""
+
+
 class MigrationPipeline:
     def run(self, source_sql: str, source_dialect: str, target_dialect: str = "postgres"):
         source = source_dialect.strip().lower()
@@ -104,11 +108,15 @@ class MigrationPipeline:
                     converted_code=None,
                     issues=issues,
                 )
-            except Exception:
+            except Exception as history_error:
                 logger.exception(
                     "Could not update migration history row %s after conversion failure.",
                     migration_id,
                 )
+                raise MigrationHistoryPersistenceError(
+                    f"Migration {migration_id} failed with {type(exc).__name__}: {exc}; "
+                    f"could not persist its FAILED history status: {history_error}"
+                ) from history_error
             raise
 
         return {
