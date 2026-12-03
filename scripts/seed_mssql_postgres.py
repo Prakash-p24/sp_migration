@@ -106,6 +106,7 @@ CATEGORIES = [
 
 MAPPINGS = [
     ('DATA_TYPE', 'INT', 'INTEGER', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'DATE', 'DATE', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DECIMAL', 'NUMERIC', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TINYINT', 'SMALLINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BIT', 'BOOLEAN', 'EXACT', None, 100, {}),
@@ -249,12 +250,22 @@ MAPPINGS = [
     }),
     ('FUNCTION', 'DATENAME()', 'TO_CHAR()', 'PATTERN', 'datename_handler', 90, {
         'handler_options': {
+            'datepart_aliases': {
+                'yy': 'year', 'yyyy': 'year', 'yr': 'year', 'qq': 'quarter', 'q': 'quarter',
+                'mm': 'month', 'm': 'month', 'dy': 'day', 'y': 'day', 'dd': 'day', 'd': 'day',
+                'wk': 'week', 'ww': 'week', 'hh': 'hour', 'mi': 'minute', 'n': 'minute',
+                'ss': 'second', 's': 'second', 'ms': 'millisecond', 'mcs': 'microsecond',
+                'doy': 'doy', 'dw': 'dow', 'weekday': 'dow',
+            },
+            'datepart_units': ['year', 'quarter', 'month', 'day', 'week', 'hour', 'minute', 'second', 'millisecond', 'microsecond', 'doy', 'dow'],
             'format_function': 'TO_CHAR',
             'datepart_formats': {
                 'year': 'YYYY',
                 'quarter': 'Q',
+                'month': 'FMMonth',
                 'day': 'FMDD',
                 'doy': 'DDD',
+                'dow': 'FMDay',
                 'hour': 'HH24',
                 'minute': 'MI',
                 'second': 'SS',

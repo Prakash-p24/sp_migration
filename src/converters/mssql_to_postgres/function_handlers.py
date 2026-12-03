@@ -298,11 +298,6 @@ def _datename(call: _FunctionCall):
     if len(args) != 2:
         raise FunctionHandlerError("DATENAME requires datepart and date arguments.")
     unit = _unit(args[0], call.options)
-    if unit in {"month", "dow"}:
-        raise FunctionHandlerError(
-            "DATENAME month/weekday output depends on SQL Server language and "
-            "PostgreSQL lc_time; configure an explicit locale mapping."
-        )
     patterns = call.options.get("datepart_formats")
     if not isinstance(patterns, dict):
         raise FunctionHandlerError(
@@ -317,10 +312,11 @@ def _datename(call: _FunctionCall):
         raise FunctionHandlerError(
             f"DATENAME format for datepart {unit!r} must be a non-empty string."
         )
-    return exp.Anonymous(
+    formatted = exp.Anonymous(
         this=_configured_function_name(call, "format_function"),
         expressions=[args[1].copy(), exp.Literal.string(pattern)],
     )
+    return formatted
 
 
 def _isnumeric(call: _FunctionCall):

@@ -55,6 +55,11 @@ def transpile_tsql_statement_to_postgres(
     try:
         expressions = sqlglot.parse(sql_with_markers, read="tsql")
         expressions = [
+            _normalize_tsql_top_with_ties(expression, sqlglot.exp)
+            for expression in expressions
+            if expression is not None
+        ]
+        expressions = [
             _mark_recursive_ctes(expression, sqlglot.exp)
             for expression in expressions
             if expression is not None
@@ -111,6 +116,43 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete", "merge"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _normalize_tsql_top_with_ties(expression, exp):
+    """Render TOP ... WITH TIES through SQLGlot's FETCH AST node."""
+    for limit in list(expression.find_all(exp.Limit)):
+        limit_options = limit.args.get("limit_options")
+        if not limit_options or not limit_options.args.get("with_ties"):
+            continue
+
+        query = limit.parent
+        if query is None or not isinstance(query, exp.Query):
+            raise SQLFragmentTranslationError(
+                "TOP WITH TIES could not be attached to its query expression."
+            )
+        if not query.args.get("order"):
+            raise SQLFragmentTranslationError(
+                "TOP WITH TIES requires ORDER BY to preserve tied rows."
+            )
+        if limit_options.args.get("percent"):
+            raise SQLFragmentTranslationError(
+                "TOP PERCENT WITH TIES has no direct PostgreSQL FETCH equivalent."
+            )
+
+        count = limit.args.get("expression")
+        if count is None:
+            raise SQLFragmentTranslationError(
+                "TOP WITH TIES requires a row count."
+            )
+        query.set(
+            "limit",
+            exp.Fetch(
+                direction=exp.Var(this="FIRST"),
+                count=count.copy(),
+                limit_options=exp.LimitOptions(rows=True, with_ties=True),
+            ),
+        )
+    return expression
 
 
 def _mark_recursive_ctes(expression, exp):
