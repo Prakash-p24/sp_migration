@@ -49,7 +49,7 @@ def transpile_tsql_statement_to_postgres(
         name.strip().upper().removesuffix("()"): value
         for name, value in (function_handlers or {}).items()
     }
-    sql_with_markers, function_aliases = _map_sql_tokens(
+    sql_with_markers, function_aliases, _ = _map_sql_tokens(
         sql, variable_names or {}, handlers
     )
     try:
@@ -165,18 +165,33 @@ def find_mapped_function_calls(
     function_names: Iterable[str],
 ) -> set[str]:
     """Find mapped call names present in SQL text."""
-    _, aliases = _map_sql_tokens(
+    _, aliases, _ = _map_sql_tokens(
         sql, None, {name: "" for name in function_names}
     )
     return set(aliases.values())
+
+
+def rewrite_tsql_operators(
+    sql: str,
+    operator_mappings: dict[str, str] | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Rewrite configured operator tokens outside strings, identifiers, and comments."""
+    rewritten_sql, _, applied = _map_sql_tokens(
+        sql,
+        None,
+        {},
+        operator_mappings,
+    )
+    return rewritten_sql, applied
 
 
 def _map_sql_tokens(
     sql: str,
     variable_names: dict[str, str] | None,
     function_handlers: dict[str, str],
-) -> tuple[str, dict[str, str]]:
-    """Map declared variables and mark mapped function calls outside literals."""
+    operator_mappings: dict[str, str] | None = None,
+) -> tuple[str, dict[str, str], list[dict[str, str]]]:
+    """Map declared variables, operators, and function calls outside literals."""
     names = {
         name.strip().upper().removesuffix("()")
         for name in function_handlers
@@ -193,6 +208,8 @@ def _map_sql_tokens(
 
     output: list[str] = []
     aliases: dict[str, str] = {}
+    applied_operators: list[dict[str, str]] = []
+    operator_patterns = _operator_patterns(operator_mappings or {})
     marker_prefix = "__sp_migration_mssql_fn_"
     while marker_prefix.casefold() in sql.casefold():
         marker_prefix = f"_{marker_prefix}"
@@ -232,6 +249,24 @@ def _map_sql_tokens(
             index = end
             continue
 
+        operator_match = None
+        operator_target = None
+        operator_source = None
+        for source, target, pattern in operator_patterns:
+            match = pattern.match(sql, index)
+            if match:
+                operator_match = match
+                operator_target = target
+                operator_source = source
+                break
+        if operator_match is not None:
+            output.append(operator_target)
+            applied = {"source": operator_source, "target": operator_target}
+            if operator_source != operator_target and applied not in applied_operators:
+                applied_operators.append(applied)
+            index = operator_match.end()
+            continue
+
         if char == "@":
             if sql.startswith("@@", index) and variables is not None:
                 raise SQLFragmentTranslationError(
@@ -269,7 +304,34 @@ def _map_sql_tokens(
         output.append(char)
         index += 1
 
-    return "".join(output), aliases
+    return "".join(output), aliases, applied_operators
+
+
+def _operator_patterns(
+    operator_mappings: dict[str, str],
+) -> list[tuple[str, str, re.Pattern[str]]]:
+    operator_characters = r"!<>=~^&|+*/%\-"
+    patterns = []
+    for source, target in sorted(
+        operator_mappings.items(), key=lambda item: len(item[0]), reverse=True
+    ):
+        normalized_source = source.strip()
+        if not normalized_source:
+            continue
+        parts = re.split(r"\s+", normalized_source)
+        expression = r"\s+".join(re.escape(part) for part in parts)
+        if normalized_source[0].isalnum() or normalized_source[0] == "_":
+            expression = rf"(?<![A-Za-z0-9_$]){expression}"
+        else:
+            expression = rf"(?<![{operator_characters}]){expression}"
+        if normalized_source[-1].isalnum() or normalized_source[-1] == "_":
+            expression += r"(?![A-Za-z0-9_$])"
+        else:
+            expression += rf"(?![{operator_characters}])"
+        patterns.append(
+            (normalized_source, target, re.compile(expression, re.IGNORECASE))
+        )
+    return patterns
 
 
 def _next_call_paren(sql: str, index: int) -> int:

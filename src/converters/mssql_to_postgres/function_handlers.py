@@ -198,6 +198,31 @@ def _datediff(call: _FunctionCall):
     return exp.Cast(this=result, to=exp.DataType.build(target_type))
 
 
+def _date_part_integer(unit: str):
+    """Extract a date part as PostgreSQL INTEGER from a date/datetime expression."""
+
+    def handler(call: _FunctionCall):
+        args, exp = call.arguments, call.exp
+        if len(args) != 1:
+            raise FunctionHandlerError(
+                f"{call.source_name} requires exactly one date argument."
+            )
+        date_expr = exp.Cast(
+            this=args[0].copy(),
+            to=exp.DataType.build("DATE"),
+        )
+        extracted = exp.Extract(
+            this=exp.Var(this=unit),
+            expression=date_expr,
+        )
+        return exp.Cast(
+            this=extracted,
+            to=exp.DataType.build("INTEGER"),
+        )
+
+    return handler
+
+
 def _datepart(call: _FunctionCall):
     args, exp = call.arguments, call.exp
     if len(args) != 2:
@@ -679,6 +704,9 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "datediff_handler": _datediff,
     "datediff_big_handler": _datediff,
     "datepart_handler": _datepart,
+    "year_conversion": _date_part_integer("YEAR"),
+    "month_conversion": _date_part_integer("MONTH"),
+    "day_conversion": _date_part_integer("DAY"),
     "convert_handler": _convert,
     "datename_handler": _datename,
     "charindex_handler": _charindex,

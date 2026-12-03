@@ -42,6 +42,8 @@ class PostgreSQLGenerator(BaseGenerator):
                 "FUNCTION_HANDLER_NOT_FOUND",
                 "FUNCTION_HANDLER_REQUIRES_REVIEW",
                 "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
+                "OUTPUT_MAPPING_NOT_FOUND",
+                "OUTPUT_SEMANTIC_TRANSLATION_FAILED",
             }
         ]
         if blocking_warnings:
@@ -286,6 +288,21 @@ class PostgreSQLGenerator(BaseGenerator):
             return [pad + f"{target} := {self._fragment(match.group(2))};"]
         if kind == StatementKind.CALL:
             return [pad + self._render_call(str(attrs.get("source_sql", ""))) + ";"]
+        if kind == StatementKind.OUTPUT:
+            mapping = statement.metadata.get("output_mapping", {})
+            if mapping.get("handler_name", "").casefold() != "print_handler":
+                raise PostgreSQLGenerationError(
+                    "The configured output handler for PRINT is not supported."
+                )
+            target = mapping.get("target", "")
+            if not re.fullmatch(r"RAISE\s+NOTICE", target, re.IGNORECASE):
+                raise PostgreSQLGenerationError(
+                    f"Unsupported PostgreSQL output target for PRINT: {target!r}."
+                )
+            message = attrs.get("postgres_message")
+            if not isinstance(message, str) or not message:
+                raise PostgreSQLGenerationError("PRINT IR has no translated message.")
+            return [pad + f"{target} '%', {self._fragment(message)};"]
         if kind == StatementKind.TRANSACTION:
             return [pad + self._render_transaction(str(attrs.get("source_sql", ""))) + ";"]
         if kind == StatementKind.RETURN:

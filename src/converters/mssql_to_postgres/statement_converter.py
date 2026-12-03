@@ -8,6 +8,7 @@ from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressio
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
     find_mapped_function_calls,
+    rewrite_tsql_operators,
     transpile_tsql_statement_to_postgres,
 )
 from src.ir.enums import SelectIntent, StatementKind
@@ -39,7 +40,7 @@ def build_variable_name_map(parameters, declarations) -> dict[str, str]:
 
 
 class MSSQLStatementConverter:
-    """Convert embedded DML while retaining IR for generator fallbacks."""
+    """Convert common statements and procedural output nodes."""
 
     def __init__(
         self,
@@ -49,10 +50,15 @@ class MSSQLStatementConverter:
         function_mappings: dict[str, str] | None = None,
         function_handlers: dict[str, str] | None = None,
         function_handler_options: dict[str, dict[str, Any]] | None = None,
+        output_mappings: dict[str, dict[str, str]] | None = None,
+        operator_mappings: dict[str, str] | None = None,
+        compound_assignment_mappings: dict[str, str] | None = None,
+        syntax_metadata: dict[str, dict[str, Any]] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(
             datatype_mappings,
             function_mappings,
+            operator_mappings,
         )
         self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
@@ -61,8 +67,26 @@ class MSSQLStatementConverter:
             for key, value in (function_handlers or {}).items()
         }
         self.function_handler_options = function_handler_options or {}
+        self.output_mappings = {
+            key.strip().upper(): value
+            for key, value in (output_mappings or {}).items()
+        }
+        self.operator_mappings = {
+            source.strip().upper(): target
+            for source, target in (operator_mappings or {}).items()
+        }
+        self.compound_assignment_mappings = {
+            source.strip().upper(): target
+            for source, target in (compound_assignment_mappings or {}).items()
+        }
+        self.applied_operator_mappings: list[dict[str, str]] = []
         self.syntax_mappings = {
             key.strip().upper(): value for key, value in (syntax_mappings or {}).items()
+        }
+        self.syntax_metadata = {
+            key.strip().upper(): dict(value)
+            for key, value in (syntax_metadata or {}).items()
+            if isinstance(value, dict)
         }
 
     def convert(self, node: Statement) -> Statement:
@@ -74,7 +98,7 @@ class MSSQLStatementConverter:
             if source_sql:
                 try:
                     postgres_sql = transpile_tsql_statement_to_postgres(
-                        source_sql,
+                        self._map_operator_text(source_sql),
                         variable_names=self.variable_names,
                         function_handlers=self.function_handlers,
                         datatype_mappings=self.datatype_mappings,
@@ -98,30 +122,165 @@ class MSSQLStatementConverter:
                     "conversion_status": "unsupported",
                 }
         else:
-            mapped_set_option = self._map_set_option(node, converted)
-            if mapped_set_option:
-                converted.attributes = deepcopy(node.attributes)
-                translated = True
-            else:
-                translated = self._translate_embedded_sql(node, converted)
-            if translated:
-                # SQLGlot's complete statement is authoritative on this path.
-                # Keep source attributes for IR structure/intention, but don't
-                # run a second syntax rewrite over expressions SQLGlot handled.
-                converted.attributes = deepcopy(node.attributes)
-            else:
-                # SQLGlot failed or this is procedural IR, so prepare the
-                # structured expressions for the Python generator fallback.
-                converted.attributes = {
-                    key: self._convert_attribute(value)
-                    for key, value in node.attributes.items()
-                }
+            mapped_output = self._map_output_statement(node, converted)
+            if not mapped_output:
+                mapped_compound_assignment = self._map_compound_assignment(
+                    node, converted
+                )
+                if mapped_compound_assignment:
+                    converted.attributes = deepcopy(node.attributes)
+                    translated = True
+                else:
+                    mapped_set_option = self._map_set_option(node, converted)
+                    if mapped_set_option:
+                        converted.attributes = deepcopy(node.attributes)
+                        translated = True
+                    else:
+                        translated = self._translate_embedded_sql(node, converted)
+                if translated:
+                    # SQLGlot's complete statement is authoritative on this path.
+                    # Keep source attributes for IR structure/intention, but don't
+                    # run a second syntax rewrite over expressions SQLGlot handled.
+                    converted.attributes = deepcopy(node.attributes)
+                else:
+                    # SQLGlot failed or this is procedural IR, so prepare the
+                    # structured expressions for the Python generator fallback.
+                    converted.attributes = {
+                        key: self._convert_attribute(value)
+                        for key, value in node.attributes.items()
+                    }
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
 
+    def _map_output_statement(self, source: Statement, converted: Statement) -> bool:
+        if source.statement_type != StatementKind.OUTPUT:
+            return False
+
+        output_kind = str(source.attributes.get("output_kind", "")).upper()
+        mapping = self.output_mappings.get(output_kind)
+        converted.attributes = deepcopy(source.attributes)
+        if mapping is None:
+            converted.metadata = {
+                **converted.metadata,
+                "output_mapping_missing": True,
+            }
+            return True
+
+        message = str(source.attributes.get("message", "")).strip()
+        try:
+            postgres_select = transpile_tsql_statement_to_postgres(
+                f"SELECT {self._map_operator_text(message)}",
+                "select",
+                variable_names=self.variable_names,
+                function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
+            )
+        except SQLFragmentTranslationError as exc:
+            converted.metadata = {
+                **converted.metadata,
+                "output_translation_error": str(exc),
+                "output_mapping": mapping,
+            }
+            return True
+
+        select_match = re.match(r"(?is)^\s*SELECT\s+(.*)$", postgres_select)
+        if select_match is None:
+            converted.metadata = {
+                **converted.metadata,
+                "output_translation_error": (
+                    "Could not extract the translated PRINT expression."
+                ),
+                "output_mapping": mapping,
+            }
+            return True
+        converted.attributes["postgres_message"] = select_match.group(1).strip()
+        converted.metadata = {
+            **converted.metadata,
+            "output_mapping": mapping,
+        }
+        return True
+
+    def _map_compound_assignment(
+        self, source: Statement, converted: Statement
+    ) -> bool:
+        if source.statement_type != StatementKind.ASSIGNMENT:
+            return False
+        source_sql = source.attributes.get("source_sql") or source.original_sql or ""
+        match = re.fullmatch(
+            r"\s*SET\s+@?(?P<variable>[A-Za-z_][\w$]*)\s*"
+            r"(?P<operator>[!<>=~^&#|+*/%-]+)\s*(?P<value>.+?)\s*;?\s*",
+            source_sql,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if match is None:
+            return False
+
+        source_operator = match.group("operator").upper()
+        if source_operator == "=" or not source_operator.endswith("="):
+            return False
+        target_template = self.compound_assignment_mappings.get(source_operator)
+        if target_template is None:
+            return False
+
+        target_match = re.fullmatch(
+            r"\s*x\s*:=\s*x\s*(?P<operator>[!<>=~^&#|+*/%-]+)\s*value\s*",
+            target_template,
+            re.IGNORECASE,
+        )
+        if target_match is None:
+            raise ValueError(
+                f"Invalid database compound-assignment mapping for "
+                f"{source_operator!r}: {target_template!r}."
+            )
+
+        source_variable = match.group("variable")
+        target_variable = self.variable_names.get(source_variable.casefold())
+        if target_variable is None:
+            raise ValueError(
+                f"MSSQL variable @{source_variable} is not declared as a procedure "
+                "parameter or local variable in the IR."
+            )
+
+        try:
+            postgres_select = transpile_tsql_statement_to_postgres(
+                f"SELECT {self._map_operator_text(match.group('value'))}",
+                "select",
+                variable_names=self.variable_names,
+                function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
+            )
+        except SQLFragmentTranslationError as exc:
+            raise ValueError(
+                f"Could not translate the right-hand expression of "
+                f"compound assignment {source_operator!r}: {exc}"
+            ) from exc
+
+        select_match = re.match(r"(?is)^\s*SELECT\s+(.*)$", postgres_select)
+        if select_match is None:
+            raise ValueError(
+                "Could not extract the translated compound-assignment expression."
+            )
+
+        converted.metadata = {
+            **converted.metadata,
+            "postgres_sql": (
+                f"{target_variable} := {target_variable} "
+                f"{target_match.group('operator')} {select_match.group(1).strip()}"
+            ),
+        }
+        applied_mapping = {
+            "source": source_operator,
+            "target": target_template,
+        }
+        if applied_mapping not in self.applied_operator_mappings:
+            self.applied_operator_mappings.append(applied_mapping)
+        return True
+
     def _map_set_option(self, source: Statement, converted: Statement) -> bool:
-        """Use a database rule for SET options, otherwise omit the directive."""
+        """Use a database rule for SET options, omitting unsupported/unmapped directives."""
         if source.statement_type != StatementKind.ASSIGNMENT:
             return False
         source_sql = source.attributes.get("source_sql") or source.original_sql or ""
@@ -130,34 +289,81 @@ class MSSQLStatementConverter:
             source_sql,
             re.IGNORECASE,
         )
-        if not match:
-            return False
+        if match:
+            option = match.group("option").upper()
+            state = match.group("state").upper()
+            candidate_keys = (f"SET {option} {state}", f"SET {option}", option)
+            matched_key = next(
+                (
+                    key
+                    for key in candidate_keys
+                    if key in self.syntax_mappings or key in self.syntax_metadata
+                ),
+                None,
+            )
+            mapping = (
+                self.syntax_mappings.get(matched_key)
+                if matched_key is not None
+                else None
+            )
+            rule_metadata = (
+                self.syntax_metadata.get(matched_key, {})
+                if matched_key is not None
+                else {}
+            )
+            if (
+                rule_metadata.get("skip_generation")
+                or mapping is None
+                or not mapping.strip()
+            ):
+                converted.metadata = {
+                    **converted.metadata,
+                    "conversion_status": (
+                        "omitted_unsupported_set_option"
+                        if rule_metadata.get("skip_generation")
+                        else "omitted_unmapped_set_option"
+                    ),
+                    "source_set_option": source_sql.strip().rstrip(";"),
+                    "skip_generation": True,
+                }
+                return True
 
-        option = match.group("option").upper()
-        state = match.group("state").upper()
-        mapping = next(
-            (
-                self.syntax_mappings[key]
-                for key in (f"SET {option} {state}", f"SET {option}", option)
-                if key in self.syntax_mappings
-            ),
-            None,
-        )
-        if mapping is None or not mapping.strip():
             converted.metadata = {
                 **converted.metadata,
-                "conversion_status": "omitted_unmapped_set_option",
-                "source_set_option": source_sql.strip().rstrip(";"),
-                "skip_generation": True,
+                "conversion_status": "mapped_set_option",
+                "postgres_sql": mapping.strip().rstrip(";"),
             }
             return True
 
-        converted.metadata = {
-            **converted.metadata,
-            "conversion_status": "mapped_set_option",
-            "postgres_sql": mapping.strip().rstrip(";"),
-        }
-        return True
+        directive_match = re.fullmatch(
+            r"\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<rest>[^=;]+?)\s*;?\s*",
+            source_sql,
+            re.IGNORECASE,
+        )
+        if not directive_match:
+            return False
+
+        option = directive_match.group("option").upper()
+        directive_keys: list[str] = [f"SET {option}", option]
+        state_match = re.search(
+            r"\b(ON|OFF)\s*$",
+            directive_match.group("rest"),
+            re.IGNORECASE,
+        )
+        if state_match:
+            directive_keys.append(f"{option} {state_match.group(1).upper()}")
+
+        for key in directive_keys:
+            if self.syntax_metadata.get(key, {}).get("skip_generation"):
+                converted.metadata = {
+                    **converted.metadata,
+                    "conversion_status": "omitted_unsupported_set_option",
+                    "source_set_option": source_sql.strip().rstrip(";"),
+                    "skip_generation": True,
+                }
+                return True
+
+        return False
 
     def _translate_embedded_sql(self, source: Statement, converted: Statement) -> bool:
         """Translate a DML statement fragment, never the enclosing procedure."""
@@ -185,7 +391,7 @@ class MSSQLStatementConverter:
 
         try:
             postgres_sql = transpile_tsql_statement_to_postgres(
-                source.original_sql,
+                self._map_operator_text(source.original_sql),
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
                 function_handlers=self.function_handlers,
@@ -208,6 +414,29 @@ class MSSQLStatementConverter:
             "postgres_sql": postgres_sql,
         }
         return True
+
+    def _map_operator_text(self, sql: str) -> str:
+        sql_mappings = self.operator_mappings
+        native_xor = (
+            {"^": "#"}
+            if self.operator_mappings.get("^") == "#"
+            else {}
+        )
+        if native_xor:
+            # SQLGlot understands T-SQL XOR and renders PostgreSQL's # itself.
+            sql_mappings = {
+                source: target
+                for source, target in self.operator_mappings.items()
+                if source != "^"
+            }
+        mapped_sql, applied = rewrite_tsql_operators(sql, sql_mappings)
+        if native_xor:
+            _, xor_mappings = rewrite_tsql_operators(sql, native_xor)
+            applied.extend(xor_mappings)
+        for mapping in applied:
+            if mapping not in self.applied_operator_mappings:
+                self.applied_operator_mappings.append(mapping)
+        return mapped_sql
 
     def _convert_attribute(self, value):
         if isinstance(value, Statement):
