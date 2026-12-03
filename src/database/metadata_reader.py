@@ -184,6 +184,7 @@ def _build_function_rules(rows, requested_values: set[str]):
         target = target_value.strip() if target_value else None
         handler_name = (mapping_metadata or {}).get("handler_name")
         handler_name = handler_name.strip() if handler_name else None
+        direct_target = bool((mapping_metadata or {}).get("direct_target"))
         supported_handler = (
             handler_name is not None
             and handler_name.casefold() in IMPLEMENTED_HANDLERS
@@ -193,14 +194,24 @@ def _build_function_rules(rows, requested_values: set[str]):
         simple_function_target = bool(
             target and re.fullmatch(r"[A-Za-z_][\w$]*\s*(?:\(\s*\))?", target)
         )
-        if handler_name:
+        if handler_name and supported_handler:
             handlers.setdefault(source_name, handler_name)
             options = (mapping_metadata or {}).get("handler_options")
             if isinstance(options, dict) and options:
                 handler_options.setdefault(source_name, options)
-        if target and not (handler_name and simple_function_target):
+        elif handler_name:
+            handler_required.add(source_name)
+        if target and (
+            not handler_name
+            or (supported_handler and not simple_function_target)
+        ):
             mappings.setdefault(source_name, target)
-        if target and not handler_name and not simple_function_target:
+        if (
+            target
+            and not handler_name
+            and not simple_function_target
+            and not direct_target
+        ):
             handler_required.add(source_name)
     return mappings, handlers, handler_required.difference(handlers), handler_options
 
