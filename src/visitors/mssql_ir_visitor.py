@@ -46,7 +46,10 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             parameters=[self.visitProcedure_param(param) for param in ctx.procedure_param()],
             location=self._location(ctx),
             original_sql=self._source_text(ctx),
-            metadata={"source_language": "TSQL"},
+            metadata={
+                "source_language": "TSQL",
+                "source_function_calls": self._collect_function_calls(ctx),
+            },
         )
         for clause in ctx.sql_clauses():
             statement = self._build_clause(clause, procedure)
@@ -127,6 +130,32 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                     )
             return self._unsupported(clause, "sql_clauses")
         return self._build_control(control, procedure)
+
+    @classmethod
+    def _collect_function_calls(cls, procedure_context) -> list[dict[str, str]]:
+        """Collect function calls from parsed T-SQL nodes, not raw text patterns."""
+        calls = []
+        seen = set()
+        for node in cls._walk(procedure_context):
+            if not isinstance(node, TSqlParser.Function_callContext):
+                continue
+            if isinstance(node, TSqlParser.SCALAR_FUNCTIONContext):
+                name_context = node.scalar_function_name()
+                raw_name = name_context.getText() if name_context else node.start.text
+                kind = "SCALAR_FUNCTION"
+            else:
+                raw_name = node.start.text
+                kind = type(node).__name__.removesuffix("Context")
+            name = raw_name.split(".")[-1].strip("[]").upper()
+            key = (name, kind)
+            if name and key not in seen:
+                calls.append({
+                    "name": name,
+                    "kind": kind,
+                    "location": f"{node.start.line}:{node.start.column}",
+                })
+                seen.add(key)
+        return calls
 
     def _build_control(self, node, procedure: Procedure) -> Statement:
         if isinstance(node, TSqlParser.Block_statementContext):
@@ -248,9 +277,9 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                     else self._source_text(ctx.rowset_function_limited()),
                     "set": assignments,
                     "set_expressions": assignment_expressions,
-                    **({"where": self._source_text(ctx.search_condition(0))}
+                    **({"where": self._source_text(ctx.search_condition())}
                        if ctx.search_condition() else {}),
-                    **({"where_expression": self._raw_expression(ctx.search_condition(0))}
+                    **({"where_expression": self._raw_expression(ctx.search_condition())}
                        if ctx.search_condition() else {}),
                 },
                 location=self._location(ctx),
@@ -278,7 +307,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 statement_type=StatementKind.DELETE,
                 attributes={
                     "table": self._source_text(ctx.delete_statement_from()),
-                    **({"where": self._source_text(ctx.search_condition(0))}
+                    **({"where": self._source_text(ctx.search_condition())}
                        if ctx.search_condition() else {}),
                 },
                 location=self._location(ctx),
@@ -509,19 +538,50 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 )
             )
         if not declarations and ctx.LOCAL_ID():
-            type_context = (
-                ctx.table_type_definition()
-                or ctx.table_name()
-                or ctx.xml_type_definition()
-            )
+            table_type = ctx.table_type_definition()
+            type_context = table_type or ctx.table_name() or ctx.xml_type_definition()
             if type_context:
+                metadata = {"declaration_kind": "COMPLEX"}
+                if table_type:
+                    columns = []
+                    unsupported_features = []
+                    constraints = table_type.column_def_table_constraints()
+                    if constraints:
+                        for item in constraints.column_def_table_constraint():
+                            column = item.column_definition()
+                            if column is None or column.data_type() is None:
+                                unsupported_features.append(
+                                    f"Unsupported table-variable definition: {item.getText()}"
+                                )
+                                continue
+                            column_name = column.id_().getText()
+                            if column.column_definition_element():
+                                unsupported_features.append(
+                                    f"Unsupported column features for {column_name}"
+                                )
+                            columns.append(
+                                {
+                                    "name": column_name,
+                                    "data_type": column.data_type().getText(),
+                                    "quoted": column_name.startswith(("[", '"')),
+                                }
+                            )
+                    if table_type.table_type_indices():
+                        unsupported_features.append(
+                            "Table-variable indexes and table constraints are not supported"
+                        )
+                    metadata = {
+                        "declaration_kind": "TABLE_VARIABLE",
+                        "columns": columns,
+                        "unsupported_features": unsupported_features,
+                    }
                 declarations.append(
                     VariableDeclaration(
                         name=ctx.LOCAL_ID().getText().lstrip("@"),
                         data_type=self._source_text(type_context),
                         location=self._location(ctx),
                         original_sql=self._source_text(ctx),
-                        metadata={"declaration_kind": "COMPLEX"},
+                        metadata=metadata,
                     )
                 )
         return declarations

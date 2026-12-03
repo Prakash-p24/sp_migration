@@ -37,7 +37,11 @@ class PostgreSQLGenerator(BaseGenerator):
             if warning.get("code") in {
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
+                "TABLE_VARIABLE_REQUIRES_REVIEW",
                 "STATEMENT_NOT_MAPPED",
+                "FUNCTION_HANDLER_NOT_FOUND",
+                "FUNCTION_HANDLER_REQUIRES_REVIEW",
+                "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
             }
         ]
         if blocking_warnings:
@@ -64,7 +68,15 @@ class PostgreSQLGenerator(BaseGenerator):
                     },
                 )
             )
-        self._variable_names = build_variable_name_map(node.parameters, node.declarations)
+        self._variable_names = build_variable_name_map(
+            node.parameters, node.declarations
+        )
+        table_variables = [
+            item
+            for item in node.declarations
+            if isinstance(item, VariableDeclaration)
+            and item.metadata.get("declaration_kind") == "TABLE_VARIABLE"
+        ]
         self._result_cursors = iter(result_cursors)
 
         parameters = [self._render_parameter(item) for item in node.parameters]
@@ -80,6 +92,8 @@ class PostgreSQLGenerator(BaseGenerator):
             lines.append("DECLARE")
             lines.extend(declarations)
         lines.append("BEGIN")
+        for item in table_variables:
+            lines.extend(self._render_table_variable_setup(item, indent=1))
 
         # A single source-level procedure block can serve as PL/pgSQL's required
         # outer block. Keep nested BLOCK nodes rendered normally inside it.
@@ -94,6 +108,46 @@ class PostgreSQLGenerator(BaseGenerator):
             lines.append("    NULL;")
         lines.extend(["END;", "$sp_migration$;"])
         return "\n".join(lines)
+
+    def _render_table_variable_setup(
+        self, declaration: VariableDeclaration, indent: int
+    ) -> list[str]:
+        target_name = self._variable_names[declaration.name.casefold()]
+        columns = declaration.metadata.get("columns", [])
+        if not columns or any(not item.get("target_data_type") for item in columns):
+            raise PostgreSQLGenerationError(
+                f"Table variable {declaration.name} has an unmapped or empty column definition."
+            )
+        rendered_columns = []
+        for column in columns:
+            name = self._table_variable_column_name(column)
+            rendered_columns.append(f"{name} {column['target_data_type']}")
+        pad = "    " * indent
+        table = self._quote(target_name)
+        return [
+            pad + f"DROP TABLE IF EXISTS pg_temp.{table};",
+            pad
+            + f"CREATE TEMP TABLE {table} "
+            + f"({', '.join(rendered_columns)}) ON COMMIT DROP;",
+        ]
+
+    def _table_variable_column_name(self, column: dict) -> str:
+        name = str(column.get("name", "")).strip()
+        if name.startswith("[") and name.endswith("]"):
+            name = name[1:-1].replace("]]", "]")
+        elif name.startswith('"') and name.endswith('"'):
+            name = name[1:-1].replace('""', '"')
+        if not name or "\x00" in name:
+            raise PostgreSQLGenerationError(
+                f"Table-variable column {column.get('name')!r} cannot be emitted safely."
+            )
+        if column.get("quoted"):
+            return '"' + name.replace('"', '""') + '"'
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", name):
+            raise PostgreSQLGenerationError(
+                f"Table-variable column {column.get('name')!r} cannot be emitted safely."
+            )
+        return self._quote(name.lower())
 
     def _render_parameter(self, parameter) -> str:
         mode = parameter.mode.upper()
@@ -121,6 +175,8 @@ class PostgreSQLGenerator(BaseGenerator):
         declarations = []
         for item in node.declarations:
             if isinstance(item, VariableDeclaration):
+                if item.metadata.get("declaration_kind") == "TABLE_VARIABLE":
+                    continue
                 if not item.data_type:
                     raise PostgreSQLGenerationError(
                         f"Variable {item.name} has no converted PostgreSQL data type."
@@ -148,6 +204,13 @@ class PostgreSQLGenerator(BaseGenerator):
     def _render_statement(self, statement: Statement, indent: int) -> list[str]:
         if statement.metadata.get("skip_generation"):
             return []
+        if statement.metadata.get("semantic_function_translation_failed"):
+            reason = statement.metadata.get("sqlglot_fallback_reason")
+            detail = f" Details: {reason}" if reason else ""
+            raise PostgreSQLGenerationError(
+                "A mapped SQL Server function could not be translated safely; "
+                "the source expression cannot be used as a PostgreSQL fallback." + detail
+            )
         if isinstance(statement, UnsupportedStatement):
             translated = statement.metadata.get("postgres_sql")
             if translated is not None:

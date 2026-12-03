@@ -5,14 +5,20 @@ from dataclasses import fields, is_dataclass
 import re
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
+from src.converters.mssql_to_postgres.function_handlers import REGISTERED_HANDLERS
 from src.converters.mssql_to_postgres.statement_converter import (
     MSSQLStatementConverter,
     build_variable_name_map,
 )
-from src.database.metadata_reader import load_data_type_mappings, load_syntax_mappings
+from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
+from src.database.metadata_reader import (
+    load_data_type_mappings,
+    load_function_rules,
+    load_syntax_mappings,
+)
 from src.ir.procedure import Procedure
+from src.ir.enums import StatementKind
 from src.ir.statements import Statement, UnsupportedStatement
-from src.mappings.function_mapping import MSSQL_TO_POSTGRES as FUNCTION_MAPPINGS
 from src.mappings.operator_mapping import MSSQL_TO_POSTGRES as OPERATOR_MAPPINGS
 
 
@@ -37,6 +43,21 @@ class MSSQLProcedureConverter:
             node.header.target_dialect or "postgres",
             syntax_constructs,
         )
+        source_functions = {
+            item.get("name", "")
+            for item in node.metadata.get("source_function_calls", [])
+            if item.get("name")
+        }
+        (
+            function_mappings,
+            function_handlers,
+            handler_required,
+            function_handler_options,
+        ) = load_function_rules(
+            node.header.source_dialect or "mssql",
+            node.header.target_dialect or "postgres",
+            source_functions,
+        )
 
         converted = deepcopy(node)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
@@ -44,11 +65,49 @@ class MSSQLProcedureConverter:
             datatype_mappings,
             build_variable_name_map(converted.parameters, converted.declarations),
             syntax_mappings,
+            function_mappings,
+            function_handlers,
+            function_handler_options,
         )
         warnings: list[dict[str, str]] = []
+        warned_functions: set[str] = set()
+        for function_call in node.metadata.get("source_function_calls", []):
+            function_name = function_call.get("name", "")
+            if not function_name or function_name in warned_functions:
+                continue
+            warned_functions.add(function_name)
+            handler_name = function_handlers.get(function_name)
+            if function_name in handler_required:
+                warnings.append({
+                    "code": "FUNCTION_HANDLER_NOT_FOUND",
+                    "function_name": function_name,
+                    "message": "This function mapping requires a semantic handler to preserve its source behavior.",
+                    "location": function_call.get("location", "unknown"),
+                })
+            elif handler_name and handler_name.casefold() not in REGISTERED_HANDLERS:
+                warnings.append({
+                    "code": "FUNCTION_HANDLER_REQUIRES_REVIEW",
+                    "function_name": function_name,
+                    "handler_name": handler_name,
+                    "message": "The database mapping names a handler that is not registered in the semantic function handler module.",
+                    "location": function_call.get("location", "unknown"),
+                })
+            elif function_name not in function_mappings and function_name not in function_handlers:
+                warnings.append({
+                    "code": "FUNCTION_MAPPING_NOT_FOUND",
+                    "function_name": function_name,
+                    "function_kind": function_call.get("kind", "unknown"),
+                    "location": function_call.get("location", "unknown"),
+                })
         typed_nodes = [
             *converted.parameters,
-            *(item for item in converted.declarations if hasattr(item, "data_type")),
+            *(
+                item
+                for item in converted.declarations
+                if hasattr(item, "data_type")
+                and getattr(item, "metadata", {}).get("declaration_kind")
+                != "TABLE_VARIABLE"
+            ),
         ]
         if typed_nodes and not datatype_mappings:
             warnings.append({"code": "NO_DATA_TYPE_MAPPINGS_FOUND"})
@@ -70,6 +129,39 @@ class MSSQLProcedureConverter:
 
         for declaration in converted.declarations:
             if not hasattr(declaration, "data_type"):
+                continue
+            if (
+                getattr(declaration, "metadata", {}).get("declaration_kind")
+                == "TABLE_VARIABLE"
+            ):
+                if declaration.metadata.get("unsupported_features"):
+                    warnings.append({
+                        "code": "TABLE_VARIABLE_REQUIRES_REVIEW",
+                        "variable_name": declaration.name,
+                        "features": declaration.metadata["unsupported_features"],
+                        "location": self._location_text(declaration.location),
+                    })
+                columns = declaration.metadata.get("columns", [])
+                if not columns:
+                    warnings.append({
+                        "code": "TABLE_VARIABLE_REQUIRES_REVIEW",
+                        "variable_name": declaration.name,
+                        "features": ["No supported table-variable columns were found"],
+                        "location": self._location_text(declaration.location),
+                    })
+                for column in columns:
+                    source_type = column["data_type"]
+                    mapped, found = datatype_converter.convert_with_status(source_type)
+                    if found:
+                        column["target_data_type"] = mapped
+                    else:
+                        warnings.append({
+                            "code": "TYPE_MAPPING_NOT_FOUND",
+                            "source_type": source_type,
+                            "variable_name": declaration.name,
+                            "column_name": column["name"],
+                            "location": self._location_text(declaration.location),
+                        })
                 continue
             source_type = declaration.data_type
             mapped, found = datatype_converter.convert_with_status(source_type)
@@ -98,11 +190,7 @@ class MSSQLProcedureConverter:
         converted.header.target_dialect = "postgres"
         expression_converter = statement_converter.expression_converter
         source_sql = node.original_sql or ""
-        available_functions = {
-            source: target
-            for source, target in FUNCTION_MAPPINGS.items()
-            if re.search(rf"\b{re.escape(source)}\s*\(", source_sql, re.IGNORECASE)
-        }
+        available_functions = function_mappings
         available_operators = {
             source: target
             for source, target in OPERATOR_MAPPINGS.items()
@@ -133,6 +221,9 @@ class MSSQLProcedureConverter:
                 "EXPRESSION_REQUIRES_REVIEW",
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
+                "TABLE_VARIABLE_REQUIRES_REVIEW",
+                "FUNCTION_HANDLER_REQUIRES_REVIEW",
+                "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
             }
         ]
         validation_errors = []
@@ -184,6 +275,7 @@ class MSSQLProcedureConverter:
                 "available": {
                     "data_types": datatype_mappings,
                     "functions": available_functions,
+                    "function_handlers": function_handlers,
                     "operators": available_operators,
                     "syntax_rules": syntax_mappings,
                 },
@@ -206,10 +298,29 @@ class MSSQLProcedureConverter:
 
     @classmethod
     def _collect_source_types(cls, value) -> set[str]:
-        """Collect data types represented in this procedure IR only."""
+        """Collect IR data types and types from embedded T-SQL statements."""
         found: set[str] = set()
 
         def visit(item):
+            if (
+                getattr(item, "metadata", {}).get("declaration_kind")
+                == "TABLE_VARIABLE"
+            ):
+                found.update(
+                    column["data_type"]
+                    for column in item.metadata.get("columns", [])
+                )
+                return
+            if isinstance(item, Statement):
+                source_sql = item.original_sql or item.attributes.get("source_sql", "")
+                if item.statement_type in {
+                    StatementKind.SELECT,
+                    StatementKind.INSERT,
+                    StatementKind.UPDATE,
+                    StatementKind.DELETE,
+                    StatementKind.MERGE,
+                } and source_sql:
+                    found.update(extract_tsql_data_types(source_sql))
             if isinstance(item, dict):
                 for key, child in item.items():
                     if key == "data_type" and isinstance(child, str):
@@ -270,6 +381,13 @@ class MSSQLProcedureConverter:
     def _unsupported_warnings(cls, statements: list[Statement]) -> list[dict[str, str]]:
         warnings = []
         for statement in statements:
+            if statement.metadata.get("semantic_function_translation_failed"):
+                warnings.append({
+                    "code": "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
+                    "statement_type": statement.statement_type.value,
+                    "reason": statement.metadata.get("sqlglot_fallback_reason", ""),
+                    "location": cls._location_text(statement.location),
+                })
             if (
                 isinstance(statement, UnsupportedStatement)
                 and statement.metadata.get("postgres_sql") is None

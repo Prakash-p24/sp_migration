@@ -8,6 +8,8 @@ from src.database.migration_history import (
     create_migration_history,
     finish_migration_history,
 )
+from src.formatters.base import OutputFormattingError
+from src.formatters.registry import output_formatter_registry
 from src.generators.postgres_generator import PostgreSQLGenerator
 from src.parsers.mssql_parser import MSSQLParser
 from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
@@ -39,6 +41,7 @@ class MigrationPipeline:
             tree = MSSQLParser().parse(source_sql)
             stage = "ir_visitation"
             procedures = MSSQLIRVisitor().visit(tree)
+            logger.info("SQL Server IR generated successfully for procedure %s.", procedures)
             if procedures:
                 procedure_names = [self._procedure_name(item) for item in procedures]
                 procedure_name = ", ".join(name for name in procedure_names if name) or None
@@ -53,19 +56,38 @@ class MigrationPipeline:
             procedure_name = self._procedure_name(procedures[0]) or procedure_name
             stage = "ir_conversion"
             postgres_ir = MSSQLProcedureConverter().convert(procedures[0])
+            logger.info("PostgreSQL IR generated successfully for procedure %s.", postgres_ir)
             issues.extend(
                 {"severity": "warning", "stage": stage, **warning}
                 for warning in postgres_ir.metadata.get("warnings", [])
             )
 
             stage = "sql_generation"
-            converted_code = PostgreSQLGenerator().generate(postgres_ir)
+            generated_code = PostgreSQLGenerator().generate(postgres_ir)
+            stage = "sql_formatting"
+            formatter = output_formatter_registry.get(target)
+            formatting_issues = []
+            try:
+                converted_code = formatter.format(generated_code)
+            except OutputFormattingError as exc:
+                converted_code = generated_code
+                formatting_issues.append({
+                    "severity": "warning",
+                    "stage": stage,
+                    "code": "OUTPUT_FORMATTING_SKIPPED",
+                    "message": str(exc),
+                })
+                logger.warning(
+                    "SQL formatting was skipped for migration %s; retaining generated SQL: %s",
+                    migration_id,
+                    exc,
+                )
             finish_migration_history(
                 migration_id,
                 status="COMPLETED",
                 procedure_name=procedure_name,
                 converted_code=converted_code,
-                issues=issues,
+                issues=formatting_issues,
             )
         except Exception as exc:
             issues.append({
@@ -96,6 +118,7 @@ class MigrationPipeline:
                 "source": source,
                 "target": target,
                 "converted_code": converted_code,
+                "issues": formatting_issues,
             },
         }
 
