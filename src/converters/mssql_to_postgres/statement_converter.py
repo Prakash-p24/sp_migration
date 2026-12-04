@@ -62,6 +62,10 @@ class MSSQLStatementConverter:
         )
         self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
+        self.function_mappings = {
+            key.strip().upper().removesuffix("()"): value
+            for key, value in (function_mappings or {}).items()
+        }
         self.function_handlers = {
             key.strip().upper(): value
             for key, value in (function_handlers or {}).items()
@@ -100,6 +104,7 @@ class MSSQLStatementConverter:
                     postgres_sql = transpile_tsql_statement_to_postgres(
                         self._map_operator_text(source_sql),
                         variable_names=self.variable_names,
+                        function_mappings=self.function_mappings,
                         function_handlers=self.function_handlers,
                         datatype_mappings=self.datatype_mappings,
                         function_handler_options=self.function_handler_options,
@@ -173,6 +178,7 @@ class MSSQLStatementConverter:
                 f"SELECT {self._map_operator_text(message)}",
                 "select",
                 variable_names=self.variable_names,
+                function_mappings=self.function_mappings,
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
@@ -248,6 +254,7 @@ class MSSQLStatementConverter:
                 f"SELECT {self._map_operator_text(match.group('value'))}",
                 "select",
                 variable_names=self.variable_names,
+                function_mappings=self.function_mappings,
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
@@ -394,6 +401,7 @@ class MSSQLStatementConverter:
                 self._map_operator_text(source.original_sql),
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
+                function_mappings=self.function_mappings,
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,

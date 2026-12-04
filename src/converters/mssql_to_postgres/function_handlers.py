@@ -145,6 +145,46 @@ def _dateadd(call: _FunctionCall):
     )
 
 
+def _switchoffset(call: _FunctionCall):
+    """Return the clock time at the requested offset for a timestamptz value.
+
+    PostgreSQL timestamptz stores an instant, not a per-value display offset.
+    This matches the adjusted wall-clock component of SWITCHOFFSET and returns
+    timestamp without time zone, as requested by this migration mapping.
+    """
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError(
+            "SWITCHOFFSET requires a datetimeoffset value and an offset in minutes."
+        )
+    return _substitute(
+        _parse(
+            "(__value AT TIME ZONE 'UTC') "
+            "+ (__offset * INTERVAL '1 MINUTE')",
+            sqlglot,
+        ),
+        {"__value": args[0], "__offset": args[1]},
+        exp,
+    )
+
+
+def _todatetimeoffset(call: _FunctionCall):
+    """Attach a minute offset to a timezone-free timestamp as an instant."""
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError(
+            "TODATETIMEOFFSET requires a timestamp and an offset in minutes."
+        )
+    return _substitute(
+        _parse(
+            "__value AT TIME ZONE (__offset * INTERVAL '1 MINUTE')",
+            sqlglot,
+        ),
+        {"__value": args[0], "__offset": args[1]},
+        exp,
+    )
+
+
 def _datediff(call: _FunctionCall):
     name = call.source_name
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
@@ -721,6 +761,8 @@ def _hashbytes(call: _FunctionCall):
 _Handler = Callable[[_FunctionCall], object]
 _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "dateadd_handler": _dateadd,
+    "switchoffset_handler": _switchoffset,
+    "todatetimeoffset_handler": _todatetimeoffset,
     "datediff_handler": _datediff,
     "datediff_big_handler": _datediff,
     "datepart_handler": _datepart,

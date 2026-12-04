@@ -27,6 +27,7 @@ def transpile_tsql_statement_to_postgres(
     function_handlers: dict[str, str] | None = None,
     datatype_mappings: dict[str, str] | None = None,
     function_handler_options: dict[str, dict[str, Any]] | None = None,
+    function_mappings: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -49,8 +50,17 @@ def transpile_tsql_statement_to_postgres(
         name.strip().upper().removesuffix("()"): value
         for name, value in (function_handlers or {}).items()
     }
+    direct_function_mappings = {
+        name.strip().upper().removesuffix("()"): target
+        for name, target in (function_mappings or {}).items()
+        if name.strip().upper().removesuffix("()") not in handlers
+    }
     sql_with_markers, function_aliases, _ = _map_sql_tokens(
-        sql, variable_names or {}, handlers
+        sql,
+        variable_names or {},
+        {**handlers, **{name: "" for name in direct_function_mappings}},
+        zero_arg_functions=set(direct_function_mappings),
+        map_merge_action=bool(statement_kind and statement_kind.lower() == "merge"),
     )
     try:
         expressions = sqlglot.parse(sql_with_markers, read="tsql")
@@ -63,6 +73,18 @@ def transpile_tsql_statement_to_postgres(
             _mark_recursive_ctes(expression, sqlglot.exp)
             for expression in expressions
             if expression is not None
+        ]
+        expressions = [
+            _normalize_tsql_merge_output(expression, sqlglot.exp)
+            for expression in expressions
+        ]
+        expressions = [
+            _quote_postgres_keyword_aliases(expression, sqlglot)
+            for expression in expressions
+        ]
+        expressions = [
+            _rewrite_boolean_name_comparisons(expression, sqlglot.exp)
+            for expression in expressions
         ]
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         expressions = [
@@ -90,7 +112,13 @@ def transpile_tsql_statement_to_postgres(
             for item in expressions
             if item is not None
         ]
-        requested_handlers = set(function_aliases.values())
+        expressions = [
+            _apply_direct_function_mappings(
+                expression, function_aliases, direct_function_mappings, sqlglot
+            )
+            for expression in expressions
+        ]
+        requested_handlers = set(function_aliases.values()) & set(handlers)
         missed_handlers = requested_handlers - matched_handlers
         if missed_handlers:
             raise SQLFragmentTranslationError(
@@ -113,7 +141,7 @@ def transpile_tsql_statement_to_postgres(
             "Expected exactly one embedded SQL statement."
         )
     postgres_sql = statements[0].strip().rstrip(";").rstrip()
-    if statement_kind and statement_kind.lower() in {"insert", "update", "delete", "merge"}:
+    if statement_kind and statement_kind.lower() in {"insert", "update", "delete"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
 
@@ -178,6 +206,127 @@ def _mark_recursive_ctes(expression, exp):
         if recursive:
             with_clause.set("recursive", True)
     return expression
+
+
+def _normalize_tsql_merge_output(expression, exp):
+    """Map SQL Server OUTPUT aliases to PostgreSQL MERGE RETURNING names."""
+    for merge in expression.find_all(exp.Merge):
+        returning = merge.args.get("returning")
+        if returning is None:
+            continue
+        target = merge.args.get("this")
+        target_alias = getattr(target, "args", {}).get("alias") if target else None
+        target_identifier = getattr(target_alias, "this", None)
+        target_name = getattr(target_identifier, "this", None)
+        if not isinstance(target_name, str) or not target_name:
+            target_name = getattr(target, "name", None)
+        if not isinstance(target_name, str) or not target_name:
+            raise SQLFragmentTranslationError(
+                "Could not identify the MERGE target for SQL Server OUTPUT columns."
+            )
+
+        for column in returning.find_all(exp.Column):
+            qualifier = column.args.get("table")
+            qualifier_name = getattr(qualifier, "this", "")
+            if str(qualifier_name).casefold() == "inserted":
+                column.set("table", exp.Identifier(this=target_name))
+            elif str(qualifier_name).casefold() == "deleted":
+                raise SQLFragmentTranslationError(
+                    "MERGE OUTPUT deleted columns need explicit PostgreSQL OLD-row handling."
+                )
+    return expression
+
+
+def _quote_postgres_keyword_aliases(expression, sqlglot):
+    """Quote keyword table aliases and their qualifiers for PostgreSQL output.
+
+    SQLGlot's Postgres tokenizer keyword map is the dynamic source of words
+    recognized by that dialect. Quoting is limited to table aliases and their
+    column qualifiers, so an unrelated source column with the same name is
+    left alone.
+    """
+    from sqlglot.dialects.postgres import Postgres
+
+    keywords = {word.upper() for word in Postgres.Tokenizer.KEYWORDS}
+    exp = sqlglot.exp
+    aliases: set[str] = set()
+
+    for table in expression.find_all(exp.Table):
+        table_alias = table.args.get("alias")
+        identifier = getattr(table_alias, "this", None)
+        name = getattr(identifier, "this", None)
+        if isinstance(name, str) and name.upper() in keywords:
+            aliases.add(name.casefold())
+            identifier.set("quoted", True)
+
+    # Quote references such as DO.TotalOrders alongside the declaration.
+    for column in expression.find_all(exp.Column):
+        qualifier = column.args.get("table")
+        name = getattr(qualifier, "this", None)
+        if isinstance(name, str) and name.casefold() in aliases:
+            qualifier.set("quoted", True)
+
+    return expression
+
+
+def _rewrite_boolean_name_comparisons(expression, exp):
+    """Translate bit-style 0/1 comparisons for conventionally named columns.
+
+    Without schema metadata this uses a conservative name convention: column
+    names beginning with Is, Has, Can, or Should, followed by an uppercase
+    letter, or the lowercase prefix followed by an underscore, are treated as
+    boolean-like.
+    Only equality and inequality comparisons to literal 0 or 1 are changed.
+    """
+    boolean_name = re.compile(r"^(?:(?:Is|Has|Can|Should)[A-Z]|(?:is|has|can|should)_)")
+    comparison_types = (exp.EQ, exp.NEQ)
+
+    def literal_boolean(node):
+        if isinstance(node, exp.Literal) and not node.is_string:
+            if node.this == "1":
+                return exp.Boolean(this=True)
+            if node.this == "0":
+                return exp.Boolean(this=False)
+        return None
+
+    for comparison in list(expression.find_all(*comparison_types)):
+        left, right = comparison.this, comparison.expression
+        if isinstance(left, exp.Column) and boolean_name.match(left.name):
+            boolean_value = literal_boolean(right)
+            if boolean_value is not None:
+                comparison.set("expression", boolean_value)
+        elif isinstance(right, exp.Column) and boolean_name.match(right.name):
+            boolean_value = literal_boolean(left)
+            if boolean_value is not None:
+                comparison.set("this", boolean_value)
+
+    return expression
+
+
+def _apply_direct_function_mappings(expression, aliases, mappings, sqlglot):
+    """Apply configured expression targets to zero-argument function calls."""
+    exp = sqlglot.exp
+
+    def replace(node):
+        if not isinstance(node, exp.Anonymous):
+            return node
+        source_name = aliases.get(str(node.this).upper())
+        target = mappings.get(source_name)
+        if target is None or node.expressions:
+            return node
+        try:
+            replacement = sqlglot.parse_one(target, read="postgres")
+        except Exception as exc:
+            raise SQLFragmentTranslationError(
+                f"Invalid PostgreSQL expression mapping for {source_name}(): {exc}"
+            ) from exc
+        if replacement is None:
+            raise SQLFragmentTranslationError(
+                f"Empty PostgreSQL expression mapping for {source_name}()."
+            )
+        return replacement
+
+    return expression.transform(replace)
 
 
 def extract_tsql_data_types(sql: str) -> set[str]:
@@ -262,12 +411,18 @@ def _map_sql_tokens(
     variable_names: dict[str, str] | None,
     function_handlers: dict[str, str],
     operator_mappings: dict[str, str] | None = None,
+    zero_arg_functions: set[str] | None = None,
+    map_merge_action: bool = False,
 ) -> tuple[str, dict[str, str], list[dict[str, str]]]:
     """Map declared variables, operators, and function calls outside literals."""
     names = {
         name.strip().upper().removesuffix("()")
         for name in function_handlers
         if name.strip()
+    }
+    zero_arg_names = {
+        name.strip().upper().removesuffix("()")
+        for name in (zero_arg_functions or set())
     }
     variables = (
         {
@@ -300,6 +455,13 @@ def _map_sql_tokens(
             continue
 
         char = sql[index]
+        if map_merge_action and char == "$":
+            action_match = re.match(r"\$action\b", sql[index:], re.IGNORECASE)
+            if action_match:
+                output.append("merge_action()")
+                index += action_match.end()
+                continue
+
         if char in {'[', '"'}:
             end = _quoted_end(sql, index, "]" if char == "[" else char)
             source_name = sql[index + 1:end - 1]
@@ -307,7 +469,15 @@ def _map_sql_tokens(
                 source_name = source_name.replace("]]", "]")
             source_name = source_name.upper()
             next_index = _next_call_paren(sql, end)
-            if source_name in names and next_index < len(sql) and sql[next_index] == "(":
+            if (
+                source_name in names
+                and next_index < len(sql)
+                and sql[next_index] == "("
+                and (
+                    source_name not in zero_arg_names
+                    or _is_zero_arg_call(sql, next_index)
+                )
+            ):
                 marker = f"{marker_prefix}{len(aliases)}"
                 aliases[marker.upper()] = source_name
                 output.append(marker)
@@ -364,7 +534,15 @@ def _map_sql_tokens(
         if match:
             source_name = match.group(0).upper()
             next_index = _next_call_paren(sql, match.end())
-            if source_name in names and next_index < len(sql) and sql[next_index] == "(":
+            if (
+                source_name in names
+                and next_index < len(sql)
+                and sql[next_index] == "("
+                and (
+                    source_name not in zero_arg_names
+                    or _is_zero_arg_call(sql, next_index)
+                )
+            ):
                 marker = f"{marker_prefix}{len(aliases)}"
                 aliases[marker.upper()] = source_name
                 output.append(marker)
@@ -377,6 +555,14 @@ def _map_sql_tokens(
         index += 1
 
     return "".join(output), aliases, applied_operators
+
+
+def _is_zero_arg_call(sql: str, open_paren: int) -> bool:
+    """Return whether a function's opening parenthesis is followed by `)` only."""
+    index = open_paren + 1
+    while index < len(sql) and sql[index].isspace():
+        index += 1
+    return index < len(sql) and sql[index] == ")"
 
 
 def _operator_patterns(
