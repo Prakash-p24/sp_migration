@@ -10,7 +10,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from dotenv import load_dotenv
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -101,11 +101,12 @@ CATEGORIES = [
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 455
+# Total Unique Rules: 466
 # =========================================================
 
 MAPPINGS = [
     ('DATA_TYPE', 'INT', 'INTEGER', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'DATE', 'DATE', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DECIMAL', 'NUMERIC', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TINYINT', 'SMALLINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BIT', 'BOOLEAN', 'EXACT', None, 100, {}),
@@ -126,20 +127,28 @@ MAPPINGS = [
     ('DATA_TYPE', 'IMAGE', 'BYTEA', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SQL_VARIANT', 'TEXT', 'EXACT', 'sql_variant_handler', 80, {'note': 'Fallback conversion; verify data type semantics'}),
     ('FUNCTION', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {}),
-    ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', 'utc_datetime_handler', 90, {}),
+    ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'ISNULL()', 'COALESCE()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
     ('FUNCTION', 'NEWID()', 'gen_random_uuid()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'SUSER_NAME()', 'CURRENT_USER', 'EXACT', None, 100, {}),
     ('FUNCTION', 'CHAR()', 'CHR()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'CEILING()', 'CEIL()', 'EXACT', None, 100, {}),
-    ('FUNCTION', 'REPLICATE()', 'REPEAT()', 'PATTERN', 'replicate_handler', 90, {'note': 'Argument-compatible conversion'}),
+    ('FUNCTION', 'REPLICATE()', 'REPEAT()', 'PATTERN', 'replicate_handler', 90, {'note': 'Negative repeat counts differ between SQL Server and PostgreSQL'}),
     ('FUNCTION', 'SQUARE()', 'POWER(value, 2)', 'PATTERN', 'square_handler', 90, {}),
     ('FUNCTION', 'LOG()', 'LN()', 'PATTERN', 'log_handler', 90, {'note': 'SQL Server LOG defaults to natural logarithm'}),
     ('FUNCTION', 'LOG10()', 'LOG(10, value)', 'PATTERN', 'log10_handler', 90, {}),
     ('FUNCTION', 'CHARINDEX()', 'POSITION()', 'PATTERN', 'charindex_handler', 90, {'note': 'Arguments must be reordered'}),
-    ('FUNCTION', 'FORMAT()', 'TO_CHAR()', 'PATTERN', 'format_handler', 80, {'note': 'Format pattern translation required'}),
-    ('FUNCTION', 'STR()', 'CAST(value AS TEXT)', 'PATTERN', 'str_handler', 80, {}),
+    ('FUNCTION', 'FORMAT()', 'TO_CHAR()', 'PATTERN', 'format_handler', 80, {
+        'handler_options': {
+            'unsupported_reason': 'FORMAT uses .NET culture and format strings; convert its format/culture explicitly.',
+        },
+    }),
+    ('FUNCTION', 'STR()', 'CAST(value AS TEXT)', 'PATTERN', 'str_handler', 80, {
+        'handler_options': {
+            'unsupported_reason': 'STR formatting includes SQL Server width, rounding, overflow, and right-padding rules; no plain cast is equivalent.',
+        },
+    }),
     ('SYNTAX', 'TOP', 'LIMIT', 'PATTERN', 'top_handler', 90, {'note': 'Structural query transformation'}),
     ('SYNTAX', 'OUTPUT INSERTED', 'RETURNING', 'PATTERN', 'output_inserted_handler', 90, {}),
     ('SYNTAX', 'OUTPUT DELETED', 'RETURNING', 'PATTERN', 'output_deleted_handler', 90, {}),
@@ -164,18 +173,99 @@ MAPPINGS = [
     ('DATA_TYPE', 'XML', 'XML', 'EXACT', 'xml_handler', 90, {}),
     ('DATA_TYPE', 'GEOGRAPHY', 'GEOGRAPHY', 'EXACT', 'spatial_type_handler', 80, {}),
     ('DATA_TYPE', 'GEOMETRY', 'GEOMETRY', 'EXACT', 'spatial_type_handler', 80, {}),
-    ('FUNCTION', 'DATEADD()', 'date + interval', 'PATTERN', 'dateadd_handler', 90, {}),
-    ('FUNCTION', 'DATEDIFF()', 'date/time difference', 'PATTERN', 'datediff_handler', 90, {}),
-    ('FUNCTION', 'DATEDIFF_BIG()', 'date/time difference', 'PATTERN', 'datediff_big_handler', 90, {}),
-    ('FUNCTION', 'DATEPART()', 'EXTRACT()', 'PATTERN', 'datepart_handler', 90, {}),
+    ('FUNCTION', 'DATEADD()', 'date + interval', 'PATTERN', 'dateadd_handler', 90, {
+        'handler_options': {
+            'datepart_aliases': {
+                'yy': 'year', 'yyyy': 'year', 'yr': 'year', 'qq': 'quarter', 'q': 'quarter',
+                'mm': 'month', 'm': 'month', 'dy': 'day', 'y': 'day', 'dd': 'day', 'd': 'day',
+                'wk': 'week', 'ww': 'week', 'hh': 'hour', 'mi': 'minute', 'n': 'minute',
+                'ss': 'second', 's': 'second', 'ms': 'millisecond', 'mcs': 'microsecond',
+                'doy': 'doy', 'dw': 'dow', 'weekday': 'dow',
+            },
+            'datepart_units': ['year', 'quarter', 'month', 'day', 'week', 'hour', 'minute', 'second', 'millisecond', 'microsecond', 'doy', 'dow'],
+            'collapsed_units': {'doy': 'day', 'dow': 'day'},
+            'interval_map': {
+                'quarter': "INTERVAL '3 months'",
+                'week': "INTERVAL '7 days'",
+                'millisecond': "INTERVAL '1 millisecond'",
+                'microsecond': "INTERVAL '1 microsecond'",
+            },
+        },
+    }),
+    ('FUNCTION', 'DATEDIFF()', 'date/time difference', 'PATTERN', 'datediff_handler', 90, {
+        'handler_options': {
+            'datepart_aliases': {
+                'yy': 'year', 'yyyy': 'year', 'yr': 'year', 'qq': 'quarter', 'q': 'quarter',
+                'mm': 'month', 'm': 'month', 'dy': 'day', 'y': 'day', 'dd': 'day', 'd': 'day',
+                'wk': 'week', 'ww': 'week', 'hh': 'hour', 'mi': 'minute', 'n': 'minute',
+                'ss': 'second', 's': 'second', 'ms': 'millisecond', 'mcs': 'microsecond',
+                'doy': 'doy', 'dw': 'dow', 'weekday': 'dow',
+            },
+            'datepart_units': ['year', 'quarter', 'month', 'day', 'week', 'hour', 'minute', 'second', 'millisecond', 'microsecond', 'doy', 'dow'],
+            'epoch_divisors': {
+                'hour': 3600,
+                'minute': 60,
+                'second': 1,
+                'millisecond': 0.001,
+                'microsecond': 0.000001,
+            },
+            'target_type': 'INTEGER',
+        },
+    }),
+    ('FUNCTION', 'DATEDIFF_BIG()', 'date/time difference', 'PATTERN', 'datediff_big_handler', 90, {
+        'handler_options': {
+            'datepart_aliases': {
+                'yy': 'year', 'yyyy': 'year', 'yr': 'year', 'qq': 'quarter', 'q': 'quarter',
+                'mm': 'month', 'm': 'month', 'dy': 'day', 'y': 'day', 'dd': 'day', 'd': 'day',
+                'wk': 'week', 'ww': 'week', 'hh': 'hour', 'mi': 'minute', 'n': 'minute',
+                'ss': 'second', 's': 'second', 'ms': 'millisecond', 'mcs': 'microsecond',
+                'doy': 'doy', 'dw': 'dow', 'weekday': 'dow',
+            },
+            'datepart_units': ['year', 'quarter', 'month', 'day', 'week', 'hour', 'minute', 'second', 'millisecond', 'microsecond', 'doy', 'dow'],
+            'epoch_divisors': {
+                'hour': 3600,
+                'minute': 60,
+                'second': 1,
+                'millisecond': 0.001,
+                'microsecond': 0.000001,
+            },
+            'target_type': 'BIGINT',
+        },
+    }),
+    ('FUNCTION', 'DATEPART()', 'EXTRACT()', 'PATTERN', 'datepart_handler', 90, {
+        'handler_options': {
+            'datepart_aliases': {
+                'yy': 'year', 'yyyy': 'year', 'yr': 'year',
+                'qq': 'quarter', 'q': 'quarter',
+                'mm': 'month', 'm': 'month',
+                'dy': 'day', 'y': 'day', 'dd': 'day', 'd': 'day',
+                'wk': 'week', 'ww': 'week',
+                'hh': 'hour', 'mi': 'minute', 'n': 'minute',
+                'ss': 'second', 's': 'second', 'ms': 'millisecond',
+                'mcs': 'microsecond', 'doy': 'doy', 'dw': 'dow',
+                'weekday': 'dow',
+            },
+            'datepart_units': ['year', 'quarter', 'month', 'day', 'week', 'hour', 'minute', 'second', 'millisecond', 'microsecond', 'doy', 'dow'],
+        },
+    }),
     ('FUNCTION', 'DATENAME()', 'TO_CHAR()', 'PATTERN', 'datename_handler', 90, {
         'handler_options': {
+            'datepart_aliases': {
+                'yy': 'year', 'yyyy': 'year', 'yr': 'year', 'qq': 'quarter', 'q': 'quarter',
+                'mm': 'month', 'm': 'month', 'dy': 'day', 'y': 'day', 'dd': 'day', 'd': 'day',
+                'wk': 'week', 'ww': 'week', 'hh': 'hour', 'mi': 'minute', 'n': 'minute',
+                'ss': 'second', 's': 'second', 'ms': 'millisecond', 'mcs': 'microsecond',
+                'doy': 'doy', 'dw': 'dow', 'weekday': 'dow',
+            },
+            'datepart_units': ['year', 'quarter', 'month', 'day', 'week', 'hour', 'minute', 'second', 'millisecond', 'microsecond', 'doy', 'dow'],
             'format_function': 'TO_CHAR',
             'datepart_formats': {
                 'year': 'YYYY',
                 'quarter': 'Q',
+                'month': 'FMMonth',
                 'day': 'FMDD',
                 'doy': 'DDD',
+                'dow': 'FMDay',
                 'hour': 'HH24',
                 'minute': 'MI',
                 'second': 'SS',
@@ -183,29 +273,75 @@ MAPPINGS = [
         },
     }),
     ('FUNCTION', 'EOMONTH()', 'month end date expression', 'PATTERN', 'eomonth_handler', 90, {}),
-    ('FUNCTION', 'DATEFROMPARTS()', 'MAKE_DATE()', 'PATTERN', 'datefromparts_handler', 90, {}),
+    ('FUNCTION', 'DATEFROMPARTS()', 'MAKE_DATE()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'TIMEFROMPARTS()', 'MAKE_TIME()', 'PATTERN', 'timefromparts_handler', 90, {}),
-    ('FUNCTION', 'ISDATE()', 'date validation', 'PATTERN', 'isdate_handler', 80, {}),
-    ('FUNCTION', 'TRY_CONVERT()', 'safe cast', 'PATTERN', 'try_convert_handler', 90, {}),
-    ('FUNCTION', 'TRY_CAST()', 'safe cast', 'PATTERN', 'try_cast_handler', 90, {}),
+    ('FUNCTION', 'ISDATE()', 'date validation', 'PATTERN', 'isdate_handler', 80, {
+        'handler_options': {
+            'unsupported_reason': 'ISDATE depends on SQL Server language/dateformat and cannot be represented by a generic PostgreSQL cast.',
+        },
+    }),
+    ('FUNCTION', 'ISNUMERIC()', 'numeric input validation', 'PATTERN', 'isnumeric_handler', 90, {
+        'handler_options': {
+            'validation_function': 'pg_input_is_valid',
+            'input_type': 'NUMERIC',
+        },
+    }),
+    ('FUNCTION', 'TRY_CONVERT()', 'safe cast', 'PATTERN', 'try_convert_handler', 90, {
+        'handler_options': {
+            'unsupported_reason': 'TRY_CONVERT needs a safe-cast helper that catches PostgreSQL input errors and depends on target type semantics.',
+        },
+    }),
+    ('FUNCTION', 'TRY_CAST()', 'safe cast', 'PATTERN', 'try_cast_handler', 90, {
+        'handler_options': {
+            'unsupported_reason': 'TRY_CAST needs a safe-cast helper that catches PostgreSQL input errors and depends on target type semantics.',
+        },
+    }),
     ('FUNCTION', 'IIF()', 'CASE WHEN', 'PATTERN', 'iif_handler', 100, {}),
     ('FUNCTION', 'CHOOSE()', 'CASE', 'PATTERN', 'choose_handler', 90, {}),
-    ('FUNCTION', 'QUOTENAME()', 'identifier quoting', 'PATTERN', 'quotename_handler', 90, {}),
-    ('FUNCTION', 'PATINDEX()', 'regex matching', 'PATTERN', 'patindex_handler', 90, {}),
+    ('FUNCTION', 'QUOTENAME()', 'identifier quoting', 'PATTERN', 'quotename_handler', 90, {
+        'handler_options': {
+            'allowed_delimiters': ['"', '[', ']'],
+            'max_length': 128,
+        },
+    }),
+    ('FUNCTION', 'PATINDEX()', 'regex matching', 'PATTERN', 'patindex_handler', 90, {
+        'handler_options': {
+            'unsupported_reason': 'PATINDEX wildcard semantics require translating SQL Server patterns to PostgreSQL regular expressions.',
+        },
+    }),
     ('FUNCTION', 'STUFF()', 'substring replacement', 'PATTERN', 'stuff_handler', 90, {}),
     ('FUNCTION', 'LEFT()', 'LEFT()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'RIGHT()', 'RIGHT()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'SUBSTRING()', 'SUBSTRING()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'TRIM()', 'TRIM()', 'PATTERN', None, 100, {}),
-    ('FUNCTION', 'STRING_AGG()', 'STRING_AGG()', 'PATTERN', 'string_agg_handler', 90, {}),
+    ('FUNCTION', 'STRING_AGG()', 'STRING_AGG()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'STRING_SPLIT()', 'STRING_TO_ARRAY()', 'PATTERN', 'string_split_handler', 90, {}),
     ('FUNCTION', 'CONCAT_WS()', 'CONCAT_WS()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'JSON_VALUE()', 'JSON extraction', 'PATTERN', 'json_value_handler', 90, {}),
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
-    ('FUNCTION', 'OPENJSON()', 'JSON expansion', 'PATTERN', 'openjson_handler', 90, {}),
-    ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {}),
-    ('FUNCTION', 'NEWSEQUENTIALID()', 'UUID generation', 'PATTERN', 'newsequentialid_handler', 80, {}),
+    ('FUNCTION', 'OPENJSON()', 'JSON expansion', 'PATTERN', 'openjson_handler', 90, {
+        'handler_options': {
+            'unsupported_reason': 'OPENJSON is a table-valued function with schema and type-conversion semantics not represented by this expression IR.',
+        },
+    }),
+    ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
+        'handler_options': {
+            'target_function': 'DIGEST',
+            'algorithms': {
+                'MD5': 'md5',
+                'SHA': 'sha1',
+                'SHA1': 'sha1',
+                'SHA2_256': 'sha256',
+                'SHA2_512': 'sha512',
+            },
+        },
+    }),
+    ('FUNCTION', 'NEWSEQUENTIALID()', 'UUID generation', 'PATTERN', 'newsequentialid_handler', 80, {
+        'handler_options': {
+            'unsupported_reason': 'NEWSEQUENTIALID is restricted to SQL Server defaults and has no equivalent sequential PostgreSQL UUID generator.',
+        },
+    }),
     ('SYNTAX', 'OFFSET FETCH', 'OFFSET LIMIT', 'PATTERN', 'pagination_handler', 100, {}),
     ('SYNTAX', 'MERGE', 'INSERT ON CONFLICT / conditional DML', 'PATTERN', 'merge_handler', 90, {}),
     ('SYNTAX', 'EXEC', 'CALL / dynamic SQL', 'PATTERN', 'exec_handler', 90, {}),
@@ -223,7 +359,7 @@ MAPPINGS = [
     ('SYSTEM_VARIABLE', '@@NESTLEVEL', 'call depth strategy', 'EXACT', 'nestlevel_handler', 80, {}),
     ('SYSTEM_VARIABLE', 'SESSION_CONTEXT()', 'current_setting()', 'PATTERN', 'session_context_handler', 90, {}),
     ('EXPRESSION', 'STRING CONCATENATION (+)', '||', 'PATTERN', 'string_concat_handler', 90, {}),
-    ('EXPRESSION', 'CAST()', 'CAST()', 'PATTERN', 'cast_handler', 100, {}),
+    ('EXPRESSION', 'CAST()', 'CAST()', 'PATTERN', None, 100, {}),
     ('EXPRESSION', 'CONVERT()', 'CAST() / TO_CHAR()', 'PATTERN', 'convert_handler', 90, {
         'handler_options': {
             'character_types': [
@@ -301,8 +437,8 @@ MAPPINGS = [
     ('ERROR_HANDLING', 'ERROR_LINE()', 'diagnostics / source tracking', 'CONTEXT', 'error_line_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_PROCEDURE()', 'context tracking', 'PATTERN', 'error_procedure_handler', 90, {}),
     ('ERROR_HANDLING', 'XACT_STATE()', 'transaction state strategy', 'PATTERN', 'xact_state_handler', 90, {}),
-    ('ERROR_HANDLING', 'SET XACT_ABORT ON', 'exception/transaction handling', 'PATTERN', 'xact_abort_handler', 90, {}),
-    ('ERROR_HANDLING', 'SET XACT_ABORT OFF', 'exception/transaction handling', 'PATTERN', 'xact_abort_handler', 90, {}),
+    ('ERROR_HANDLING', 'SET XACT_ABORT ON', 'exception/transaction handling', 'PATTERN', 'xact_abort_handler', 90, {'skip_generation': True}),
+    ('ERROR_HANDLING', 'SET XACT_ABORT OFF', 'exception/transaction handling', 'PATTERN', 'xact_abort_handler', 90, {'skip_generation': True}),
     ('TRIGGER', 'AFTER INSERT', 'AFTER INSERT', 'PATTERN', 'after_insert_trigger_handler', 100, {}),
     ('TRIGGER', 'AFTER UPDATE', 'AFTER UPDATE', 'PATTERN', 'after_update_trigger_handler', 100, {}),
     ('TRIGGER', 'AFTER DELETE', 'AFTER DELETE', 'PATTERN', 'after_delete_trigger_handler', 100, {}),
@@ -418,12 +554,12 @@ MAPPINGS = [
     ('DDL_ADVANCED', 'WITH CHECK OPTION', 'WITH CHECK OPTION', 'PATTERN', 'view_check_option_handler', 90, {}),
     ('DDL_ADVANCED', 'schema-bound view', 'view dependency strategy', 'PATTERN', 'schemabinding_handler', 80, {}),
     ('DDL_ADVANCED', 'DROP IF EXISTS', 'DROP IF EXISTS', 'PATTERN', 'drop_if_exists_handler', 100, {}),
-    ('SPECIAL', 'IDENTITY_INSERT ON', 'identity override strategy', 'PATTERN', 'identity_insert_handler', 90, {}),
-    ('SPECIAL', 'SET NOCOUNT ON', 'remove/review', 'PATTERN', 'nocount_handler', 100, {}),
-    ('SPECIAL', 'SET ANSI_NULLS', 'standard NULL semantics', 'PATTERN', 'ansi_nulls_handler', 90, {}),
-    ('SPECIAL', 'SET QUOTED_IDENTIFIER', 'identifier quoting strategy', 'PATTERN', 'quoted_identifier_handler', 90, {}),
-    ('SPECIAL', 'SET DATEFORMAT', 'date parsing configuration', 'PATTERN', 'dateformat_handler', 80, {}),
-    ('SPECIAL', 'SET LANGUAGE', 'locale configuration', 'PATTERN', 'set_language_handler', 80, {}),
+    ('SPECIAL', 'IDENTITY_INSERT ON', 'identity override strategy', 'PATTERN', 'identity_insert_handler', 90, {'skip_generation': True}),
+    ('SPECIAL', 'SET NOCOUNT ON', 'remove/review', 'PATTERN', 'nocount_handler', 100, {'skip_generation': True}),
+    ('SPECIAL', 'SET ANSI_NULLS', 'standard NULL semantics', 'PATTERN', 'ansi_nulls_handler', 90, {'skip_generation': True}),
+    ('SPECIAL', 'SET QUOTED_IDENTIFIER', 'identifier quoting strategy', 'PATTERN', 'quoted_identifier_handler', 90, {'skip_generation': True}),
+    ('SPECIAL', 'SET DATEFORMAT', 'date parsing configuration', 'PATTERN', 'dateformat_handler', 80, {'skip_generation': True}),
+    ('SPECIAL', 'SET LANGUAGE', 'locale configuration', 'PATTERN', 'set_language_handler', 80, {'skip_generation': True}),
     ('SPECIAL', 'SQL_VARIANT_PROPERTY()', 'type metadata strategy', 'PATTERN', 'sql_variant_property_handler', 70, {}),
     ('SPECIAL', 'CONTEXT_INFO()', 'session setting strategy', 'PATTERN', 'context_info_handler', 80, {}),
     ('SPECIAL', 'SESSION_CONTEXT set', 'set_config/current_setting', 'PATTERN', 'session_context_set_handler', 90, {}),
@@ -455,13 +591,24 @@ MAPPINGS = [
     ('AGGREGATE', 'VAR', 'var_samp', 'EXACT', 'aggregate_sample_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'VARP', 'var_pop', 'EXACT', 'aggregate_population_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'CHECKSUM_AGG', 'custom aggregate / review', 'CONTEXT', 'checksum_agg_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'No equivalent checksum aggregate; define validation-specific replacement.'}),
-    ('OPERATOR', '! =', '<>', 'EXACT', 'operator_spacing_normalizer', 40, {'level': 4, 'auto_convert': True}),
+    ('OPERATOR', '!<', '>=', 'EXACT', None, 100, {}),
+    ('OPERATOR', '!>', '<=', 'EXACT', None, 100, {}),
+    ('OPERATOR', '!=', '<>', 'EXACT', None, 100, {}),
     ('OPERATOR', '+=', 'x := x + value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'T-SQL compound assignment must be rewritten as an assignment expression/statement.'}),
     ('OPERATOR', '-=', 'x := x - value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '*=', 'x := x * value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '/=', 'x := x / value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('OPERATOR', '%', '%', 'EXACT', 'modulo_operator_conversion', 40, {'level': 4, 'auto_convert': True}),
-    ('OPERATOR', 'ISNULL predicate', 'IS NULL', 'CONTEXT', 'null_predicate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '%', '%', 'EXACT', None, 100, {}),
+    ('OPERATOR', '^', '#', 'EXACT', None, 100, {}),
+    ('OPERATOR', '%=', 'x := x % value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '&=', 'x := x & value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '|=', 'x := x | value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', '^=', 'x := x # value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('OPERATOR', 'NOT LIKE', 'NOT LIKE', 'EXACT', None, 100, {}),
+    ('OPERATOR', 'IS NULL', 'IS NULL', 'EXACT', None, 100, {}),
+    ('OPERATOR', 'IS NOT NULL', 'IS NOT NULL', 'EXACT', None, 100, {}),
+    ('OPERATOR', "LIKE '[A-Z]%'", "value ~ '^[A-Z].*$'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server bracket ranges must be translated to PostgreSQL regular expressions; verify collation semantics.'}),
+    ('OPERATOR', "LIKE '%[^0-9]%'", "value ~ '.*[^0-9].*'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server negated bracket classes must be translated to PostgreSQL regular expressions.'}),
     ('DATE_TIME', 'SYSDATETIME()', 'CURRENT_TIMESTAMP', 'CONTEXT', 'sysdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Review precision and local-time semantics.'}),
     ('DATE_TIME', 'SYSUTCDATETIME()', "CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", 'CONTEXT', 'sysutcdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Use appropriate timestamptz semantics; expression type and session timezone matter.'}),
     ('DATE_TIME', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', 'getdate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -471,9 +618,9 @@ MAPPINGS = [
     ('DATE_TIME', 'DATEPART', 'EXTRACT', 'CONTEXT', 'datepart_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATENAME', 'to_char / EXTRACT', 'CONTEXT', 'datename_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'EOMONTH', "date_trunc('month', date) + interval '1 month - 1 day'", 'CONTEXT', 'eomonth_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('DATE_TIME', 'DAY', 'EXTRACT(DAY FROM date)', 'CONTEXT', 'day_conversion', 40, {'level': 4, 'auto_convert': False}),
-    ('DATE_TIME', 'MONTH', 'EXTRACT(MONTH FROM date)', 'CONTEXT', 'month_conversion', 40, {'level': 4, 'auto_convert': False}),
-    ('DATE_TIME', 'YEAR', 'EXTRACT(YEAR FROM date)', 'CONTEXT', 'year_conversion', 40, {'level': 4, 'auto_convert': False}),
+    ('DATE_TIME', 'DAY', 'EXTRACT(DAY FROM date)', 'CONTEXT', 'day_conversion', 40, {'level': 4, 'auto_convert': False, 'handler_options': {'unit': 'DAY', 'cast_type': 'INTEGER'}}),
+    ('DATE_TIME', 'MONTH', 'EXTRACT(MONTH FROM date)', 'CONTEXT', 'month_conversion', 40, {'level': 4, 'auto_convert': False, 'handler_options': {'unit': 'MONTH', 'cast_type': 'INTEGER'}}),
+    ('DATE_TIME', 'YEAR', 'EXTRACT(YEAR FROM date)', 'CONTEXT', 'year_conversion', 40, {'level': 4, 'auto_convert': False, 'handler_options': {'unit': 'YEAR', 'cast_type': 'INTEGER'}}),
     ('DATE_TIME', 'TIMEFROMPARTS', 'make_time', 'CONTEXT', 'timefromparts_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATEFROMPARTS', 'make_date', 'CONTEXT', 'datefromparts_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATETIMEFROMPARTS', 'make_timestamp', 'CONTEXT', 'datetimefromparts_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -522,7 +669,7 @@ MAPPINGS = [
     ('WINDOW', 'PERCENTILE_DISC', 'percentile_disc', 'CONTEXT', 'percentile_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('WINDOW', 'FIRST_VALUE', 'first_value', 'CONTEXT', 'window_function_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('WINDOW', 'LAST_VALUE', 'last_value', 'CONTEXT', 'window_function_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Window frame defaults may differ; preserve explicit frame semantics.'}),
-    ('TRANSACTION', 'SET XACT_ABORT ON', 'exception/transaction policy', 'CONTEXT', 'xact_abort_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('TRANSACTION', 'SET XACT_ABORT ON', 'exception/transaction policy', 'CONTEXT', 'xact_abort_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'skip_generation': True}),
     ('TRANSACTION', 'SET TRANSACTION ISOLATION LEVEL', 'SET TRANSACTION ISOLATION LEVEL', 'CONTEXT', 'isolation_level_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'TRY ... CATCH', 'BEGIN ... EXCEPTION', 'CONTEXT', 'try_catch_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('PRIVILEGE', 'GRANT SELECT/INSERT/UPDATE/DELETE', 'GRANT privileges', 'CONTEXT', 'grant_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -649,7 +796,7 @@ def seed_mappings(
     session: Session, source_dialect_id: int, target_dialect_id: int
 ) -> int:
     """
-    Batch insert all conversion mappings using SQLAlchemy insert with conflict safety.
+    Insert new mappings and synchronize existing rows with the seed definitions.
     """
     category_map = get_category_map(session)
 
@@ -690,23 +837,28 @@ def seed_mappings(
     if not records:
         return 0
 
-    stmt = (
-        insert(ConversionMapping.__table__)
-        .values(records)
-        .on_conflict_do_nothing(
-            index_elements=[
-                "source_dialect_id",
-                "target_dialect_id",
-                "category_id",
-                "source_value",
-            ]
-        )
-        .returning(ConversionMapping.mapping_id)
-    )
+    mapping_table = ConversionMapping.__table__
+    insert_stmt = insert(mapping_table).values(records)
+    stmt = insert_stmt.on_conflict_do_update(
+        index_elements=[
+            "source_dialect_id",
+            "target_dialect_id",
+            "category_id",
+            "source_value",
+        ],
+        set_={
+            "target_value": insert_stmt.excluded.target_value,
+            "match_type": insert_stmt.excluded.match_type,
+            "priority": insert_stmt.excluded.priority,
+            "metadata": insert_stmt.excluded.metadata,
+            "is_active": insert_stmt.excluded.is_active,
+            "updated_at": func.now(),
+        },
+    ).returning(mapping_table.c.mapping_id)
 
     result = session.execute(stmt)
-    inserted_rows = result.all()
-    return len(inserted_rows)
+    affected_rows = result.all()
+    return len(affected_rows)
 
 
 # =========================================================
@@ -742,17 +894,14 @@ def main():
                 source_id, target_id = get_dialect_ids(session)
 
                 # 4. Batch seed deduplicated mappings
-                inserted_count = seed_mappings(session, source_id, target_id)
+                processed_count = seed_mappings(session, source_id, target_id)
                 print("[3/3] Conversion mappings processed.")
 
             elapsed = time.perf_counter() - start_time
-            skipped_count = len(MAPPINGS) - inserted_count
-
             print("-" * 65)
             print(f"Seed completed successfully in {elapsed:.2f}s.")
             print(f"Total Mapping Rules Defined: {len(MAPPINGS)}")
-            print(f"New Mappings Inserted:       {inserted_count}")
-            print(f"Skipped (Already Existing):  {skipped_count}")
+            print(f"Mappings Inserted/Updated:   {processed_count}")
             print("=" * 65)
 
     except Exception as error:

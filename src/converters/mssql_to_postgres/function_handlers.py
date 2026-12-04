@@ -47,13 +47,14 @@ def apply_mssql_function_handler(
     matched.add(source_name)
 
     handler = _HANDLER_REGISTRY.get(handler_name.casefold())
+    options = (handler_options or {}).get(source_name, {})
     if handler is None:
         raise FunctionHandlerError(
             f"Database mapping for {source_name} names unimplemented handler "
             f"{handler_name!r}."
         )
     if isinstance(handler, str):
-        raise FunctionHandlerError(handler)
+        raise FunctionHandlerError(options.get("unsupported_reason") or handler)
     arguments = [
         argument.transform(
             lambda child: apply_mssql_function_handler(
@@ -76,30 +77,24 @@ def apply_mssql_function_handler(
             arguments,
             exp,
             sqlglot,
-            (handler_options or {}).get(source_name, {}),
+            options,
             datatype_mappings or {},
         )
     )
 
 
-def _unit(value) -> str:
+def _unit(value, options: dict[str, Any] | None = None) -> str:
     raw = getattr(value, "name", None) or getattr(value, "this", None) or str(value or "")
     raw = str(raw).strip().strip("'\"").lower()
-    aliases = {
-        "yy": "year", "yyyy": "year", "yr": "year",
-        "qq": "quarter", "q": "quarter",
-        "mm": "month", "m": "month",
-        "dy": "day", "y": "day", "dd": "day", "d": "day",
-        "wk": "week", "ww": "week",
-        "hh": "hour", "mi": "minute", "n": "minute",
-        "ss": "second", "s": "second", "ms": "millisecond",
-        "mcs": "microsecond", "doy": "doy", "dw": "dow",
-        "weekday": "dow",
-    }
-    units = {
-        "year", "quarter", "month", "day", "week", "hour", "minute",
-        "second", "millisecond", "microsecond", "doy", "dow",
-    }
+    opts = options or {}
+    raw_aliases = opts.get("datepart_aliases")
+    if not isinstance(raw_aliases, dict) or not raw_aliases:
+        raise FunctionHandlerError("datepart_aliases must be configured in handler metadata.")
+    aliases = {str(k).lower(): str(v).lower() for k, v in raw_aliases.items()}
+    raw_units = opts.get("datepart_units")
+    if not isinstance(raw_units, (list, set, tuple)) or not raw_units:
+        raise FunctionHandlerError("datepart_units must be configured in handler metadata.")
+    units = {str(u).lower() for u in raw_units}
     if raw not in aliases and raw not in units:
         raise FunctionHandlerError(f"Unsupported SQL Server datepart {raw!r}.")
     return aliases.get(raw, raw)
@@ -132,15 +127,17 @@ def _dateadd(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) != 3:
         raise FunctionHandlerError("DATEADD requires datepart, number, and date arguments.")
-    unit = _unit(args[0])
-    if unit in {"doy", "dow"}:
-        unit = "day"
-    interval = {
-        "quarter": "INTERVAL '3 months'",
-        "week": "INTERVAL '7 days'",
-        "millisecond": "INTERVAL '1 millisecond'",
-        "microsecond": "INTERVAL '1 microsecond'",
-    }.get(unit, f"INTERVAL '1 {unit}'")
+    unit = _unit(args[0], call.options)
+    collapsed = call.options.get("collapsed_units")
+    if not isinstance(collapsed, dict):
+        raise FunctionHandlerError("DATEADD requires collapsed_units in handler metadata.")
+    collapsed_map = {str(k).lower(): str(v).lower() for k, v in collapsed.items()}
+    unit = collapsed_map.get(unit, unit)
+    intervals = call.options.get("interval_map")
+    if not isinstance(intervals, dict):
+        raise FunctionHandlerError("DATEADD requires interval_map in handler metadata.")
+    interval_map = {str(k).lower(): str(v) for k, v in intervals.items()}
+    interval = interval_map.get(unit, f"INTERVAL '1 {unit}'")
     return _substitute(
         _parse(f"CAST(__dt AS TIMESTAMP) + (__n * {interval})", sqlglot),
         {"__dt": args[2], "__n": args[1]},
@@ -153,7 +150,7 @@ def _datediff(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) != 3:
         raise FunctionHandlerError(f"{name} requires datepart, start, and end arguments.")
-    unit = _unit(args[0])
+    unit = _unit(args[0], call.options)
     start, end = args[1], args[2]
     if unit in {"day", "doy", "dow"}:
         template = "CAST(__end AS DATE) - CAST(__start AS DATE)"
@@ -175,13 +172,11 @@ def _datediff(call: _FunctionCall):
             "-FLOOR((CAST(__start AS DATE)-DATE '1900-01-07')::numeric/7)"
         )
     else:
-        divisor = {
-            "hour": 3600,
-            "minute": 60,
-            "second": 1,
-            "millisecond": 0.001,
-            "microsecond": 0.000001,
-        }.get(unit)
+        raw_divisors = call.options.get("epoch_divisors")
+        if not isinstance(raw_divisors, dict) or not raw_divisors:
+            raise FunctionHandlerError("epoch_divisors must be configured in handler metadata.")
+        divisors = {str(k).lower(): v for k, v in raw_divisors.items()}
+        divisor = divisors.get(unit)
         if divisor is None:
             raise FunctionHandlerError(f"DATEDIFF does not support datepart {unit!r}.")
         template = (
@@ -194,15 +189,44 @@ def _datediff(call: _FunctionCall):
         {"__start": start, "__end": end},
         exp,
     )
-    target_type = "BIGINT" if name == "DATEDIFF_BIG" else "INTEGER"
+    target_type = call.options.get("target_type")
+    if not isinstance(target_type, str) or not target_type.strip():
+        raise FunctionHandlerError(f"{name} requires target_type in handler metadata.")
     return exp.Cast(this=result, to=exp.DataType.build(target_type))
+
+
+def _date_part_integer(default_unit: str):
+    """Extract a date part as PostgreSQL INTEGER from a date/datetime expression."""
+
+    def handler(call: _FunctionCall):
+        args, exp = call.arguments, call.exp
+        if len(args) != 1:
+            raise FunctionHandlerError(
+                f"{call.source_name} requires exactly one date argument."
+            )
+        unit = str(call.options.get("unit") or default_unit).upper()
+        cast_type = str(call.options.get("cast_type") or "INTEGER")
+        date_expr = exp.Cast(
+            this=args[0].copy(),
+            to=exp.DataType.build("DATE"),
+        )
+        extracted = exp.Extract(
+            this=exp.Var(this=unit),
+            expression=date_expr,
+        )
+        return exp.Cast(
+            this=extracted,
+            to=exp.DataType.build(cast_type),
+        )
+
+    return handler
 
 
 def _datepart(call: _FunctionCall):
     args, exp = call.arguments, call.exp
     if len(args) != 2:
         raise FunctionHandlerError("DATEPART requires datepart and date arguments.")
-    unit = _unit(args[0])
+    unit = _unit(args[0], call.options)
     if unit == "dow":
         raise FunctionHandlerError(
             "DATEPART weekday depends on SQL Server's session DATEFIRST setting; "
@@ -273,12 +297,7 @@ def _datename(call: _FunctionCall):
     args, exp = call.arguments, call.exp
     if len(args) != 2:
         raise FunctionHandlerError("DATENAME requires datepart and date arguments.")
-    unit = _unit(args[0])
-    if unit in {"month", "dow"}:
-        raise FunctionHandlerError(
-            "DATENAME month/weekday output depends on SQL Server language and "
-            "PostgreSQL lc_time; configure an explicit locale mapping."
-        )
+    unit = _unit(args[0], call.options)
     patterns = call.options.get("datepart_formats")
     if not isinstance(patterns, dict):
         raise FunctionHandlerError(
@@ -293,10 +312,26 @@ def _datename(call: _FunctionCall):
         raise FunctionHandlerError(
             f"DATENAME format for datepart {unit!r} must be a non-empty string."
         )
-    return exp.Anonymous(
+    formatted = exp.Anonymous(
         this=_configured_function_name(call, "format_function"),
         expressions=[args[1].copy(), exp.Literal.string(pattern)],
     )
+    return formatted
+
+
+def _isnumeric(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 1:
+        raise FunctionHandlerError("ISNUMERIC requires exactly one expression.")
+    validation_function = _configured_function_name(call, "validation_function")
+    input_type = call.options.get("input_type")
+    if not isinstance(input_type, str) or not input_type.strip():
+        raise FunctionHandlerError("ISNUMERIC requires input_type in handler metadata.")
+    template = (
+        f"CASE WHEN {validation_function}(CAST(__value AS TEXT), "
+        f"'{input_type}') THEN 1 ELSE 0 END"
+    )
+    return _substitute(_parse(template, sqlglot), {"__value": args[0]}, exp)
 
 
 def _charindex(call: _FunctionCall):
@@ -369,18 +404,30 @@ def _quotename(call: _FunctionCall):
         raise FunctionHandlerError(
             "QUOTENAME requires an identifier and optional quote character."
         )
+    raw_delimiters = call.options.get("allowed_delimiters")
+    if not isinstance(raw_delimiters, (list, set, tuple)) or not raw_delimiters:
+        raise FunctionHandlerError("QUOTENAME requires allowed_delimiters in handler metadata.")
+    allowed_delimiters = {str(item) for item in raw_delimiters}
     if len(args) == 2:
         delimiter = args[1]
         if not isinstance(delimiter, exp.Literal) or not delimiter.is_string:
             raise FunctionHandlerError(
                 "QUOTENAME's delimiter must be a supported literal."
             )
-        if delimiter.this not in {'"', "[", "]"}:
+        if delimiter.this not in allowed_delimiters:
             raise FunctionHandlerError(
                 "Only SQL identifier double-quote or bracket delimiters are supported by QUOTENAME."
             )
+    try:
+        if "max_length" not in call.options:
+            raise FunctionHandlerError("QUOTENAME requires max_length in handler metadata.")
+        max_length = int(call.options["max_length"])
+    except (TypeError, ValueError) as exc:
+        raise FunctionHandlerError("QUOTENAME max_length must be a positive integer.") from exc
+    if max_length <= 0:
+        raise FunctionHandlerError("QUOTENAME max_length must be a positive integer.")
     template = (
-        "CASE WHEN CHAR_LENGTH(__identifier) > 128 THEN NULL "
+        f"CASE WHEN CHAR_LENGTH(__identifier) > {max_length} THEN NULL "
         "ELSE QUOTE_IDENT(__identifier) END"
     )
     return _substitute(
@@ -652,20 +699,18 @@ def _hashbytes(call: _FunctionCall):
     )
     if not isinstance(binary_value, exp.Expression):
         raise FunctionHandlerError("HASHBYTES input has an unsupported conversion shape.")
-    algorithms = {
-        "MD5": "md5",
-        "SHA": "sha1",
-        "SHA1": "sha1",
-        "SHA2_256": "sha256",
-        "SHA2_512": "sha512",
-    }
+    raw_algorithms = call.options.get("algorithms")
+    if not isinstance(raw_algorithms, dict) or not raw_algorithms:
+        raise FunctionHandlerError("HASHBYTES requires algorithms in handler metadata.")
+    algorithms = {str(k).upper(): str(v) for k, v in raw_algorithms.items()}
     algorithm = algorithms.get(str(args[0].this).upper())
     if algorithm is None:
         raise FunctionHandlerError(
             f"Unsupported HASHBYTES algorithm {args[0].this!r}."
         )
+    target_function = _configured_function_name(call, "target_function")
     return exp.Anonymous(
-        this="DIGEST",
+        this=target_function,
         expressions=[
             exp.Cast(this=binary_value.copy(), to=exp.DataType.build("BYTEA")),
             exp.Literal.string(algorithm),
@@ -679,8 +724,12 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "datediff_handler": _datediff,
     "datediff_big_handler": _datediff,
     "datepart_handler": _datepart,
+    "year_conversion": _date_part_integer("YEAR"),
+    "month_conversion": _date_part_integer("MONTH"),
+    "day_conversion": _date_part_integer("DAY"),
     "convert_handler": _convert,
     "datename_handler": _datename,
+    "isnumeric_handler": _isnumeric,
     "charindex_handler": _charindex,
     "timefromparts_handler": _timefromparts,
     "eomonth_handler": _eomonth,

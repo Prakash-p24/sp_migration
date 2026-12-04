@@ -11,15 +11,10 @@ from src.converters.mssql_to_postgres.statement_converter import (
     build_variable_name_map,
 )
 from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
-from src.database.metadata_reader import (
-    load_data_type_mappings,
-    load_function_rules,
-    load_syntax_mappings,
-)
+from src.database.metadata_reader import load_procedure_mappings
 from src.ir.procedure import Procedure
 from src.ir.enums import StatementKind
 from src.ir.statements import Statement, UnsupportedStatement
-from src.mappings.operator_mapping import MSSQL_TO_POSTGRES as OPERATOR_MAPPINGS
 
 
 class MSSQLProcedureConverter:
@@ -29,35 +24,37 @@ class MSSQLProcedureConverter:
         datatype_mappings: dict[str, str] | None = None,
     ) -> Procedure:
         """Load type rules once, then map all type-bearing nodes in one pass."""
-        if datatype_mappings is None:
-            datatype_mappings = load_data_type_mappings(
-                node.header.source_dialect or "mssql",
-                node.header.target_dialect or "postgres",
-                self._collect_source_types(node),
-            )
-
+        source_dialect = node.header.source_dialect or "mssql"
+        target_dialect = node.header.target_dialect or "postgres"
         syntax_constructs = {"TOP"} if self._contains_top(node.body) else set()
         syntax_constructs.update(self._collect_set_option_rules(node.body))
-        syntax_mappings = load_syntax_mappings(
-            node.header.source_dialect or "mssql",
-            node.header.target_dialect or "postgres",
-            syntax_constructs,
-        )
         source_functions = {
             item.get("name", "")
             for item in node.metadata.get("source_function_calls", [])
             if item.get("name")
         }
-        (
-            function_mappings,
-            function_handlers,
-            handler_required,
-            function_handler_options,
-        ) = load_function_rules(
-            node.header.source_dialect or "mssql",
-            node.header.target_dialect or "postgres",
-            source_functions,
+        loaded_mappings = load_procedure_mappings(
+            source_dialect,
+            target_dialect,
+            source_types=(
+                self._collect_source_types(node)
+                if datatype_mappings is None
+                else set()
+            ),
+            syntax_constructs=syntax_constructs,
+            outputs=self._collect_output_constructs(node.body),
+            functions=source_functions,
         )
+        if datatype_mappings is None:
+            datatype_mappings = loaded_mappings.data_types
+        syntax_mappings = loaded_mappings.syntax
+        syntax_metadata = loaded_mappings.syntax_metadata
+        output_mappings = loaded_mappings.outputs
+        function_mappings = loaded_mappings.function_mappings
+        function_handlers = loaded_mappings.function_handlers
+        handler_required = loaded_mappings.handler_required
+        function_handler_options = loaded_mappings.function_handler_options
+        operator_mappings = loaded_mappings.operator_mappings
 
         converted = deepcopy(node)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
@@ -68,6 +65,12 @@ class MSSQLProcedureConverter:
             function_mappings,
             function_handlers,
             function_handler_options,
+            output_mappings,
+            operator_mappings,
+            compound_assignment_mappings=(
+                loaded_mappings.compound_assignment_mappings
+            ),
+            syntax_metadata=syntax_metadata,
         )
         warnings: list[dict[str, str]] = []
         warned_functions: set[str] = set()
@@ -189,22 +192,24 @@ class MSSQLProcedureConverter:
         warnings.extend(self._raw_expression_warnings(converted.body))
         converted.header.target_dialect = "postgres"
         expression_converter = statement_converter.expression_converter
-        source_sql = node.original_sql or ""
         available_functions = function_mappings
-        available_operators = {
-            source: target
-            for source, target in OPERATOR_MAPPINGS.items()
-            if source in source_sql
-        }
+        available_operators = operator_mappings
         applied_types = [
             *datatype_converter.applied_mappings,
             *expression_converter.datatype_converter.applied_mappings,
         ]
         applied_types = list({(item["source"], item["target"]): item for item in applied_types}.values())
+        applied_operators = list({
+            (item["source"], item["target"]): item
+            for item in (
+                *expression_converter.applied_operator_mappings,
+                *statement_converter.applied_operator_mappings,
+            )
+        }.values())
         applied_mappings = {
             "data_types": applied_types,
             "functions": expression_converter.applied_function_mappings,
-            "operators": expression_converter.applied_operator_mappings,
+            "operators": applied_operators,
             "syntax_rules": ([{"source": key, "target": value} for key, value in syntax_mappings.items()]
                              if syntax_constructs else []),
         }
@@ -224,6 +229,8 @@ class MSSQLProcedureConverter:
                 "TABLE_VARIABLE_REQUIRES_REVIEW",
                 "FUNCTION_HANDLER_REQUIRES_REVIEW",
                 "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
+                "OUTPUT_MAPPING_NOT_FOUND",
+                "OUTPUT_SEMANTIC_TRANSLATION_FAILED",
             }
         ]
         validation_errors = []
@@ -277,7 +284,11 @@ class MSSQLProcedureConverter:
                     "functions": available_functions,
                     "function_handlers": function_handlers,
                     "operators": available_operators,
+                    "compound_assignments": (
+                        loaded_mappings.compound_assignment_mappings
+                    ),
                     "syntax_rules": syntax_mappings,
+                    "syntax_metadata": syntax_metadata,
                 },
                 "applied": applied_mappings,
             },
@@ -355,10 +366,14 @@ class MSSQLProcedureConverter:
 
     @classmethod
     def _collect_set_option_rules(cls, statements: list[Statement]) -> set[str]:
-        """Collect database syntax-rule keys used by SET <option> ON/OFF."""
+        """Collect database syntax-rule keys used by SET option/directive statements."""
         requested: set[str] = set()
         option_pattern = re.compile(
             r"^\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<state>ON|OFF)\s*;?\s*$",
+            re.IGNORECASE,
+        )
+        directive_pattern = re.compile(
+            r"^\s*SET\s+(?P<option>[A-Za-z_][\w$]*)\s+(?P<rest>[^=;]+?)\s*;?\s*$",
             re.IGNORECASE,
         )
 
@@ -370,6 +385,36 @@ class MSSQLProcedureConverter:
                     option = match.group("option").upper()
                     state = match.group("state").upper()
                     requested.update({option, f"SET {option}", f"SET {option} {state}"})
+                elif statement.statement_type == StatementKind.ASSIGNMENT:
+                    directive_match = directive_pattern.fullmatch(source_sql)
+                    if directive_match:
+                        option = directive_match.group("option").upper()
+                        requested.update({option, f"SET {option}"})
+                        state_match = re.search(
+                            r"\b(ON|OFF)\s*$",
+                            directive_match.group("rest"),
+                            re.IGNORECASE,
+                        )
+                        if state_match:
+                            state = state_match.group(1).upper()
+                            requested.add(f"{option} {state}")
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return requested
+
+    @classmethod
+    def _collect_output_constructs(cls, statements: list[Statement]) -> set[str]:
+        requested: set[str] = set()
+
+        def visit(items):
+            for statement in items:
+                if statement.statement_type == StatementKind.OUTPUT:
+                    output_kind = statement.attributes.get("output_kind")
+                    if output_kind:
+                        requested.add(str(output_kind).strip().upper())
                 visit(statement.body)
                 visit(statement.else_body)
                 visit(statement.attributes.get("catch_body", []))
@@ -398,6 +443,20 @@ class MSSQLProcedureConverter:
                     "parser_rule": statement.parser_rule or "unknown",
                     "location": cls._location_text(statement.location),
                 })
+            if statement.statement_type == StatementKind.OUTPUT:
+                if statement.metadata.get("output_mapping_missing"):
+                    warnings.append({
+                        "code": "OUTPUT_MAPPING_NOT_FOUND",
+                        "output_kind": statement.attributes.get("output_kind", "unknown"),
+                        "location": cls._location_text(statement.location),
+                    })
+                elif statement.metadata.get("output_translation_error"):
+                    warnings.append({
+                        "code": "OUTPUT_SEMANTIC_TRANSLATION_FAILED",
+                        "output_kind": statement.attributes.get("output_kind", "unknown"),
+                        "reason": statement.metadata["output_translation_error"],
+                        "location": cls._location_text(statement.location),
+                    })
             warnings.extend(cls._unsupported_warnings(statement.body))
             warnings.extend(cls._unsupported_warnings(statement.else_body))
             warnings.extend(

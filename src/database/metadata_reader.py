@@ -1,10 +1,27 @@
 """Read conversion metadata required by the migration pipeline."""
 
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import aliased
+
+
+@dataclass(frozen=True)
+class ProcedureMappings:
+    data_types: dict[str, str] = field(default_factory=dict)
+    syntax: dict[str, str] = field(default_factory=dict)
+    syntax_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
+    outputs: dict[str, dict[str, str]] = field(default_factory=dict)
+    operator_mappings: dict[str, str] = field(default_factory=dict)
+    function_mappings: dict[str, str] = field(default_factory=dict)
+    function_handlers: dict[str, str] = field(default_factory=dict)
+    handler_required: set[str] = field(default_factory=set)
+    function_handler_options: dict[str, dict[str, Any]] = field(
+        default_factory=dict
+    )
+    compound_assignment_mappings: dict[str, str] = field(default_factory=dict)
 
 
 def _dialect_codes(source_dialect: str, target_dialect: str) -> tuple[set[str], set[str]]:
@@ -22,9 +39,15 @@ def _load_mapping_rows(
     target_dialect: str,
     source_values: set[str],
     categories: set[str] | None = None,
+    include_categories: set[str] | None = None,
+    include_symbolic_operators: bool = False,
 ):
     """Fetch exact active mapping rows for requested source constructs."""
-    if not source_values:
+    if (
+        not source_values
+        and not include_categories
+        and not include_symbolic_operators
+    ):
         return []
 
     from src.database.connection import SessionLocal
@@ -33,6 +56,26 @@ def _load_mapping_rows(
     source_codes, target_codes = _dialect_codes(source_dialect, target_dialect)
     source_model = aliased(RdbmsDialect)
     target_model = aliased(RdbmsDialect)
+    requested_filters = []
+    if source_values:
+        requested_filters.append(
+            func.upper(ConversionMapping.source_value).in_(
+                {value.strip().upper() for value in source_values}
+            )
+        )
+    if include_categories:
+        requested_filters.append(
+            func.upper(ConversionCategory.category_name).in_(
+                {category.strip().upper() for category in include_categories}
+            )
+        )
+    if include_symbolic_operators:
+        requested_filters.append(
+            ConversionMapping.source_value.op("~")(
+                r"^[[:space:]]*[!<>=~^&#|+*/%-]+[[:space:]]*$"
+            )
+        )
+
     statement = (
         select(
             ConversionMapping.source_value,
@@ -50,9 +93,7 @@ def _load_mapping_rows(
             ConversionMapping.is_active.is_(True),
             func.upper(source_model.dialect_code).in_(source_codes),
             func.upper(target_model.dialect_code).in_(target_codes),
-            func.upper(ConversionMapping.source_value).in_(
-                {value.strip().upper() for value in source_values}
-            ),
+            or_(*requested_filters),
             source_model.is_active.is_(True),
             target_model.is_active.is_(True),
         )
@@ -69,16 +110,15 @@ def _load_mapping_rows(
         return session.execute(statement).all()
 
 
-def load_data_type_mappings(
-    source_dialect: str,
-    target_dialect: str,
-    source_types: set[str] | list[str] | tuple[str, ...],
-) -> dict[str, str]:
-    """Load only DATA_TYPE rules needed by this procedure, in one query.
+def _normalize_constructs(
+    values: set[str] | list[str] | tuple[str, ...],
+) -> set[str]:
+    return {value.strip().upper() for value in values if value.strip()}
 
-    The returned keys are normalized source type names. Priority ordering makes
-    the selected target deterministic if legacy data contains duplicate rules.
-    """
+
+def _normalize_data_types(
+    source_types: set[str] | list[str] | tuple[str, ...],
+) -> set[str]:
     lookup_types: set[str] = set()
     for source_type in source_types:
         normalized = " ".join(source_type.strip().upper().split())
@@ -88,103 +128,222 @@ def load_data_type_mappings(
         base_match = re.match(r"^([A-Z_][A-Z0-9_ ]*)\s*\(", normalized)
         if base_match:
             lookup_types.add(" ".join(base_match.group(1).split()))
-    if not lookup_types:
-        return {}
-
-    rows = _load_mapping_rows(
-        source_dialect,
-        target_dialect,
-        lookup_types,
-        {"DATA_TYPE"},
-    )
-
-    mappings: dict[str, str] = {}
-    for source_value, target_value, _, _ in rows:
-        if target_value is None:
-            continue
-        normalized = " ".join(source_value.strip().upper().split())
-        mappings.setdefault(normalized, target_value.strip())
-    return mappings
+    return lookup_types
 
 
-def load_syntax_mappings(
-    source_dialect: str,
-    target_dialect: str,
-    constructs: set[str] | list[str] | tuple[str, ...],
-) -> dict[str, str]:
-    """Load only syntax rules needed by the supplied procedure from metadata."""
-    requested = {item.strip().upper() for item in constructs if item.strip()}
-    if not requested:
-        return {}
-
-    rows = _load_mapping_rows(
-        source_dialect,
-        target_dialect,
-        requested,
-        {"SYNTAX"},
-    )
-
-    mappings: dict[str, str] = {}
-    for source_value, target_value, _, _ in rows:
-        if target_value is None:
-            continue
-        mappings.setdefault(source_value.strip().upper(), target_value.strip())
-    return mappings
-
-
-def load_function_rules(
-    source_dialect: str,
-    target_dialect: str,
+def _normalize_function_values(
     functions: set[str] | list[str] | tuple[str, ...],
-) -> tuple[
-    dict[str, str],
-    dict[str, str],
-    set[str],
-    dict[str, dict[str, Any]],
-]:
-    """Load handler rules for source function names across mapping categories."""
-    from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
-
-    requested_names = {
-        item.strip().upper().removesuffix("()")
-        for item in functions
-        if item.strip()
+) -> set[str]:
+    names = {
+        function.strip().upper().removesuffix("()")
+        for function in functions
+        if function.strip()
     }
-    if not requested_names:
-        return {}, {}, set(), {}
-    requested_values = requested_names | {f"{name}()" for name in requested_names}
+    return names | {f"{name}()" for name in names}
 
-    rows = _load_mapping_rows(
-        source_dialect,
-        target_dialect,
-        requested_values,
+
+def _matching_rows(rows, requested: set[str], category: str | None = None):
+    normalized_category = category.upper() if category else None
+    preferred_rows = []
+    fallback_rows = []
+    preferred_sources = set()
+    for row in rows:
+        source_value, _, _, row_category = row
+        normalized_source = source_value.strip().upper()
+        if normalized_source not in requested:
+            continue
+        if (
+            normalized_category is None
+            or row_category.strip().upper() == normalized_category
+        ):
+            preferred_rows.append(row)
+            preferred_sources.add(normalized_source)
+        else:
+            fallback_rows.append(row)
+    yield from preferred_rows
+    yield from (
+        row
+        for row in fallback_rows
+        if row[0].strip().upper() not in preferred_sources
     )
+
+
+def _build_data_type_mappings(rows, requested: set[str]) -> dict[str, str]:
+    mappings = {}
+    for source_value, target_value, _, _ in _matching_rows(
+        rows, requested, "DATA_TYPE"
+    ):
+        if target_value is not None:
+            normalized = " ".join(source_value.strip().upper().split())
+            mappings.setdefault(normalized, target_value.strip())
+    return mappings
+
+
+def _build_syntax_rules(
+    rows, requested: set[str]
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    mappings: dict[str, str] = {}
+    metadata: dict[str, dict[str, Any]] = {}
+    for source_value, target_value, mapping_metadata, _ in _matching_rows(
+        rows, requested, "SYNTAX"
+    ):
+        normalized = source_value.strip().upper()
+        if normalized in mappings or normalized in metadata:
+            continue
+        if target_value is not None:
+            mappings[normalized] = target_value.strip()
+        if isinstance(mapping_metadata, dict) and mapping_metadata:
+            metadata[normalized] = dict(mapping_metadata)
+    return mappings, metadata
+
+
+def _build_syntax_mappings(rows, requested: set[str]) -> dict[str, str]:
+    mappings, _ = _build_syntax_rules(rows, requested)
+    return mappings
+
+
+def _build_output_mappings(
+    rows, requested: set[str]
+) -> dict[str, dict[str, str]]:
+    mappings = {}
+    for source_value, target_value, mapping_metadata, _ in _matching_rows(
+        rows, requested, "OUTPUT"
+    ):
+        if target_value is None:
+            continue
+        handler_name = (mapping_metadata or {}).get("handler_name")
+        mappings.setdefault(
+            source_value.strip().upper(),
+            {
+                "target": target_value.strip(),
+                "handler_name": handler_name.strip() if handler_name else "",
+            },
+        )
+    return mappings
+
+
+def _is_operator_token(value: str) -> bool:
+    return bool(re.fullmatch(r"[!<>=~^&#|+*/%\-]+", value.strip()))
+
+
+def _build_operator_mappings(rows) -> dict[str, str]:
+    mappings = {}
+    for source_value, target_value, _, _ in rows:
+        if target_value is None:
+            continue
+        source = source_value.strip().upper()
+        target = target_value.strip()
+        if _is_operator_token(source) and _is_operator_token(target):
+            mappings.setdefault(source, target)
+    return mappings
+
+
+def _build_compound_assignment_mappings(rows) -> dict[str, str]:
+    mappings = {}
+    source_pattern = re.compile(r"[!<>=~^&#|+*/%-]+=")
+    target_pattern = re.compile(
+        r"\s*x\s*:=\s*x\s*[!<>=~^&#|+*/%-]+\s*value\s*",
+        re.IGNORECASE,
+    )
+    for source_value, target_value, _, category_name in rows:
+        source = source_value.strip().upper()
+        if (
+            category_name.strip().upper() != "OPERATOR"
+            or source == "="
+            or source_pattern.fullmatch(source) is None
+            or target_value is None
+            or target_pattern.fullmatch(target_value) is None
+        ):
+            continue
+        mappings.setdefault(source, target_value.strip())
+    return mappings
+
+
+def _build_function_rules(rows, requested_values: set[str]):
+    from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
 
     mappings: dict[str, str] = {}
     handlers: dict[str, str] = {}
     handler_required: set[str] = set()
     handler_options: dict[str, dict[str, Any]] = {}
-    for source_value, target_value, mapping_metadata, category_name in rows:
+    for source_value, target_value, mapping_metadata, _ in _matching_rows(
+        rows, requested_values, "FUNCTION"
+    ):
         source_name = source_value.strip().upper().removesuffix("()")
         target = target_value.strip() if target_value else None
         handler_name = (mapping_metadata or {}).get("handler_name")
         handler_name = handler_name.strip() if handler_name else None
+        direct_target = bool((mapping_metadata or {}).get("direct_target"))
         supported_handler = (
             handler_name is not None
             and handler_name.casefold() in IMPLEMENTED_HANDLERS
         )
-        if category_name.strip().upper() != "FUNCTION" and not supported_handler:
-            continue
         simple_function_target = bool(
             target and re.fullmatch(r"[A-Za-z_][\w$]*\s*(?:\(\s*\))?", target)
         )
-        if handler_name:
+        if handler_name and supported_handler:
             handlers.setdefault(source_name, handler_name)
             options = (mapping_metadata or {}).get("handler_options")
             if isinstance(options, dict) and options:
                 handler_options.setdefault(source_name, options)
-        if target and not (handler_name and simple_function_target):
+        elif handler_name and not simple_function_target:
+            handler_required.add(source_name)
+        if target and (
+            not handler_name
+            or (supported_handler and not simple_function_target)
+            or (not supported_handler and simple_function_target)
+        ):
             mappings.setdefault(source_name, target)
-        if target and not handler_name and not simple_function_target:
+        if (
+            target
+            and not handler_name
+            and not simple_function_target
+            and not direct_target
+        ):
             handler_required.add(source_name)
     return mappings, handlers, handler_required.difference(handlers), handler_options
+
+
+def load_procedure_mappings(
+    source_dialect: str,
+    target_dialect: str,
+    *,
+    source_types: set[str] | list[str] | tuple[str, ...],
+    syntax_constructs: set[str] | list[str] | tuple[str, ...],
+    outputs: set[str] | list[str] | tuple[str, ...],
+    functions: set[str] | list[str] | tuple[str, ...],
+) -> ProcedureMappings:
+    """Load all mappings used by a procedure with one database query."""
+    data_type_values = _normalize_data_types(source_types)
+    syntax_values = _normalize_constructs(syntax_constructs)
+    output_values = _normalize_constructs(outputs)
+    function_values = _normalize_function_values(functions)
+    requested_values = (
+        data_type_values | syntax_values | output_values | function_values
+    )
+    rows = _load_mapping_rows(
+        source_dialect,
+        target_dialect,
+        requested_values,
+        include_categories={"OPERATOR"},
+        include_symbolic_operators=True,
+    )
+    (
+        function_mappings,
+        function_handlers,
+        handler_required,
+        function_handler_options,
+    ) = _build_function_rules(rows, function_values)
+    syntax_mappings, syntax_metadata = _build_syntax_rules(rows, syntax_values)
+    return ProcedureMappings(
+        data_types=_build_data_type_mappings(rows, data_type_values),
+        syntax=syntax_mappings,
+        syntax_metadata=syntax_metadata,
+        outputs=_build_output_mappings(rows, output_values),
+        operator_mappings=_build_operator_mappings(rows),
+        function_mappings=function_mappings,
+        function_handlers=function_handlers,
+        handler_required=handler_required,
+        function_handler_options=function_handler_options,
+        compound_assignment_mappings=_build_compound_assignment_mappings(rows),
+    )
