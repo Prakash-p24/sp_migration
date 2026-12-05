@@ -66,7 +66,7 @@ class PostgreSQLGenerator(BaseGenerator):
                     mode="INOUT",
                     metadata={
                         "generated_by": "postgres_generator",
-                        "reason": "return a source SELECT result set",
+                        "reason": "return a source SQL result set",
                     },
                 )
             )
@@ -246,7 +246,25 @@ class PostgreSQLGenerator(BaseGenerator):
             sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.MERGE:
-            sql = self._render_dml(statement, lambda: self._render_merge_from_ir(attrs))
+            postgres_sql = statement.metadata.get("postgres_sql")
+            if postgres_sql and re.search(r"\bRETURNING\b", postgres_sql, re.IGNORECASE):
+                try:
+                    cursor_name = next(self._result_cursors)
+                except StopIteration as exc:
+                    raise PostgreSQLGenerationError(
+                        "No result cursor was allocated for MERGE OUTPUT."
+                    ) from exc
+                sql = (
+                    f"OPEN {self._quote(cursor_name)} FOR\n"
+                    "    WITH merge_result AS (\n"
+                    f"        {postgres_sql}\n"
+                    "    )\n"
+                    "    SELECT * FROM merge_result"
+                )
+            else:
+                sql = self._render_dml(
+                    statement, lambda: self._render_merge_from_ir(attrs)
+                )
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.IF:
             condition = attrs.get("condition")
@@ -518,9 +536,16 @@ class PostgreSQLGenerator(BaseGenerator):
         )
         result = []
         for index, statement in enumerate(self._walk_statements(node.body), start=1):
-            if statement.statement_type == StatementKind.SELECT and (
+            is_result_select = statement.statement_type == StatementKind.SELECT and (
                 statement.intent or statement.attributes.get("intent")
-            ) == SelectIntent.RESULT_SET.value:
+            ) == SelectIntent.RESULT_SET.value
+            merge_sql = statement.metadata.get("postgres_sql")
+            is_merge_output = (
+                statement.statement_type == StatementKind.MERGE
+                and isinstance(merge_sql, str)
+                and re.search(r"\bRETURNING\b", merge_sql, re.IGNORECASE)
+            )
+            if is_result_select or is_merge_output:
                 name = f"p_migration_result_{index}"
                 while name.lower() in used:
                     name += "_"

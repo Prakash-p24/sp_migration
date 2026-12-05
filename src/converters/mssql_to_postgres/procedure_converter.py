@@ -9,6 +9,7 @@ from src.converters.mssql_to_postgres.function_handlers import REGISTERED_HANDLE
 from src.converters.mssql_to_postgres.statement_converter import (
     MSSQLStatementConverter,
     build_variable_name_map,
+    build_variable_type_map,
 )
 from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
 from src.database.metadata_reader import load_procedure_mappings
@@ -58,9 +59,10 @@ class MSSQLProcedureConverter:
 
         converted = deepcopy(node)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
+        variable_names = build_variable_name_map(converted.parameters, converted.declarations)
         statement_converter = MSSQLStatementConverter(
             datatype_mappings,
-            build_variable_name_map(converted.parameters, converted.declarations),
+            variable_names,
             syntax_mappings,
             function_mappings,
             function_handlers,
@@ -71,6 +73,9 @@ class MSSQLProcedureConverter:
                 loaded_mappings.compound_assignment_mappings
             ),
             syntax_metadata=syntax_metadata,
+            variable_types=build_variable_type_map(
+                converted.parameters, converted.declarations, variable_names
+            ),
         )
         warnings: list[dict[str, str]] = []
         warned_functions: set[str] = set()

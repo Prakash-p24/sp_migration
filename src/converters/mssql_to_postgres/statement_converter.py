@@ -39,6 +39,23 @@ def build_variable_name_map(parameters, declarations) -> dict[str, str]:
     return result
 
 
+def build_variable_type_map(parameters, declarations, variable_names) -> dict[str, str]:
+    """Map translated procedure variables to their declared source SQL types."""
+    result: dict[str, str] = {}
+    for item in [*parameters, *declarations]:
+        if getattr(item, "metadata", {}).get("generated_by") == "postgres_generator":
+            continue
+        if getattr(item, "metadata", {}).get("declaration_kind") == "TABLE_VARIABLE":
+            continue
+        name = getattr(item, "name", "")
+        source_name = name[1:] if name.startswith("@") else name
+        data_type = getattr(item, "data_type", "")
+        target_name = variable_names.get(source_name.casefold())
+        if target_name and data_type:
+            result[target_name.casefold()] = data_type
+    return result
+
+
 class MSSQLStatementConverter:
     """Convert common statements and procedural output nodes."""
 
@@ -54,6 +71,7 @@ class MSSQLStatementConverter:
         operator_mappings: dict[str, str] | None = None,
         compound_assignment_mappings: dict[str, str] | None = None,
         syntax_metadata: dict[str, dict[str, Any]] | None = None,
+        variable_types: dict[str, str] | None = None,
     ):
         self.expression_converter = MSSQLExpressionConverter(
             datatype_mappings,
@@ -62,6 +80,14 @@ class MSSQLStatementConverter:
         )
         self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
+        self.variable_types = {
+            name.casefold(): data_type
+            for name, data_type in (variable_types or {}).items()
+        }
+        self.function_mappings = {
+            key.strip().upper().removesuffix("()"): value
+            for key, value in (function_mappings or {}).items()
+        }
         self.function_handlers = {
             key.strip().upper(): value
             for key, value in (function_handlers or {}).items()
@@ -100,6 +126,8 @@ class MSSQLStatementConverter:
                     postgres_sql = transpile_tsql_statement_to_postgres(
                         self._map_operator_text(source_sql),
                         variable_names=self.variable_names,
+                        function_mappings=self.function_mappings,
+                        variable_types=self.variable_types,
                         function_handlers=self.function_handlers,
                         datatype_mappings=self.datatype_mappings,
                         function_handler_options=self.function_handler_options,
@@ -173,6 +201,8 @@ class MSSQLStatementConverter:
                 f"SELECT {self._map_operator_text(message)}",
                 "select",
                 variable_names=self.variable_names,
+                function_mappings=self.function_mappings,
+                variable_types=self.variable_types,
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
@@ -248,6 +278,8 @@ class MSSQLStatementConverter:
                 f"SELECT {self._map_operator_text(match.group('value'))}",
                 "select",
                 variable_names=self.variable_names,
+                function_mappings=self.function_mappings,
+                variable_types=self.variable_types,
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
@@ -394,6 +426,8 @@ class MSSQLStatementConverter:
                 self._map_operator_text(source.original_sql),
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
+                function_mappings=self.function_mappings,
+                variable_types=self.variable_types,
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
