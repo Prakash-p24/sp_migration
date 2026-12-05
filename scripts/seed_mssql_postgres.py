@@ -10,7 +10,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from dotenv import load_dotenv
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -101,7 +101,7 @@ CATEGORIES = [
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 466
+# Total Unique Rules: 464
 # =========================================================
 
 MAPPINGS = [
@@ -709,8 +709,6 @@ MAPPINGS = [
     ('REPLICATION', 'SQL Server replication', 'PostgreSQL replication architecture / migration tooling', 'CONTEXT', 'replication_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('CROSS_DATABASE', 'OPENQUERY', 'FDW / dblink / ETL rewrite', 'CONTEXT', 'openquery_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('CROSS_DATABASE', 'OPENROWSET', 'foreign table / external ETL / import rewrite', 'CONTEXT', 'openrowset_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('SPECIAL', 'PIVOT', 'conditional aggregation / tablefunc', 'CONTEXT', 'pivot_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('SPECIAL', 'UNPIVOT', 'VALUES / UNION ALL / unnest rewrite', 'CONTEXT', 'unpivot_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('SPECIAL', 'CROSS APPLY', 'CROSS JOIN LATERAL', 'CONTEXT', 'cross_apply_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('SPECIAL', 'OUTER APPLY', 'LEFT JOIN LATERAL', 'CONTEXT', 'outer_apply_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('SPECIAL', 'WITH ENCRYPTION', 'unsupported; external protection / access controls', 'CONTEXT', 'procedure_encryption_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -857,6 +855,22 @@ def seed_mappings(
 
     result = session.execute(stmt)
     affected_rows = result.all()
+
+    # Older seed revisions also stored PIVOT/UNPIVOT as advisory SPECIAL rules.
+    # The active SYNTAX rules now dispatch real AST handlers, so deactivate
+    # those redundant entries for databases that were seeded before this cleanup.
+    special_category_id = category_map.get("SPECIAL")
+    if special_category_id is not None:
+        session.execute(
+            update(ConversionMapping)
+            .where(
+                ConversionMapping.source_dialect_id == source_dialect_id,
+                ConversionMapping.target_dialect_id == target_dialect_id,
+                ConversionMapping.category_id == special_category_id,
+                ConversionMapping.source_value.in_(("PIVOT", "UNPIVOT")),
+            )
+            .values(is_active=False, updated_at=func.now())
+        )
     return len(affected_rows)
 
 

@@ -114,6 +114,12 @@ class MSSQLStatementConverter:
             for key, value in (syntax_metadata or {}).items()
             if isinstance(value, dict)
         }
+        self.syntax_handlers = {
+            key: metadata["handler_name"].strip()
+            for key, metadata in self.syntax_metadata.items()
+            if isinstance(metadata.get("handler_name"), str)
+            and metadata["handler_name"].strip()
+        }
 
     def convert(self, node: Statement) -> Statement:
         """Translate supported SQL fragments and convert nested IR expressions."""
@@ -131,6 +137,7 @@ class MSSQLStatementConverter:
                         function_handlers=self.function_handlers,
                         datatype_mappings=self.datatype_mappings,
                         function_handler_options=self.function_handler_options,
+                        syntax_handlers=self.syntax_handlers,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -431,6 +438,7 @@ class MSSQLStatementConverter:
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
+                syntax_handlers=self.syntax_handlers,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {
