@@ -28,6 +28,7 @@ def transpile_tsql_statement_to_postgres(
     datatype_mappings: dict[str, str] | None = None,
     function_handler_options: dict[str, dict[str, Any]] | None = None,
     function_mappings: dict[str, str] | None = None,
+    variable_types: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -84,6 +85,10 @@ def transpile_tsql_statement_to_postgres(
         ]
         expressions = [
             _rewrite_boolean_name_comparisons(expression, sqlglot.exp)
+            for expression in expressions
+        ]
+        expressions = [
+            _rewrite_tsql_string_addition(expression, sqlglot, variable_types or {})
             for expression in expressions
         ]
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
@@ -144,6 +149,72 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _rewrite_tsql_string_addition(expression, sqlglot, variable_types: dict[str, str]):
+    """Use SQLGlot type annotations to distinguish concatenation from addition."""
+    from sqlglot.optimizer.annotate_types import annotate_types
+
+    exp = sqlglot.exp
+    normalized_types = {
+        name.casefold(): data_type for name, data_type in variable_types.items()
+    }
+
+    # SQLGlot cannot infer procedure-local variable types on its own. Seed those
+    # types from the declarations; annotate_types then propagates them through
+    # casts, COALESCE/ISNULL, CASE, and functions whose return types it knows.
+    for node in expression.walk():
+        if not isinstance(node, (exp.Column, exp.Var)):
+            continue
+        data_type = normalized_types.get(node.name.casefold())
+        if not data_type:
+            continue
+        try:
+            node.type = exp.DataType.build(data_type, dialect="tsql")
+        except Exception:
+            # An unrecognized/user-defined type remains unknown and is not used
+            # to decide whether a plus operator is string concatenation.
+            continue
+
+    try:
+        annotate_types(expression, dialect="tsql", overwrite_types=False)
+    except Exception:
+        # Type annotation is a best-effort semantic aid. If it cannot annotate
+        # this statement, leave its plus operators unchanged and let normal
+        # translation/fallback handling proceed.
+        return expression
+
+    def is_text(node) -> bool:
+        return bool(
+            node is not None
+            and node.type is not None
+            and node.is_type(*exp.DataType.TEXT_TYPES)
+        )
+
+    def visit(node):
+        if not isinstance(node, exp.Expression):
+            return node
+
+        rewritten = node.copy()
+        for key, value in list(rewritten.args.items()):
+            if isinstance(value, exp.Expression):
+                rewritten.set(key, visit(value))
+            elif isinstance(value, list):
+                rewritten.set(
+                    key,
+                    [
+                        visit(item) if isinstance(item, exp.Expression) else item
+                        for item in value
+                    ],
+                )
+
+        if isinstance(rewritten, exp.Add) and is_text(node.this) and is_text(
+            node.expression
+        ):
+            return exp.DPipe(this=rewritten.this, expression=rewritten.expression)
+        return rewritten
+
+    return visit(expression)
 
 
 def _normalize_tsql_top_with_ties(expression, exp):
