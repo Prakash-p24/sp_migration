@@ -14,6 +14,8 @@ from src.converters.mssql_to_postgres.function_handlers import (
 from src.converters.mssql_to_postgres.query_handlers import (
     QueryHandlerError,
     apply_mssql_query_handlers,
+    rewrite_mssql_joined_delete,
+    rewrite_mssql_joined_update,
     rewrite_mssql_updatable_cte,
 )
 
@@ -97,6 +99,14 @@ def transpile_tsql_statement_to_postgres(
             _mark_recursive_ctes(expression, sqlglot.exp)
             for expression in expressions
             if expression is not None
+        ]
+        expressions = [
+            rewrite_mssql_joined_delete(expression, sqlglot)
+            for expression in expressions
+        ]
+        expressions = [
+            rewrite_mssql_joined_update(expression, sqlglot)
+            for expression in expressions
         ]
         expressions = [
             rewrite_mssql_updatable_cte(expression, sqlglot)
