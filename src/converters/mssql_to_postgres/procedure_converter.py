@@ -46,6 +46,13 @@ class MSSQLProcedureConverter:
             syntax_constructs=syntax_constructs,
             outputs=self._collect_output_constructs(node.body),
             functions=source_functions,
+            # Scan executable procedure statements for mapped constructs.
+            # The outer CREATE/ALTER PROCEDURE header is handled separately;
+            # matching it against generic database rules causes false review
+            # warnings for the procedure declaration itself.
+            source_sql="\n".join(
+                statement.original_sql or "" for statement in node.body
+            ),
         )
         if datatype_mappings is None:
             datatype_mappings = loaded_mappings.data_types
@@ -79,6 +86,27 @@ class MSSQLProcedureConverter:
             ),
         )
         warnings: list[dict[str, str]] = []
+        # for construct, mapping_metadata in loaded_mappings.construct_metadata.items():
+        #     handler_options = mapping_metadata.get("handler_options", {})
+        #     if not isinstance(handler_options, dict):
+        #         handler_options = {}
+        #     reason = (
+        #         mapping_metadata.get("unsupported_reason")
+        #         or handler_options.get("unsupported_reason")
+        #     )
+        #     if mapping_metadata.get("requires_review") or reason:
+        #         warnings.append({
+        #             "code": "DATABASE_MAPPING_REQUIRES_REVIEW",
+        #             "construct": construct,
+        #             "message": str(
+        #                 reason
+        #                 or mapping_metadata.get(
+        #                     "review_message",
+        #                     "The active database mapping marks this construct for manual review.",
+        #                 )
+        #             ),
+        #             "location": "unknown",
+        #         })
         warned_functions: set[str] = set()
         for function_call in node.metadata.get("source_function_calls", []):
             function_name = function_call.get("name", "")
@@ -233,6 +261,7 @@ class MSSQLProcedureConverter:
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
                 "TABLE_VARIABLE_REQUIRES_REVIEW",
+                "DATABASE_MAPPING_REQUIRES_REVIEW",
                 "FUNCTION_HANDLER_REQUIRES_REVIEW",
                 "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
                 "OUTPUT_MAPPING_NOT_FOUND",
@@ -375,7 +404,7 @@ class MSSQLProcedureConverter:
     def _collect_query_handler_rules(cls, statements: list[Statement]) -> set[str]:
         """Load syntax-handler mappings for relational AST constructs in a procedure."""
         requested: set[str] = set()
-        construct_pattern = re.compile(r"\b(PIVOT|UNPIVOT)\b", re.IGNORECASE)
+        construct_pattern = re.compile(r"\b(PIVOT|UNPIVOT|TABLESAMPLE)\b", re.IGNORECASE)
 
         def visit(items):
             for statement in items:
@@ -457,6 +486,22 @@ class MSSQLProcedureConverter:
     def _unsupported_warnings(cls, statements: list[Statement]) -> list[dict[str, str]]:
         warnings = []
         for statement in statements:
+            if (
+                statement.statement_type == StatementKind.TEMPORARY_OBJECT
+                and re.match(
+                    r"\s*(?:CREATE|DROP)\s+TABLE\s+(?:IF\s+EXISTS\s+)?##",
+                    str(statement.attributes.get("source_sql", "")),
+                    re.IGNORECASE,
+                )
+            ):
+                warnings.append({
+                    "code": "GLOBAL_TEMP_TABLE_REQUIRES_REVIEW",
+                    "message": (
+                        "SQL Server global temporary tables are shared across sessions "
+                        "and have session-dependent lifetime; PostgreSQL has no direct equivalent."
+                    ),
+                    "location": cls._location_text(statement.location),
+                })
             if statement.metadata.get("semantic_function_translation_failed"):
                 warnings.append({
                     "code": "FUNCTION_SEMANTIC_TRANSLATION_FAILED",

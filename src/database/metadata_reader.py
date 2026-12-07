@@ -7,12 +7,20 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import aliased
 
+_EXECUTABLE_MAPPING_CATEGORIES = {
+    "SYNTAX",
+    "JSON",
+    "SYSTEM_VARIABLE",
+    "FUNCTION",
+}
+
 
 @dataclass(frozen=True)
 class ProcedureMappings:
     data_types: dict[str, str] = field(default_factory=dict)
     syntax: dict[str, str] = field(default_factory=dict)
     syntax_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
+    construct_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     outputs: dict[str, dict[str, str]] = field(default_factory=dict)
     operator_mappings: dict[str, str] = field(default_factory=dict)
     function_mappings: dict[str, str] = field(default_factory=dict)
@@ -41,12 +49,14 @@ def _load_mapping_rows(
     categories: set[str] | None = None,
     include_categories: set[str] | None = None,
     include_symbolic_operators: bool = False,
+    include_all_rows: bool = False,
 ):
     """Fetch exact active mapping rows for requested source constructs."""
     if (
         not source_values
         and not include_categories
         and not include_symbolic_operators
+        and not include_all_rows
     ):
         return []
 
@@ -75,6 +85,8 @@ def _load_mapping_rows(
                 r"^[[:space:]]*[!<>=~^&#|+*/%-]+[[:space:]]*$"
             )
         )
+    if include_all_rows:
+        requested_filters.append(ConversionMapping.mapping_id.is_not(None))
 
     statement = (
         select(
@@ -142,6 +154,49 @@ def _normalize_function_values(
     return names | {f"{name}()" for name in names}
 
 
+def _mapped_constructs_in_sql(sql: str, rows) -> set[str]:
+    """Find database-mapped constructs in SQL without maintaining a code list."""
+    protected = re.compile(r"('(?:''|[^'])*'|--[^\r\n]*|/\*[\s\S]*?\*/)")
+    code = " ".join(
+        " " if index % 2 else part
+        for index, part in enumerate(protected.split(sql))
+    ).upper()
+    found = set()
+    # Only these categories describe executable constructs that the
+    # procedure translator handles here. Type and documentation mappings can
+    # share a source token (for example NVARCHAR or GETDATE) while carrying
+    # review metadata for a different conversion path.
+    for source_value, _, _, category_name in rows:
+        if category_name.strip().upper() not in _EXECUTABLE_MAPPING_CATEGORIES:
+            continue
+        source = " ".join(source_value.strip().upper().split())
+        if not source:
+            continue
+        if source.endswith("()"):
+            function_name = re.escape(source[:-2])
+            pattern = rf"\b{function_name}\s*\("
+        else:
+            phrase = r"\s+".join(re.escape(part) for part in source.split())
+            pattern = rf"(?<![\w$@#]){phrase}(?![\w$])"
+        if re.search(pattern, code, re.IGNORECASE):
+            found.add(source)
+    return found
+
+
+def _build_construct_metadata(rows, constructs: set[str]) -> dict[str, dict[str, Any]]:
+    metadata = {}
+    for source_value, _, mapping_metadata, category_name in _matching_rows(rows, constructs):
+        source = " ".join(source_value.strip().upper().split())
+        if (
+            source in constructs
+            and category_name.strip().upper() in _EXECUTABLE_MAPPING_CATEGORIES
+            and isinstance(mapping_metadata, dict)
+            and mapping_metadata
+        ):
+            metadata.setdefault(source, dict(mapping_metadata))
+    return metadata
+
+
 def _matching_rows(rows, requested: set[str], category: str | None = None):
     normalized_category = category.upper() if category else None
     preferred_rows = []
@@ -186,6 +241,18 @@ def _build_syntax_rules(
     metadata: dict[str, dict[str, Any]] = {}
     for source_value, target_value, mapping_metadata, _ in _matching_rows(
         rows, requested, "SYNTAX"
+    ):
+        normalized = source_value.strip().upper()
+        if normalized in mappings or normalized in metadata:
+            continue
+        if target_value is not None:
+            mappings[normalized] = target_value.strip()
+        if isinstance(mapping_metadata, dict) and mapping_metadata:
+            metadata[normalized] = dict(mapping_metadata)
+    # Structural constructs also have established metadata categories. Use
+    # those seeded rows as fallback rules when no SYNTAX-category rule exists.
+    for source_value, target_value, mapping_metadata, _ in _matching_rows(
+        rows, requested
     ):
         normalized = source_value.strip().upper()
         if normalized in mappings or normalized in metadata:
@@ -312,6 +379,7 @@ def load_procedure_mappings(
     syntax_constructs: set[str] | list[str] | tuple[str, ...],
     outputs: set[str] | list[str] | tuple[str, ...],
     functions: set[str] | list[str] | tuple[str, ...],
+    source_sql: str = "",
 ) -> ProcedureMappings:
     """Load all mappings used by a procedure with one database query."""
     data_type_values = _normalize_data_types(source_types)
@@ -325,9 +393,10 @@ def load_procedure_mappings(
         source_dialect,
         target_dialect,
         requested_values,
-        include_categories={"OPERATOR"},
         include_symbolic_operators=True,
+        include_all_rows=True,
     )
+    source_constructs = _mapped_constructs_in_sql(source_sql, rows)
     (
         function_mappings,
         function_handlers,
@@ -339,6 +408,7 @@ def load_procedure_mappings(
         data_types=_build_data_type_mappings(rows, data_type_values),
         syntax=syntax_mappings,
         syntax_metadata=syntax_metadata,
+        construct_metadata=_build_construct_metadata(rows, source_constructs),
         outputs=_build_output_mappings(rows, output_values),
         operator_mappings=_build_operator_mappings(rows),
         function_mappings=function_mappings,

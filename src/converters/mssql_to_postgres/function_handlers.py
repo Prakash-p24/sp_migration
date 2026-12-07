@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -357,6 +358,127 @@ def _datename(call: _FunctionCall):
         expressions=[args[1].copy(), exp.Literal.string(pattern)],
     )
     return formatted
+
+def _format_pattern(call: _FunctionCall, format_key: str):
+    """Resolve a seeded literal pattern or build one from a seeded template."""
+    options = call.options
+    args = call.arguments
+    if len(args) == 3:
+        culture_value = args[2]
+        if not isinstance(culture_value, call.exp.Literal) or not culture_value.is_string:
+            raise FunctionHandlerError("FORMAT culture must be a string literal.")
+        culture = str(culture_value.this)
+        patterns = options.get("culture_patterns", {})
+        templates = options.get("culture_templates", {})
+        patterns = next(
+            (value for key, value in patterns.items()
+             if str(key).casefold() == culture.casefold()),
+            None,
+        ) if isinstance(patterns, dict) else None
+        templates = next(
+            (value for key, value in templates.items()
+             if str(key).casefold() == culture.casefold()),
+            None,
+        ) if isinstance(templates, dict) else None
+        if not isinstance(patterns, dict) or not isinstance(templates, dict):
+            raise FunctionHandlerError(
+                f"FORMAT culture {culture!r} does not have complete PostgreSQL mappings."
+            )
+    else:
+        patterns = options.get("format_patterns", {})
+        templates = options.get("format_templates", {})
+        if not isinstance(patterns, dict) or not isinstance(templates, dict):
+            raise FunctionHandlerError("FORMAT mapping metadata must be dictionaries.")
+
+    pattern = patterns.get(format_key)
+    multiplier = 1
+    if isinstance(pattern, dict):
+        multiplier = pattern.get("multiplier", 1)
+        pattern = pattern.get("pattern")
+    if pattern is not None:
+        if not isinstance(pattern, str) or not pattern:
+            raise FunctionHandlerError(
+                f"FORMAT string {format_key!r} has an invalid configured pattern."
+            )
+        return pattern, multiplier, None
+
+    match = re.fullmatch(r"([A-Za-z])(\d*)", format_key)
+    template = templates.get(match.group(1)) if match else None
+    if not isinstance(template, dict):
+        raise FunctionHandlerError(
+            f"FORMAT string {format_key!r} has no configured mapping."
+        )
+    try:
+        precision = int(match.group(2)) if match.group(2) else int(
+            template.get("default_precision", 2)
+        )
+        max_precision = int(template.get("max_precision", 38))
+    except (TypeError, ValueError) as exc:
+        raise FunctionHandlerError(f"Invalid FORMAT precision in {format_key!r}.") from exc
+    if not 0 <= precision <= max_precision:
+        raise FunctionHandlerError(
+            f"FORMAT precision {precision} exceeds the configured limit ({max_precision})."
+        )
+
+    integer = template.get("integer_pattern")
+    prefix = template.get("prefix", "")
+    suffix = template.get("suffix", "")
+    decimal = template.get("decimal_token", "D")
+    digit = template.get("fraction_digit", "0")
+    exponent = template.get("exponent_token", "")
+    if not isinstance(integer, str) or not integer:
+        raise FunctionHandlerError(f"FORMAT template {match.group(1)!r} has no integer pattern.")
+    if any(not isinstance(item, str) for item in (prefix, suffix, decimal, digit, exponent)):
+        raise FunctionHandlerError(f"FORMAT template {match.group(1)!r} contains invalid fields.")
+    if precision and (not decimal or digit not in {"0", "9"}):
+        raise FunctionHandlerError(f"FORMAT template {match.group(1)!r} has invalid precision fields.")
+
+    pattern = (
+        prefix + integer
+        + (decimal + digit * precision if precision else "")
+        + exponent + suffix
+    )
+    return pattern, template.get("multiplier", 1), template
+
+
+def _format(call: _FunctionCall):
+    """Translate SQL Server FORMAT() to a configured PostgreSQL TO_CHAR()."""
+    args = call.arguments
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError(
+            "FORMAT requires a value, a literal format string, and optional culture."
+        )
+    format_value = args[1]
+    if not isinstance(format_value, call.exp.Literal) or not format_value.is_string:
+        raise FunctionHandlerError("FORMAT requires a literal format string.")
+    format_key = str(format_value.this)
+    if not format_key:
+        raise FunctionHandlerError("FORMAT requires a non-empty format string.")
+
+    pattern, multiplier, template = _format_pattern(call, format_key)
+    if not isinstance(pattern, str) or not pattern:
+        raise FunctionHandlerError(f"FORMAT string {format_key!r} has an invalid mapping.")
+    if (
+        isinstance(multiplier, bool)
+        or not isinstance(multiplier, (int, float))
+        or (isinstance(multiplier, float) and not math.isfinite(multiplier))
+    ):
+        raise FunctionHandlerError("FORMAT mapping multiplier must be a finite number.")
+
+    value = args[0].copy()
+    if multiplier != 1:
+        value = call.exp.Mul(
+            this=value,
+            expression=call.exp.Literal.number(str(multiplier)),
+        )
+    formatted = call.exp.Anonymous(
+        this=_configured_function_name(call, "format_function"),
+        expressions=[value, call.exp.Literal.string(pattern)],
+    )
+    if template and template.get("lowercase_result"):
+        return call.exp.Lower(this=formatted)
+    return formatted
+
 
 
 def _isnumeric(call: _FunctionCall):
@@ -771,6 +893,7 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "day_conversion": _date_part_integer("DAY"),
     "convert_handler": _convert,
     "datename_handler": _datename,
+    "format_handler": _format,
     "isnumeric_handler": _isnumeric,
     "charindex_handler": _charindex,
     "timefromparts_handler": _timefromparts,
@@ -797,10 +920,6 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "try_cast_handler": (
         "TRY_CAST needs a safe-cast helper that catches PostgreSQL input "
         "errors and depends on target type semantics."
-    ),
-    "format_handler": (
-        "FORMAT uses .NET culture and format strings; convert its "
-        "format/culture explicitly."
     ),
     "patindex_handler": (
         "PATINDEX wildcard semantics require translating SQL Server patterns "

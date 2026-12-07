@@ -7,8 +7,247 @@ class QueryHandlerError(ValueError):
     """A structural SQL handler cannot safely lower a query construct."""
 
 
-def apply_mssql_query_handlers(expression, sqlglot, handler_names=None):
-    """Dispatch relational PIVOT/UNPIVOT nodes to registered structural handlers."""
+def rewrite_mssql_updatable_cte(expression, sqlglot):
+    """Rewrite UPDATE/DELETE targets that name a SQL Server CTE.
+
+    PostgreSQL can read from a CTE while modifying a base relation, but cannot
+    use the CTE itself as the modification target. Primary-key metadata is
+    required to carry stable row identity through the CTE.
+    """
+    exp = sqlglot.exp
+    if not isinstance(expression, (exp.Update, exp.Delete)):
+        return expression
+
+    with_clause = expression.args.get("with_")
+    target = expression.args.get("this")
+    if with_clause is None or not isinstance(target, exp.Table):
+        return expression
+    if with_clause.args.get("recursive"):
+        raise QueryHandlerError(
+            "Cannot modify a recursive CTE because its rows do not identify a "
+            "single set of base-table rows."
+        )
+
+    target_name = target.name.casefold()
+    cte = next(
+        (
+            item
+            for item in with_clause.expressions
+            if isinstance(item, exp.CTE)
+            and item.alias_or_name.casefold() == target_name
+        ),
+        None,
+    )
+    if cte is None:
+        return expression
+
+    query = cte.this
+    if isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        raise QueryHandlerError(
+            f"Cannot modify CTE {target_name!r}: its body is not a simple SELECT."
+        )
+    if any(
+        query.args.get(key)
+        for key in ("distinct", "group", "having", "limit", "offset", "qualify")
+    ):
+        raise QueryHandlerError(
+            f"Cannot modify CTE {target_name!r}: its query shape is not row-updatable."
+        )
+
+    from_clause = query.args.get("from_")
+    first_relation = from_clause.this if from_clause is not None else None
+    relations = [first_relation] if first_relation is not None else []
+    joins = query.args.get("joins") or []
+    relations.extend(join.this for join in joins if join.this is not None)
+    if not relations or any(not isinstance(item, exp.Table) for item in relations):
+        raise QueryHandlerError(
+            f"Cannot modify CTE {target_name!r}: its FROM clause must contain base tables."
+        )
+
+    if isinstance(expression, exp.Update):
+        target_relation = _updatable_cte_target(expression, query, relations, exp)
+    else:
+        # SQL Server DELETE from an updatable joined CTE targets its first FROM
+        # relation. PostgreSQL requires that underlying base relation explicitly.
+        target_relation = relations[0]
+
+    cte_alias = cte.args.get("alias")
+    explicit_names = (
+        [
+            str(column.this)
+            for column in cte_alias.args["columns"]
+            if isinstance(column, exp.Identifier)
+        ]
+        if cte_alias is not None and cte_alias.args.get("columns")
+        else []
+    )
+    selected_columns = [
+        item.alias_or_name.casefold()
+        for item in query.expressions
+        if item.alias_or_name
+    ]
+    selected_columns.extend(name.casefold() for name in explicit_names)
+    qualifier = target_relation.alias or target_relation.name
+    projected = _projected_base_columns(
+        query, qualifier, relations, explicit_names, exp
+    )
+    if not projected:
+        raise QueryHandlerError(
+            f"Cannot rewrite CTE {target_name!r}: it does not project a simple "
+            f"column from target table {target_relation.name!r} to identify rows."
+        )
+    # The converter has no source-schema metadata, so use the first projected
+    # target-table column as the row locator. Its uniqueness cannot be verified.
+    key_column, output_name, _ = projected[0]
+    if cte_alias is not None and cte_alias.args.get("columns"):
+        cte_output_names = {
+            str(column.this).casefold()
+            for column in cte_alias.args["columns"]
+            if isinstance(column, exp.Identifier)
+        }
+    else:
+        cte_output_names = set(selected_columns)
+
+    expression.set("this", target_relation.copy())
+    cte_reference = exp.Table(this=exp.Identifier(this=target_name))
+    if isinstance(expression, exp.Update):
+        for assignment in expression.expressions:
+            value = assignment.args.get("expression")
+            if value is not None:
+                assignment.set(
+                    "expression",
+                    _qualify_cte_columns(value, cte_output_names, target_name, exp),
+                )
+        source_from = expression.args.get("from_")
+        if source_from is None:
+            expression.set("from_", exp.From(this=cte_reference))
+        else:
+            raise QueryHandlerError(
+                "Cannot rewrite a CTE UPDATE that already has an outer FROM clause. "
+                "Merge that source into the CTE query before conversion."
+            )
+    else:
+        using = expression.args.get("using")
+        if using is None:
+            expression.set("using", [cte_reference])
+        elif isinstance(using, list):
+            using.append(cte_reference)
+        else:
+            expression.set("using", [using, cte_reference])
+
+    target_alias = target_relation.alias or target_relation.name
+    row_match = exp.EQ(
+        this=exp.Column(
+            this=exp.Identifier(this=key_column),
+            table=exp.Identifier(this=target_alias),
+        ),
+        expression=exp.Column(
+            this=exp.Identifier(this=output_name),
+            table=exp.Identifier(this=target_name),
+        ),
+    )
+    where = expression.args.get("where")
+    if where is not None:
+        where.set(
+            "this",
+            _qualify_cte_columns(where.this, cte_output_names, target_name, exp),
+        )
+    if where is None:
+        expression.set("where", exp.Where(this=row_match))
+    else:
+        where.set(
+            "this",
+            exp.And(this=exp.Paren(this=where.this.copy()), expression=row_match),
+        )
+    return expression
+
+
+def _projected_base_columns(query, target_qualifier, relations, explicit_names, exp):
+    """Return projected base-table columns, in SELECT-list order."""
+    result = []
+    for index, item in enumerate(query.expressions):
+        source = item.this if isinstance(item, exp.Alias) else item
+        if not isinstance(source, exp.Column):
+            continue
+        source_qualifier = source.table.casefold() if source.table else ""
+        if source_qualifier:
+            if source_qualifier != target_qualifier.casefold():
+                continue
+        elif len(relations) != 1:
+            continue
+        output_name = (
+            explicit_names[index]
+            if index < len(explicit_names)
+            else item.alias_or_name
+        )
+        if output_name:
+            result.append((source.name, output_name, False))
+    return result
+
+
+def _qualify_cte_columns(expression, output_names: set[str], cte_name: str, exp):
+    def qualify(node):
+        if (
+            isinstance(node, exp.Column)
+            and not node.table
+            and node.name.casefold() in output_names
+        ):
+            node.set("table", exp.Identifier(this=cte_name))
+        return node
+
+    return expression.transform(qualify)
+
+
+def _updatable_cte_target(update, query, relations, exp):
+    if len(relations) == 1:
+        return relations[0]
+
+    origins: dict[str, set[str]] = {}
+    relation_keys = {}
+    for relation in relations:
+        key = relation.alias or relation.name
+        relation_keys[key.casefold()] = relation
+        relation_keys[relation.name.casefold()] = relation
+
+    for item in query.expressions:
+        source = item.this if isinstance(item, exp.Alias) else item
+        if not isinstance(source, exp.Column):
+            continue
+        qualifier = source.table.casefold() if source.table else ""
+        output_name = item.alias_or_name.casefold() if item.alias_or_name else ""
+        if not output_name:
+            continue
+        relation = relation_keys.get(qualifier) if qualifier else None
+        if relation is not None:
+            origins.setdefault(output_name, set()).add(
+                (relation.alias or relation.name).casefold()
+            )
+
+    target_origins = set()
+    for assignment in update.expressions:
+        assigned_column = assignment.this
+        if not isinstance(assigned_column, exp.Column):
+            raise QueryHandlerError("Cannot determine the target column of a CTE UPDATE.")
+        column_origins = origins.get(assigned_column.name.casefold(), set())
+        if len(column_origins) != 1:
+            raise QueryHandlerError(
+                "Cannot determine the underlying table for this joined CTE UPDATE; "
+                "project each updated column from one qualified base-table column."
+            )
+        target_origins.update(column_origins)
+    if len(target_origins) != 1:
+        raise QueryHandlerError(
+            "A joined CTE UPDATE must assign columns from one base table."
+        )
+    return relation_keys[next(iter(target_origins))]
+
+
+def apply_mssql_query_handlers(
+    expression, sqlglot, handler_names=None, handler_options=None
+):
+    """Dispatch structural SQL Server query constructs to registered handlers."""
     exp = sqlglot.exp
     handlers = {
         "PIVOT": "pivot_handler",
@@ -21,8 +260,23 @@ def apply_mssql_query_handlers(expression, sqlglot, handler_names=None):
             if handler
         }
     )
+    options = handler_options or {}
 
     def rewrite(node):
+        if isinstance(node, exp.Table) and node.args.get("sample") is not None:
+            handler_name = handlers.get("TABLESAMPLE")
+            handler = (
+                _QUERY_HANDLER_REGISTRY.get(handler_name.casefold())
+                if handler_name
+                else None
+            )
+            if handler is None:
+                raise QueryHandlerError(
+                    "No structural query handler is registered for TABLESAMPLE "
+                    f"(configured handler: {handler_name or 'none'})."
+                )
+            node = handler(node, node.args["sample"], exp, options.get("TABLESAMPLE", {}))
+
         if not isinstance(node, (exp.Table, exp.Subquery)):
             return node
         pivots = node.args.get("pivots") or []
@@ -231,6 +485,37 @@ def _unpivot_handler(source_relation, pivot, exp):
     return exp.Subquery(this=select, alias=value_alias.copy())
 
 
+def _tablesample_handler(table, sample, exp, options):
+    """Set SQL Server's configured default sample method on its AST node."""
+    if sample.args.get("rows") is not None or sample.args.get("size") is not None:
+        if options.get("rows_behavior", "error").casefold() == "error":
+            raise QueryHandlerError(
+                "Cannot safely lower SQL Server TABLESAMPLE ROWS: PostgreSQL's "
+                "built-in TABLESAMPLE methods accept a percentage."
+            )
+        raise QueryHandlerError(
+            "The configured SQL Server TABLESAMPLE ROWS policy is not implemented."
+        )
+    if sample.args.get("percent") is None:
+        raise QueryHandlerError(
+            "TABLESAMPLE did not produce a percentage in the SQLGlot AST; "
+            "use an explicit PERCENT value or review this construct."
+        )
+
+    method = str(options.get("default_method", "")).strip().upper()
+    if method not in {"SYSTEM", "BERNOULLI"}:
+        raise QueryHandlerError(
+            "TABLESAMPLE mapping must configure a PostgreSQL method "
+            "(SYSTEM or BERNOULLI)."
+        )
+    table = table.copy()
+    sample = sample.copy()
+    if sample.args.get("method") is None:
+        sample.set("method", exp.Var(this=method))
+    table.set("sample", sample)
+    return table
+
+
 def _derived_select_projections(source_relation, exp, construct):
     source_select = (
         source_relation.this if isinstance(source_relation, exp.Subquery) else None
@@ -283,6 +568,7 @@ def _fail(reason):
 _QUERY_HANDLER_REGISTRY = {
     "pivot_handler": _pivot_handler,
     "unpivot_handler": _unpivot_handler,
+    "tablesample_handler": _tablesample_handler,
 }
 
 REGISTERED_QUERY_HANDLERS = frozenset(_QUERY_HANDLER_REGISTRY)

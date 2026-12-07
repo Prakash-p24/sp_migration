@@ -44,18 +44,32 @@ class PostgreSQLGenerator(BaseGenerator):
                 "TYPE_MAPPING_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
                 "TABLE_VARIABLE_REQUIRES_REVIEW",
+                "GLOBAL_TEMP_TABLE_REQUIRES_REVIEW",
                 "STATEMENT_NOT_MAPPED",
                 "FUNCTION_HANDLER_NOT_FOUND",
                 "FUNCTION_HANDLER_REQUIRES_REVIEW",
                 "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
+                "DATABASE_MAPPING_REQUIRES_REVIEW",
                 "OUTPUT_MAPPING_NOT_FOUND",
                 "OUTPUT_SEMANTIC_TRANSLATION_FAILED",
             }
         ]
         if blocking_warnings:
+            details = sorted({
+                ": ".join(
+                    part
+                    for part in (
+                        item.get("code", ""),
+                        item.get("construct", ""),
+                        item.get("message", ""),
+                    )
+                    if part
+                )
+                for item in blocking_warnings
+            })
             raise PostgreSQLGenerationError(
                 "Cannot safely generate SQL while conversion warnings remain: "
-                + ", ".join(sorted({item["code"] for item in blocking_warnings}))
+                + "; ".join(details)
             )
         node.parameters = [
             parameter
@@ -360,6 +374,10 @@ class PostgreSQLGenerator(BaseGenerator):
             raise PostgreSQLGenerationError(
                 "TOP PERCENT and TOP WITH TIES need additional ordering semantics and are not yet generated."
             )
+        if sqlglot_sql is None and attrs.get("has_cte"):
+            raise PostgreSQLGenerationError(
+                "SQLGlot could not translate a SELECT with a CTE; the IR fallback would omit the CTE."
+            )
         if sqlglot_sql is None and re.search(
             r"\b(OPTION|UNION|EXCEPT|INTERSECT|APPLY|PIVOT|UNPIVOT)\b",
             original_sql,
@@ -376,6 +394,20 @@ class PostgreSQLGenerator(BaseGenerator):
                 statement,
                 lambda: self._render_select_from_ir(statement, intent),
             )
+
+        if intent == SelectIntent.INTO_TABLE.value:
+            into_target = str(attrs.get("into") or "").strip()
+            if not into_target:
+                raise PostgreSQLGenerationError("SELECT INTO IR has no target table.")
+            if into_target.startswith("#"):
+                target = self._quote(into_target[1:])
+                prefix = "CREATE TEMP TABLE"
+                commit_clause = " ON COMMIT DROP"
+            else:
+                target = self._render_table(into_target)
+                prefix = "CREATE TABLE"
+                commit_clause = ""
+            sql = f"{prefix} {target}{commit_clause} AS\n{sql.rstrip().rstrip(';')}"
 
         if intent == SelectIntent.RESULT_SET.value:
             try:
@@ -454,19 +486,6 @@ class PostgreSQLGenerator(BaseGenerator):
                     "TOP count must be a numeric literal or a simple PL/pgSQL variable."
                 )
             sql += f"\n    {row_limit_keyword} {limit}"
-        if intent == SelectIntent.INTO_TABLE.value or attrs.get("into"):
-            into_target = str(attrs.get("into") or "").strip()
-            if not into_target:
-                raise PostgreSQLGenerationError("SELECT INTO IR has no target table.")
-            if into_target.startswith("#"):
-                table_name = into_target[1:]
-                target = self._quote(table_name)
-                prefix = "CREATE TEMP TABLE"
-            else:
-                target = self._render_table(into_target)
-                prefix = "CREATE TABLE"
-            commit_clause = " ON COMMIT DROP" if into_target.startswith("#") else ""
-            sql = f"{prefix} {target}{commit_clause} AS\n{sql}"
         return sql
 
     @staticmethod
@@ -642,6 +661,15 @@ class PostgreSQLGenerator(BaseGenerator):
 
     def _render_temp_object(self, source_sql: str) -> str:
         sql = self._fragment(source_sql)
+        if re.match(
+            r"\s*(?:CREATE|DROP)\s+TABLE\s+(?:IF\s+EXISTS\s+)?##",
+            sql,
+            re.IGNORECASE,
+        ):
+            raise PostgreSQLGenerationError(
+                "SQL Server global temporary tables (##name) have no direct PostgreSQL equivalent. "
+                "Choose and implement an explicit shared-table lifecycle before generation."
+            )
         create_temp = re.match(r"\s*CREATE\s+TABLE\s+#", sql, re.IGNORECASE)
         drop_temp = re.match(r"\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#", sql, re.IGNORECASE)
         if drop_temp and self._has_opened_result_cursor:
@@ -649,6 +677,10 @@ class PostgreSQLGenerator(BaseGenerator):
             # procedure returns. ON COMMIT DROP below performs the cleanup
             # after the caller fetches and closes the cursor.
             return ""
+        if re.match(r"\s*DROP\s+TABLE\b", sql, re.IGNORECASE) and not drop_temp:
+            # SQL Server's single-statement DROP TABLE form is also valid in
+            # PostgreSQL. _fragment above still converts bracketed identifiers.
+            return sql.rstrip().rstrip(";")
         if create_temp:
             sql = self._map_temp_table_types(sql)
         sql = re.sub(r"\bCREATE\s+TABLE\s+#", "CREATE TEMP TABLE ", sql, flags=re.IGNORECASE)

@@ -120,6 +120,11 @@ class MSSQLStatementConverter:
             if isinstance(metadata.get("handler_name"), str)
             and metadata["handler_name"].strip()
         }
+        self.syntax_handler_options = {
+            key: metadata["handler_options"]
+            for key, metadata in self.syntax_metadata.items()
+            if isinstance(metadata.get("handler_options"), dict)
+        }
 
     def convert(self, node: Statement) -> Statement:
         """Translate supported SQL fragments and convert nested IR expressions."""
@@ -138,6 +143,7 @@ class MSSQLStatementConverter:
                         datatype_mappings=self.datatype_mappings,
                         function_handler_options=self.function_handler_options,
                         syntax_handlers=self.syntax_handlers,
+                        syntax_handler_options=self.syntax_handler_options,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -421,11 +427,11 @@ class MSSQLStatementConverter:
             statement_kind == StatementKind.SELECT
             and intent in {
                 SelectIntent.VARIABLE_ASSIGNMENT.value,
-                SelectIntent.INTO_TABLE.value,
             }
         ):
-            # These SELECT intents have procedure/table-creation semantics;
-            # the IR and PostgreSQL generator handle them explicitly.
+            # Variable assignment has PL/pgSQL target semantics and is rendered
+            # from its structured IR. SELECT INTO table uses the complete-query
+            # translator so CTEs and other query structure remain in scope.
             return False
 
         try:
@@ -439,6 +445,11 @@ class MSSQLStatementConverter:
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
                 syntax_handlers=self.syntax_handlers,
+                syntax_handler_options=self.syntax_handler_options,
+                remove_select_into=(
+                    statement_kind == StatementKind.SELECT
+                    and intent == SelectIntent.INTO_TABLE.value
+                ),
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {

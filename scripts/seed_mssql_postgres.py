@@ -97,11 +97,101 @@ CATEGORIES = [
     ('REPLICATION', 'Replication and change-data capture features'),
 ]
 
+
+def _format_handler_options():
+    """Configure SQL Server FORMAT() to PostgreSQL TO_CHAR() mappings."""
+
+    # PostgreSQL numeric format patterns.
+    grouped_integer_pattern = (
+        "FM" + "99" + "G999" * 12
+    )
+    plain_integer_pattern = "FM" + "9" * 38
+
+    templates = {
+        # Currency: L uses the PostgreSQL monetary locale.
+        "C": {
+            "prefix": "L",
+            "integer_pattern": grouped_integer_pattern,
+            "default_precision": 2,
+            "max_precision": 99,
+        },
+
+        # Scientific notation.
+        "E": {
+            "integer_pattern": "FM9",
+            "default_precision": 6,
+            "max_precision": 99,
+            "exponent_token": "EEEE",
+        },
+
+        # Fixed-point number without grouping separators.
+        "F": {
+            "integer_pattern": plain_integer_pattern,
+            "default_precision": 2,
+            "max_precision": 99,
+        },
+
+        # Number with grouping separators.
+        "N": {
+            "integer_pattern": grouped_integer_pattern,
+            "default_precision": 2,
+            "max_precision": 99,
+        },
+
+        # Percentage: multiply by 100 and append %.
+        "P": {
+            "integer_pattern": grouped_integer_pattern,
+            "default_precision": 2,
+            "max_precision": 99,
+            "multiplier": 100,
+            "suffix": '"%"',
+        },
+    }
+
+    # .NET supports lowercase aliases for numeric standard formats.
+    for key, value in list(templates.items()):
+        templates[key.lower()] = dict(value)
+
+    # Scientific notation uses lowercase e for lowercase format input.
+    templates["e"]["lowercase_result"] = True
+
+    # Common date/time standard formats.
+    # TMMonth depends on PostgreSQL lc_time.
+    patterns = {
+        "d": "FMMM/FMDD/YYYY",
+        "D": "TMDay, TMMonth FMDD, YYYY",
+        "M": "TMMonth FMDD",
+        "m": "TMMonth FMDD",
+        "s": 'YYYY-MM-DD"T"HH24:MI:SS',
+        "t": "FMHH12:MI AM",
+        "T": "FMHH12:MI:SS AM",
+        "Y": "TMMonth YYYY",
+        "y": "TMMonth YYYY",
+
+        # Common custom date formats.
+        "yyyy-MM-dd": "YYYY-MM-DD",
+        "yyyy-MM-dd HH:mm:ss": "YYYY-MM-DD HH24:MI:SS",
+    }
+
+    return {
+        "format_function": "TO_CHAR",
+        "format_patterns": patterns,
+        "format_templates": templates,
+
+        "culture_patterns": {
+            "en-US": dict(patterns),
+        },
+
+        "culture_templates": {
+            "en-US": templates,
+        },
+    }
+
 # =========================================================
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 464
+# Total Unique Rules: 470
 # =========================================================
 
 MAPPINGS = [
@@ -142,9 +232,7 @@ MAPPINGS = [
     ('FUNCTION', 'LOG10()', 'LOG(10, value)', 'PATTERN', 'log10_handler', 90, {}),
     ('FUNCTION', 'CHARINDEX()', 'POSITION()', 'PATTERN', 'charindex_handler', 90, {'note': 'Arguments must be reordered'}),
     ('FUNCTION', 'FORMAT()', 'TO_CHAR()', 'PATTERN', 'format_handler', 80, {
-        'handler_options': {
-            'unsupported_reason': 'FORMAT uses .NET culture and format strings; convert its format/culture explicitly.',
-        },
+        'handler_options': _format_handler_options(),
     }),
     ('FUNCTION', 'STR()', 'CAST(value AS TEXT)', 'PATTERN', 'str_handler', 80, {
         'handler_options': {
@@ -162,7 +250,10 @@ MAPPINGS = [
     ('SYNTAX', 'ALTER VIEW', 'CREATE OR REPLACE VIEW', 'PATTERN', 'alter_view_handler', 90, {}),
     ('SYNTAX', '[identifier]', '"identifier"', 'PATTERN', 'identifier_handler', 90, {}),
     ('SYSTEM_VARIABLE', '@@IDENTITY', 'LASTVAL()', 'EXACT', 'identity_handler', 80, {'note': 'Not always equivalent; prefer INSERT RETURNING'}),
-    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'RETURNING', 'EXACT', 'scope_identity_handler', 90, {}),
+    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'RETURNING', 'EXACT', 'scope_identity_handler', 90, {
+        'requires_review': True,
+        'unsupported_reason': 'SCOPE_IDENTITY must be attached to the corresponding INSERT ... RETURNING INTO target; a standalone replacement cannot preserve statement scope.',
+    }),
     ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', 'rowcount_handler', 90, {}),
     ('SYSTEM_VARIABLE', '@@VERSION', 'VERSION()', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@SPID', 'pg_backend_pid()', 'EXACT', None, 100, {}),
@@ -175,6 +266,11 @@ MAPPINGS = [
     ('DATA_TYPE', 'XML', 'XML', 'EXACT', 'xml_handler', 90, {}),
     ('DATA_TYPE', 'GEOGRAPHY', 'GEOGRAPHY', 'EXACT', 'spatial_type_handler', 80, {}),
     ('DATA_TYPE', 'GEOMETRY', 'GEOMETRY', 'EXACT', 'spatial_type_handler', 80, {}),
+    ('FUNCTION', 'COUNT()', 'COUNT()', 'PATTERN', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'SUM()', 'SUM()', 'PATTERN', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'AVG()', 'AVG()', 'PATTERN', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'MIN()', 'MIN()', 'PATTERN', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'MAX()', 'MAX()', 'PATTERN', None, 100, {'direct_target': True}),
     ('FUNCTION', 'DATEADD()', 'date + interval', 'PATTERN', 'dateadd_handler', 90, {
         'handler_options': {
             'datepart_aliases': {
@@ -349,6 +445,13 @@ MAPPINGS = [
     ('SYNTAX', 'EXEC sp_executesql', 'dynamic SQL', 'PATTERN', 'sp_executesql_handler', 90, {}),
     ('SYNTAX', 'PIVOT', 'conditional aggregation', 'PATTERN', 'pivot_handler', 90, {}),
     ('SYNTAX', 'UNPIVOT', 'LATERAL VALUES / UNION ALL', 'PATTERN', 'unpivot_handler', 90, {}),
+    ('SYNTAX', 'TABLESAMPLE', 'SYSTEM', 'PATTERN', 'tablesample_handler', 90, {
+        'handler_options': {
+            'default_method': 'SYSTEM',
+            'default_unit': 'PERCENT',
+            'rows_behavior': 'error',
+        },
+    }),
     ('SYNTAX', 'WITH CTE AS', 'WITH CTE AS', 'PATTERN', 'cte_handler', 100, {}),
     ('SYNTAX', '#temp_table', 'TEMP TABLE', 'PATTERN', 'temp_table_handler', 90, {}),
     ('SYNTAX', '@table_variable', 'temporary table / equivalent', 'PATTERN', 'table_variable_handler', 80, {}),
@@ -522,8 +625,14 @@ MAPPINGS = [
     ('XML', 'FOR XML PATH', 'XML aggregation', 'PATTERN', 'for_xml_handler', 90, {}),
     ('XML', 'FOR XML AUTO', 'XML aggregation', 'PATTERN', 'for_xml_auto_handler', 90, {}),
     ('XML', 'FOR XML EXPLICIT', 'XML construction strategy', 'PATTERN', 'for_xml_explicit_handler', 80, {}),
-    ('JSON', 'FOR JSON PATH', 'JSON aggregation', 'PATTERN', 'for_json_handler', 100, {}),
-    ('JSON', 'FOR JSON AUTO', 'JSON aggregation', 'PATTERN', 'for_json_auto_handler', 90, {}),
+    ('JSON', 'FOR JSON PATH', 'JSON aggregation', 'PATTERN', 'for_json_handler', 100, {
+        'requires_review': True,
+        'unsupported_reason': 'FOR JSON PATH is not yet lowered to PostgreSQL JSON constructors.',
+    }),
+    ('JSON', 'FOR JSON AUTO', 'JSON aggregation', 'PATTERN', 'for_json_auto_handler', 90, {
+        'requires_review': True,
+        'unsupported_reason': 'FOR JSON AUTO is not yet lowered to PostgreSQL JSON constructors.',
+    }),
     ('JSON', 'FOR JSON ROOT', 'rooted JSON output', 'PATTERN', 'for_json_root_handler', 90, {}),
     ('JSON', 'FOR JSON INCLUDE_NULL_VALUES', 'include null values', 'PATTERN', 'json_null_handler', 90, {}),
     ('JSON', 'FOR JSON WITHOUT_ARRAY_WRAPPER', 'single JSON object', 'PATTERN', 'json_wrapper_handler', 90, {}),

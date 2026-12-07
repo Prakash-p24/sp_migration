@@ -14,6 +14,7 @@ from src.converters.mssql_to_postgres.function_handlers import (
 from src.converters.mssql_to_postgres.query_handlers import (
     QueryHandlerError,
     apply_mssql_query_handlers,
+    rewrite_mssql_updatable_cte,
 )
 
 
@@ -34,6 +35,8 @@ def transpile_tsql_statement_to_postgres(
     function_mappings: dict[str, str] | None = None,
     variable_types: dict[str, str] | None = None,
     syntax_handlers: dict[str, str] | None = None,
+    syntax_handler_options: dict[str, dict[str, Any]] | None = None,
+    remove_select_into: bool = False,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -69,7 +72,22 @@ def transpile_tsql_statement_to_postgres(
         map_merge_action=bool(statement_kind and statement_kind.lower() == "merge"),
     )
     try:
-        expressions = sqlglot.parse(sql_with_markers, read="tsql")
+        read_dialect = "tsql"
+        tablesample_options = (syntax_handler_options or {}).get("TABLESAMPLE", {})
+        if tablesample_options:
+            from sqlglot.dialects.tsql import TSQL
+
+            read_dialect = type(
+                "ConfiguredMSSQLDialect",
+                (TSQL,),
+                {
+                    "TABLESAMPLE_SIZE_IS_PERCENT": (
+                        str(tablesample_options.get("default_unit", "")).upper()
+                        == "PERCENT"
+                    )
+                },
+            )
+        expressions = sqlglot.parse(sql_with_markers, read=read_dialect)
         expressions = [
             _normalize_tsql_top_with_ties(expression, sqlglot.exp)
             for expression in expressions
@@ -81,11 +99,30 @@ def transpile_tsql_statement_to_postgres(
             if expression is not None
         ]
         expressions = [
+            rewrite_mssql_updatable_cte(expression, sqlglot)
+            for expression in expressions
+        ]
+        if remove_select_into:
+            if len(expressions) != 1 or not isinstance(expressions[0], sqlglot.exp.Select):
+                raise SQLFragmentTranslationError(
+                    "SELECT INTO table conversion requires one top-level SELECT statement."
+                )
+            if expressions[0].args.get("into") is None:
+                raise SQLFragmentTranslationError(
+                    "SQLGlot did not identify the SELECT INTO target clause."
+                )
+            expressions[0].set("into", None)
+        expressions = [
             _normalize_tsql_merge_output(expression, sqlglot.exp)
             for expression in expressions
         ]
         expressions = [
-            apply_mssql_query_handlers(expression, sqlglot, syntax_handlers)
+            apply_mssql_query_handlers(
+                expression,
+                sqlglot,
+                syntax_handlers,
+                syntax_handler_options,
+            )
             for expression in expressions
         ]
         expressions = [
