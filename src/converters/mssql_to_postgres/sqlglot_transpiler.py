@@ -11,6 +11,10 @@ from src.converters.mssql_to_postgres.function_handlers import (
     FunctionHandlerError,
     apply_mssql_function_handler,
 )
+from src.converters.mssql_to_postgres.query_handlers import (
+    QueryHandlerError,
+    apply_mssql_query_handlers,
+)
 
 
 class SQLFragmentTranslationError(ValueError):
@@ -29,6 +33,7 @@ def transpile_tsql_statement_to_postgres(
     function_handler_options: dict[str, dict[str, Any]] | None = None,
     function_mappings: dict[str, str] | None = None,
     variable_types: dict[str, str] | None = None,
+    syntax_handlers: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -80,11 +85,15 @@ def transpile_tsql_statement_to_postgres(
             for expression in expressions
         ]
         expressions = [
+            apply_mssql_query_handlers(expression, sqlglot, syntax_handlers)
+            for expression in expressions
+        ]
+        expressions = [
             _quote_postgres_keyword_aliases(expression, sqlglot)
             for expression in expressions
         ]
         expressions = [
-            _rewrite_boolean_name_comparisons(expression, sqlglot.exp)
+            _rewrite_boolean_name_contexts(expression, sqlglot.exp)
             for expression in expressions
         ]
         expressions = [
@@ -136,6 +145,8 @@ def transpile_tsql_statement_to_postgres(
         ]
     except SQLFragmentTranslationError:
         raise
+    except QueryHandlerError as exc:
+        raise SQLFragmentTranslationError(str(exc)) from exc
     except Exception as exc:
         raise SQLFragmentTranslationError(
             f"SQLGlot could not translate the T-SQL statement: {exc}"
@@ -322,8 +333,10 @@ def _quote_postgres_keyword_aliases(expression, sqlglot):
     exp = sqlglot.exp
     aliases: set[str] = set()
 
-    for table in expression.find_all(exp.Table):
-        table_alias = table.args.get("alias")
+    for relation in expression.walk():
+        if not isinstance(relation, (exp.Table, exp.Subquery)):
+            continue
+        table_alias = relation.args.get("alias")
         identifier = getattr(table_alias, "this", None)
         name = getattr(identifier, "this", None)
         if isinstance(name, str) and name.upper() in keywords:
@@ -340,36 +353,110 @@ def _quote_postgres_keyword_aliases(expression, sqlglot):
     return expression
 
 
-def _rewrite_boolean_name_comparisons(expression, exp):
-    """Translate bit-style 0/1 comparisons for conventionally named columns.
+def _rewrite_boolean_name_contexts(expression, exp):
+    """Rewrite 0/1 values in contexts belonging to conventionally named booleans."""
+    boolean_name = re.compile(
+        r"^(?:(?:Is|Has|Can|Should)[A-Z]|(?:is|has|can|should)_)"
+    )
 
-    Without schema metadata this uses a conservative name convention: column
-    names beginning with Is, Has, Can, or Should, followed by an uppercase
-    letter, or the lowercase prefix followed by an underscore, are treated as
-    boolean-like.
-    Only equality and inequality comparisons to literal 0 or 1 are changed.
-    """
-    boolean_name = re.compile(r"^(?:(?:Is|Has|Can|Should)[A-Z]|(?:is|has|can|should)_)")
-    comparison_types = (exp.EQ, exp.NEQ)
+    def is_boolean_column(node):
+        while isinstance(node, exp.Paren):
+            node = node.this
+        return isinstance(node, exp.Column) and bool(boolean_name.match(node.name))
 
-    def literal_boolean(node):
+    def boolean_literal(node):
         if isinstance(node, exp.Literal) and not node.is_string:
-            if node.this == "1":
-                return exp.Boolean(this=True)
-            if node.this == "0":
-                return exp.Boolean(this=False)
+            if node.this in {"0", "1"}:
+                return exp.Boolean(this=node.this == "1")
         return None
 
-    for comparison in list(expression.find_all(*comparison_types)):
-        left, right = comparison.this, comparison.expression
-        if isinstance(left, exp.Column) and boolean_name.match(left.name):
-            boolean_value = literal_boolean(right)
-            if boolean_value is not None:
-                comparison.set("expression", boolean_value)
-        elif isinstance(right, exp.Column) and boolean_name.match(right.name):
-            boolean_value = literal_boolean(left)
-            if boolean_value is not None:
-                comparison.set("this", boolean_value)
+    def boolean_value(node):
+        if node is None:
+            return None
+        replacement = boolean_literal(node)
+        if replacement is not None:
+            return replacement
+        rewritten = node.copy()
+        if isinstance(rewritten, exp.Alias):
+            rewritten.set("this", boolean_value(rewritten.this))
+        elif isinstance(rewritten, exp.Case):
+            for branch in rewritten.args.get("ifs") or []:
+                branch.set("true", boolean_value(branch.args.get("true")))
+            if rewritten.args.get("default") is not None:
+                rewritten.set("default", boolean_value(rewritten.args["default"]))
+        elif isinstance(rewritten, exp.Coalesce):
+            args = [rewritten.this, *(rewritten.expressions or [])]
+            if any(is_boolean_column(arg) for arg in args):
+                rewritten.set("this", boolean_value(args[0]))
+                rewritten.set("expressions", [boolean_value(arg) for arg in args[1:]])
+        elif isinstance(rewritten, exp.Nullif) and is_boolean_column(rewritten.this):
+            rewritten.set("expression", boolean_value(rewritten.expression))
+        return rewritten
+
+    for node in list(expression.walk()):
+        if isinstance(node, (exp.EQ, exp.NEQ)):
+            boolean_side = (
+                node.this
+                if is_boolean_column(node.this)
+                else node.expression
+                if is_boolean_column(node.expression)
+                else None
+            )
+            if boolean_side is not None:
+                other = "expression" if boolean_side is node.this else "this"
+                node.set(other, boolean_value(node.args[other]))
+        elif (
+            isinstance(node, exp.In)
+            and is_boolean_column(node.this)
+            and not node.args.get("query")
+        ):
+            node.set(
+                "expressions",
+                [boolean_value(value) for value in node.expressions or []],
+            )
+        elif isinstance(node, exp.Coalesce):
+            args = [node.this, *(node.expressions or [])]
+            if any(is_boolean_column(arg) for arg in args):
+                node.set("this", boolean_value(args[0]))
+                node.set("expressions", [boolean_value(arg) for arg in args[1:]])
+        elif isinstance(node, exp.Nullif) and is_boolean_column(node.this):
+            node.set("expression", boolean_value(node.expression))
+        elif isinstance(node, exp.Case) and is_boolean_column(node.this):
+            for branch in node.args.get("ifs") or []:
+                branch.set("this", boolean_value(branch.this))
+
+    def coerce_targets(columns, values):
+        paired = [
+            boolean_value(value)
+            if boolean_name.match(getattr(column, "name", ""))
+            else value
+            for column, value in zip(columns, values)
+        ]
+        return paired + values[len(paired):]
+
+    for insert in expression.find_all(exp.Insert):
+        target = insert.this
+        columns = (
+            list(target.expressions or [])
+            if isinstance(target, exp.Schema)
+            else list(insert.args.get("columns") or [])
+        )
+        if not columns:
+            continue
+        source = insert.args.get("expression")
+        if isinstance(source, exp.Values):
+            rows = []
+            for row in source.expressions:
+                values = row.expressions if isinstance(row, exp.Tuple) else [row]
+                converted = coerce_targets(columns, values)
+                if isinstance(row, exp.Tuple):
+                    row.set("expressions", converted)
+                else:
+                    row = converted[0]
+                rows.append(row)
+            source.set("expressions", rows)
+        elif isinstance(source, exp.Select):
+            source.set("expressions", coerce_targets(columns, list(source.expressions)))
 
     return expression
 
