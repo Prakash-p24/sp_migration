@@ -336,6 +336,7 @@ class MSSQLProcedureConverter:
                     StatementKind.UPDATE,
                     StatementKind.DELETE,
                     StatementKind.MERGE,
+                    StatementKind.TEMPORARY_OBJECT,
                 } and source_sql:
                     found.update(extract_tsql_data_types(source_sql))
             if isinstance(item, dict):
