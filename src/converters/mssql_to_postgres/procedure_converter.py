@@ -30,6 +30,11 @@ class MSSQLProcedureConverter:
         syntax_constructs = {"TOP"} if self._contains_top(node.body) else set()
         syntax_constructs.update(self._collect_query_handler_rules(node.body))
         syntax_constructs.update(self._collect_set_option_rules(node.body))
+        if any(
+            getattr(item, "metadata", {}).get("declaration_kind") == "TABLE_VARIABLE"
+            for item in node.declarations
+        ):
+            syntax_constructs.add("@TABLE_VARIABLE")
         source_functions = {
             item.get("name", "")
             for item in node.metadata.get("source_function_calls", [])
@@ -324,6 +329,7 @@ class MSSQLProcedureConverter:
                     ),
                     "syntax_rules": syntax_mappings,
                     "syntax_metadata": syntax_metadata,
+                    "temp_tables": loaded_mappings.temp_table_rules,
                 },
                 "applied": applied_mappings,
             },
@@ -486,22 +492,6 @@ class MSSQLProcedureConverter:
     def _unsupported_warnings(cls, statements: list[Statement]) -> list[dict[str, str]]:
         warnings = []
         for statement in statements:
-            if (
-                statement.statement_type == StatementKind.TEMPORARY_OBJECT
-                and re.match(
-                    r"\s*(?:CREATE|DROP)\s+TABLE\s+(?:IF\s+EXISTS\s+)?##",
-                    str(statement.attributes.get("source_sql", "")),
-                    re.IGNORECASE,
-                )
-            ):
-                warnings.append({
-                    "code": "GLOBAL_TEMP_TABLE_REQUIRES_REVIEW",
-                    "message": (
-                        "SQL Server global temporary tables are shared across sessions "
-                        "and have session-dependent lifetime; PostgreSQL has no direct equivalent."
-                    ),
-                    "location": cls._location_text(statement.location),
-                })
             if statement.metadata.get("semantic_function_translation_failed"):
                 warnings.append({
                     "code": "FUNCTION_SEMANTIC_TRANSLATION_FAILED",

@@ -386,16 +386,26 @@ MAPPINGS = [
     }),
     ('FUNCTION', 'TRY_CONVERT()', 'safe cast', 'PATTERN', 'try_convert_handler', 90, {
         'handler_options': {
-            'unsupported_reason': 'TRY_CONVERT needs a safe-cast helper that catches PostgreSQL input errors and depends on target type semantics.',
+            'validation_function': 'pg_input_is_valid',
+            'validation_input_type': 'TEXT',
+            'failure_value': 'NULL',
         },
     }),
     ('FUNCTION', 'TRY_CAST()', 'safe cast', 'PATTERN', 'try_cast_handler', 90, {
         'handler_options': {
-            'unsupported_reason': 'TRY_CAST needs a safe-cast helper that catches PostgreSQL input errors and depends on target type semantics.',
+            'validation_function': 'pg_input_is_valid',
+            'validation_input_type': 'TEXT',
+            'failure_value': 'NULL',
         },
     }),
-    ('FUNCTION', 'IIF()', 'CASE WHEN', 'PATTERN', 'iif_handler', 100, {}),
-    ('FUNCTION', 'CHOOSE()', 'CASE', 'PATTERN', 'choose_handler', 90, {}),
+    ('FUNCTION', 'CHOOSE()', 'CASE', 'PATTERN', 'choose_handler', 90, {
+        'handler_options': {
+            'target_kind': 'CASE',
+            'index_base': 1,
+            'index_type': 'INTEGER',
+            'out_of_range': 'NULL',
+        },
+    }),
     ('FUNCTION', 'QUOTENAME()', 'identifier quoting', 'PATTERN', 'quotename_handler', 90, {
         'handler_options': {
             'allowed_delimiters': ['"', '[', ']'],
@@ -404,7 +414,11 @@ MAPPINGS = [
     }),
     ('FUNCTION', 'PATINDEX()', 'regex matching', 'PATTERN', 'patindex_handler', 90, {
         'handler_options': {
-            'unsupported_reason': 'PATINDEX wildcard semantics require translating SQL Server patterns to PostgreSQL regular expressions.',
+            'substring_function': 'STRPOS',
+            'regex_function': 'REGEXP_INSTR',
+            'result_type': 'INTEGER',
+            'regex_flags': '',
+            'case_insensitive': False,
         },
     }),
     ('FUNCTION', 'STUFF()', 'substring replacement', 'PATTERN', 'stuff_handler', 90, {}),
@@ -555,8 +569,25 @@ MAPPINGS = [
     ('TRIGGER', 'nested triggers', 'nested trigger behavior review', 'PATTERN', 'nested_trigger_handler', 80, {}),
     ('TRIGGER', 'recursive trigger', 'recursive trigger strategy', 'PATTERN', 'recursive_trigger_handler', 80, {}),
     ('TRIGGER', 'TRIGGER_NESTLEVEL()', 'trigger depth strategy', 'PATTERN', 'trigger_nestlevel_handler', 80, {}),
-    ('TEMP_TABLE', '#local_temp', 'TEMP TABLE', 'PATTERN', 'local_temp_handler', 100, {}),
-    ('TEMP_TABLE', '##global_temp', 'session/shared persistence strategy', 'PATTERN', 'global_temp_handler', 80, {}),
+    ('TEMP_TABLE', '#local_temp', 'CREATE TEMP TABLE', 'PATTERN', 'local_temp_handler', 100, {
+        'on_commit': 'DROP',
+        'message_lines': [
+            'Converted SQL Server local temp table #{name} to a PostgreSQL temp table.',
+            'It is dropped at transaction commit.',
+        ],
+    }),
+    ('TEMP_TABLE', '##global_temp', 'CREATE TEMP TABLE', 'PATTERN', 'global_temp_handler', 80, {
+        'on_commit': 'DROP',
+        'message_lines': [
+            'PostgreSQL does not support SQL Server global temp tables.',
+            'Converted ##{name} to session-local temp table {name}.',
+            'Other sessions cannot access it; it is dropped at transaction commit.',
+        ],
+    }),
+    ('TEMP_TABLE', '@table_variable', 'CREATE TEMP TABLE', 'PATTERN', 'table_variable_handler', 90, {
+        'on_commit': 'DROP',
+        'drop_before_create': False,
+    }),
     ('TEMP_TABLE', 'temp table index', 'temporary index', 'PATTERN', 'temp_index_handler', 90, {}),
     ('TEMP_TABLE', 'temp table scope', 'session/transaction lifecycle', 'PATTERN', 'temp_scope_handler', 90, {}),
     ('TEMP_TABLE', 'temp table DROP', 'DROP TABLE IF EXISTS', 'PATTERN', 'temp_drop_handler', 100, {}),
@@ -977,6 +1008,20 @@ def seed_mappings(
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == special_category_id,
                 ConversionMapping.source_value.in_(("PIVOT", "UNPIVOT")),
+            )
+            .values(is_active=False, updated_at=func.now())
+        )
+    # SQLGlot translates SQL Server IIF directly to CASE. Deactivate the old
+    # handler mapping so it cannot produce a false missing-handler warning.
+    function_category_id = category_map.get("FUNCTION")
+    if function_category_id is not None:
+        session.execute(
+            update(ConversionMapping)
+            .where(
+                ConversionMapping.source_dialect_id == source_dialect_id,
+                ConversionMapping.target_dialect_id == target_dialect_id,
+                ConversionMapping.category_id == function_category_id,
+                func.upper(ConversionMapping.source_value) == "IIF()",
             )
             .values(is_active=False, updated_at=func.now())
         )
