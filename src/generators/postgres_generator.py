@@ -496,9 +496,33 @@ class PostgreSQLGenerator(BaseGenerator):
         """Use the converted SQL fragment when present, otherwise render the IR."""
         postgres_sql = statement.metadata.get("postgres_sql")
         if postgres_sql is not None:
+            if statement.statement_type == StatementKind.UPDATE:
+                postgres_sql = self._unqualify_update_targets(postgres_sql)
             return postgres_sql
         self._ensure_ir_fallback_safe(statement)
         return fallback()
+
+    @staticmethod
+    def _unqualify_update_targets(sql: str) -> str:
+        """Remove relation qualifiers from PostgreSQL UPDATE assignment targets."""
+        try:
+            import sqlglot
+            from sqlglot import exp
+
+            expression = sqlglot.parse_one(sql, read="postgres")
+            if not isinstance(expression, exp.Update):
+                return sql
+            for assignment in expression.expressions:
+                target = assignment.this
+                if isinstance(target, exp.Column):
+                    target.set("db", None)
+                    target.set("catalog", None)
+                    target.set("table", None)
+            return expression.sql(dialect="postgres")
+        except Exception as exc:
+            raise PostgreSQLGenerationError(
+                "Could not safely normalize UPDATE assignment targets in translated PostgreSQL SQL."
+            ) from exc
 
     def _ensure_ir_fallback_safe(self, statement: Statement) -> None:
         """Reject source clauses the current IR renderer would otherwise omit."""
@@ -527,7 +551,10 @@ class PostgreSQLGenerator(BaseGenerator):
         if not assignments:
             raise PostgreSQLGenerationError("UPDATE IR has no SET assignments.")
         set_clause = ", ".join(
-            f"{self._identifier_path(key)} = {self._fragment(str(value))}"
+            # PostgreSQL does not allow the target table or its alias to
+            # qualify a column on the left side of SET (although qualifiers
+            # remain valid in the right side and in WHERE/FROM clauses).
+            f"{self._identifier_path(str(key).rsplit('.', 1)[-1])} = {self._fragment(str(value))}"
             for key, value in assignments.items()
         )
         sql = f"UPDATE {table} SET {set_clause}"
