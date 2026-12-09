@@ -22,7 +22,12 @@ class MigrationHistoryPersistenceError(RuntimeError):
 
 
 class MigrationPipeline:
-    def run(self, source_sql: str, source_dialect: str, target_dialect: str = "postgres"):
+    def run(
+        self,
+        source_sql: str,
+        source_dialect: str,
+        target_dialect: str = "postgres",
+    ):
         source = source_dialect.strip().lower()
         target = target_dialect.strip().lower()
         migration_id = create_migration_history(source, target, source_sql)
@@ -78,11 +83,11 @@ class MigrationPipeline:
                 formatting_issues.append({
                     "severity": "warning",
                     "stage": stage,
-                    "code": "OUTPUT_FORMATTING_SKIPPED",
+                    "code": "OUTPUT_FORMATTING_FAILED",
                     "message": str(exc),
                 })
                 logger.warning(
-                    "SQL formatting was skipped for migration %s; retaining generated SQL: %s",
+                    "Generated PostgreSQL SQL was retained without formatting for migration %s: %s",
                     migration_id,
                     exc,
                 )
@@ -121,7 +126,11 @@ class MigrationPipeline:
 
         return {
             "status_code": 200,
-            "message": "Stored procedure converted successfully.",
+            "message": (
+                "Stored procedure converted with formatting warnings."
+                if formatting_issues
+                else "Stored procedure converted successfully."
+            ),
             "data": {
                 "source": source,
                 "target": target,

@@ -49,11 +49,16 @@ class PostgreSQLFormatter(BaseOutputFormatter):
 
         body = generated_sql[body_start:body_end_match.start()]
         formatted_body = self._format_body(body, sqlglot, exp, SqlglotError)
-        return (
+        formatted_sql = (
             generated_sql[:body_start]
             + formatted_body
             + generated_sql[body_end_match.start():]
         )
+        if self._procedure_token_signature(generated_sql) != (
+            self._procedure_token_signature(formatted_sql)
+        ):
+            return generated_sql
+        return formatted_sql
 
     def _format_body(self, body: str, sqlglot, exp, sqlglot_error) -> str:
         replacements = []
@@ -134,6 +139,10 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 statement
             )
 
+        parseable_statement, function_restores = self._protect_function_names(
+            parseable_statement
+        )
+
         original_expression = sqlglot.parse_one(parseable_statement, read="postgres")
         protected, replacements = self._protect_literals(parseable_statement)
         expression = sqlglot.parse_one(protected, read="postgres")
@@ -169,7 +178,166 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 lambda _: original_clause,
                 formatted,
             )
+        for marker, original_name in function_restores:
+            formatted = re.sub(
+                re.escape(marker),
+                lambda _: original_name,
+                formatted,
+                flags=re.IGNORECASE,
+            )
+        if self._token_signature(statement) != self._token_signature(formatted):
+            # Formatting may normalize equivalent PostgreSQL syntax (for
+            # example, STRPOS(...) to POSITION(...)). Keep the generated SQL
+            # intact whenever SQLGlot changes anything besides whitespace.
+            return statement
         return formatted
+
+    @classmethod
+    def _token_signature(cls, sql: str) -> tuple[str, ...]:
+        """Return SQL tokens without whitespace for formatter safety checks."""
+        tokens = []
+        index = 0
+        while index < len(sql):
+            if sql[index].isspace():
+                index += 1
+                continue
+            if sql.startswith("--", index):
+                end = sql.find("\n", index + 2)
+                end = len(sql) if end < 0 else end
+                tokens.append(sql[index:end])
+                index = end
+                continue
+            if sql.startswith("/*", index):
+                end = cls._block_comment_end(sql, index)
+                tokens.append(sql[index:end])
+                index = end
+                continue
+            if sql[index] in {"'", '"'}:
+                end = cls._quoted_end(sql, index, sql[index])
+                tokens.append(sql[index:end])
+                index = end
+                continue
+            if sql[index] == "$":
+                end = cls._dollar_quoted_end(sql, index)
+                if end > index + 1:
+                    tokens.append(sql[index:end])
+                    index = end
+                    continue
+
+            if sql[index].isalpha() or sql[index] in "_@$#":
+                end = index + 1
+                while end < len(sql) and (
+                    sql[end].isalnum() or sql[end] in "_$#"
+                ):
+                    end += 1
+                tokens.append(sql[index:end])
+                index = end
+                continue
+
+            if sql[index].isdigit():
+                number = re.match(
+                    r"\d+(?:\.\d*)?(?:[eE][+-]?\d+)?",
+                    sql[index:],
+                )
+                if number:
+                    tokens.append(number.group(0))
+                    index += number.end()
+                    continue
+
+            if sql[index] in "~!@#%^&|`+-*/<>=:":
+                end = index + 1
+                while end < len(sql) and sql[end] in "~!@#%^&|`+-*/<>=:":
+                    end += 1
+                tokens.append(sql[index:end])
+                index = end
+                continue
+
+            tokens.append(sql[index])
+            index += 1
+
+        return tuple(tokens)
+
+    @classmethod
+    def _procedure_token_signature(cls, sql: str) -> tuple[str, ...]:
+        """Compare a procedure's tokens while treating its body as SQL code."""
+        body_start = sql.find(_BODY_START)
+        if body_start < 0:
+            return cls._token_signature(sql)
+        body_start += len(_BODY_START)
+        body_end_match = next(
+            (
+                match
+                for match in reversed(list(_BODY_END.finditer(sql, body_start)))
+            ),
+            None,
+        )
+        if body_end_match is None:
+            return cls._token_signature(sql)
+
+        return (
+            cls._token_signature(sql[:body_start])
+            + cls._token_signature(sql[body_start:body_end_match.start()])
+            + cls._token_signature(sql[body_end_match.start():])
+        )
+
+    @classmethod
+    def _protect_function_names(
+        cls, statement: str
+    ) -> tuple[str, list[tuple[str, str]]]:
+        """Keep STRPOS calls as function calls while SQLGlot formats a query.
+
+        SQLGlot parses PostgreSQL STRPOS as its generic string-position
+        expression and renders that expression using POSITION syntax. The
+        translator may intentionally choose the STRPOS function name, so hide
+        that name during formatting and restore it afterward.
+        """
+        marker_prefix = "__sp_migration_format_strpos_"
+        while marker_prefix.casefold() in statement.casefold():
+            marker_prefix = "_" + marker_prefix
+
+        pieces = []
+        replacements: list[tuple[str, str]] = []
+        index = 0
+        while index < len(statement):
+            if statement.startswith("--", index):
+                end = statement.find("\n", index + 2)
+                end = len(statement) if end < 0 else end
+                pieces.append(statement[index:end])
+                index = end
+                continue
+            if statement.startswith("/*", index):
+                end = cls._block_comment_end(statement, index)
+                pieces.append(statement[index:end])
+                index = end
+                continue
+            if statement[index] in {"'", '"'}:
+                end = cls._quoted_end(statement, index, statement[index])
+                pieces.append(statement[index:end])
+                index = end
+                continue
+            if statement[index] == "$":
+                end = cls._dollar_quoted_end(statement, index)
+                if end > index + 1:
+                    pieces.append(statement[index:end])
+                    index = end
+                    continue
+
+            match = re.match(r"(?i)STRPOS(?=\s*\()", statement[index:])
+            if match and (
+                index == 0
+                or not (statement[index - 1].isalnum() or statement[index - 1] in "_$")
+            ):
+                original_name = match.group(0)
+                marker = f"{marker_prefix}{len(replacements)}"
+                replacements.append((marker, original_name))
+                pieces.append(marker)
+                index += match.end()
+                continue
+
+            pieces.append(statement[index])
+            index += 1
+
+        return "".join(pieces), replacements
 
     @classmethod
     def _replace_plpgsql_into_targets(

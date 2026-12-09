@@ -14,6 +14,9 @@ from src.converters.mssql_to_postgres.function_handlers import (
 from src.converters.mssql_to_postgres.query_handlers import (
     QueryHandlerError,
     apply_mssql_query_handlers,
+    rewrite_mssql_joined_delete,
+    rewrite_mssql_joined_update,
+    rewrite_mssql_updatable_cte,
 )
 
 
@@ -34,6 +37,8 @@ def transpile_tsql_statement_to_postgres(
     function_mappings: dict[str, str] | None = None,
     variable_types: dict[str, str] | None = None,
     syntax_handlers: dict[str, str] | None = None,
+    syntax_handler_options: dict[str, dict[str, Any]] | None = None,
+    remove_select_into: bool = False,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -52,6 +57,19 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind is None:
         _ensure_generic_statement_is_dml(sql)
 
+    # PostgreSQL has no MAXRECURSION query hint. Capture the requested limit,
+    # remove the SQL Server-only OPTION clause, and later apply the limit to
+    # the recursive member of a CTE that carries an incrementing depth column.
+    recursion_limit = None
+    maxrecursion = re.search(
+        r"\bOPTION\s*\(\s*MAXRECURSION\s+(\d+)\s*\)\s*;?\s*$",
+        sql,
+        re.IGNORECASE,
+    )
+    if maxrecursion:
+        recursion_limit = int(maxrecursion.group(1))
+        sql = sql[:maxrecursion.start()].rstrip().rstrip(";")
+
     handlers = {
         name.strip().upper().removesuffix("()"): value
         for name, value in (function_handlers or {}).items()
@@ -62,14 +80,29 @@ def transpile_tsql_statement_to_postgres(
         if name.strip().upper().removesuffix("()") not in handlers
     }
     sql_with_markers, function_aliases, _ = _map_sql_tokens(
-        sql,
+        _map_temp_table_names(sql),
         variable_names or {},
         {**handlers, **{name: "" for name in direct_function_mappings}},
         zero_arg_functions=set(direct_function_mappings),
         map_merge_action=bool(statement_kind and statement_kind.lower() == "merge"),
     )
     try:
-        expressions = sqlglot.parse(sql_with_markers, read="tsql")
+        read_dialect = "tsql"
+        tablesample_options = (syntax_handler_options or {}).get("TABLESAMPLE", {})
+        if tablesample_options:
+            from sqlglot.dialects.tsql import TSQL
+
+            read_dialect = type(
+                "ConfiguredMSSQLDialect",
+                (TSQL,),
+                {
+                    "TABLESAMPLE_SIZE_IS_PERCENT": (
+                        str(tablesample_options.get("default_unit", "")).upper()
+                        == "PERCENT"
+                    )
+                },
+            )
+        expressions = sqlglot.parse(sql_with_markers, read=read_dialect)
         expressions = [
             _normalize_tsql_top_with_ties(expression, sqlglot.exp)
             for expression in expressions
@@ -80,12 +113,44 @@ def transpile_tsql_statement_to_postgres(
             for expression in expressions
             if expression is not None
         ]
+        if recursion_limit:
+            expressions = [
+                _apply_maxrecursion_limit(expression, recursion_limit, sqlglot.exp)
+                for expression in expressions
+            ]
+        expressions = [
+            rewrite_mssql_joined_delete(expression, sqlglot)
+            for expression in expressions
+        ]
+        expressions = [
+            rewrite_mssql_joined_update(expression, sqlglot)
+            for expression in expressions
+        ]
+        expressions = [
+            rewrite_mssql_updatable_cte(expression, sqlglot)
+            for expression in expressions
+        ]
+        if remove_select_into:
+            if len(expressions) != 1 or not isinstance(expressions[0], sqlglot.exp.Select):
+                raise SQLFragmentTranslationError(
+                    "SELECT INTO table conversion requires one top-level SELECT statement."
+                )
+            if expressions[0].args.get("into") is None:
+                raise SQLFragmentTranslationError(
+                    "SQLGlot did not identify the SELECT INTO target clause."
+                )
+            expressions[0].set("into", None)
         expressions = [
             _normalize_tsql_merge_output(expression, sqlglot.exp)
             for expression in expressions
         ]
         expressions = [
-            apply_mssql_query_handlers(expression, sqlglot, syntax_handlers)
+            apply_mssql_query_handlers(
+                expression,
+                sqlglot,
+                syntax_handlers,
+                syntax_handler_options,
+            )
             for expression in expressions
         ]
         expressions = [
@@ -160,6 +225,90 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _apply_maxrecursion_limit(expression, limit: int, exp):
+    """Apply MAXRECURSION to recursive CTEs with an incrementing depth column."""
+    recursive_ctes = [
+        cte
+        for with_clause in expression.find_all(exp.With)
+        if with_clause.args.get("recursive")
+        for cte in with_clause.expressions
+        if isinstance(cte, exp.CTE)
+    ]
+    if not recursive_ctes:
+        raise SQLFragmentTranslationError(
+            "OPTION (MAXRECURSION n) requires a recursive CTE with a depth column."
+        )
+
+    for cte in recursive_ctes:
+        union = cte.this if isinstance(cte.this, exp.Union) else cte.this.find(exp.Union)
+        if union is None:
+            continue
+        anchor, recursive = union.this, union.expression
+        if not isinstance(anchor, exp.Select) or not isinstance(recursive, exp.Select):
+            continue
+        cte_name = cte.alias_or_name
+        anchor_columns = cte.args.get("alias").args.get("columns") if cte.args.get("alias") else None
+        output_names = [
+            column.name for column in anchor_columns
+        ] if anchor_columns else [item.alias for item in anchor.expressions]
+        recursive_names = {name.casefold() for name in output_names if name}
+        recursive_aliases = {
+            (table.alias or table.name).casefold()
+            for table in recursive.find_all(exp.Table)
+            if not table.args.get("db")
+            and not table.args.get("catalog")
+            and table.name.casefold() == cte_name.casefold()
+        }
+
+        # Find a projected recursive expression that increments a column
+        # supplied by the same CTE (for example eh.HierarchyLevel + 1).
+        for projected in recursive.expressions:
+            incremented = next(
+                (
+                    column for column in projected.find_all(exp.Column)
+                    if column.name.casefold() in recursive_names
+                    and (column.table or "").casefold() in recursive_aliases
+                ),
+                None,
+            )
+            if incremented is None:
+                continue
+            predicate = exp.LT(
+                this=incremented.copy(),
+                expression=exp.Literal.number(limit),
+            )
+            where = recursive.args.get("where")
+            recursive.set(
+                "where",
+                exp.Where(
+                    this=exp.and_(where.this.copy(), predicate)
+                    if where else predicate
+                ),
+            )
+            return expression
+    raise SQLFragmentTranslationError(
+        "Could not apply MAXRECURSION: the recursive CTE needs an incrementing depth column."
+    )
+
+
+def _map_temp_table_names(sql: str) -> str:
+    """Map SQL Server #table and ##table references to PostgreSQL temp names."""
+    protected = re.compile(r"('(?:''|[^'])*'|--[^\r\n]*|/\*[\s\S]*?\*/)")
+    pieces = protected.split(sql)
+    for index in range(0, len(pieces), 2):
+        code = pieces[index]
+        code = re.sub(
+            r"\[#{1,2}([^\]]+)\]",
+            lambda match: match.group(1),
+            code,
+        )
+        code = re.sub(r"#{1,2}([A-Za-z_][\w$]*)", r"\1", code)
+        # SQL Server commonly qualifies global temp tables through tempdb.
+        code = re.sub(r"\btempdb\s*\.\s*\.\s*(?=[A-Za-z_])", "", code, flags=re.IGNORECASE)
+        pieces[index] = code
+    return "".join(pieces)
 
 
 def _rewrite_tsql_string_addition(expression, sqlglot, variable_types: dict[str, str]):
@@ -499,7 +648,11 @@ def extract_tsql_data_types(sql: str) -> set[str]:
 
     expressions = sqlglot.parse(sql, read="tsql", error_level=ErrorLevel.IGNORE)
     return {
-        data_type.sql(dialect="tsql")
+        # Do not serialize with the T-SQL dialect here: SQLGlot's T-SQL
+        # generator canonicalizes aliases such as INT -> INTEGER and
+        # DECIMAL -> NUMERIC. Those are target spellings and no longer match
+        # the source_value keys in the mapping database.
+        data_type.sql()
         for expression in expressions
         if expression is not None
         for data_type in expression.find_all(sqlglot.exp.DataType)

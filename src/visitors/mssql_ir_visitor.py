@@ -139,7 +139,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             if clause.ddl_clause():
                 source_sql = self._source_text(clause.ddl_clause())
                 normalized = source_sql.lstrip().upper()
-                if normalized.startswith(("CREATE TABLE #", "DROP TABLE #")):
+                if normalized.startswith(("CREATE TABLE #", "DROP TABLE")):
                     return Statement(
                         statement_type=StatementKind.TEMPORARY_OBJECT,
                         attributes={"source_sql": source_sql},
@@ -372,6 +372,8 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             "having": self._source_text(query.having) if query.having else None,
             "order_by": order_by,
         }
+        if ctx.with_expression():
+            attrs["has_cte"] = True
         if query.from_:
             non_ansi = query.from_.non_ansi_join()
             table_sources = non_ansi.source if non_ansi else query.from_.source

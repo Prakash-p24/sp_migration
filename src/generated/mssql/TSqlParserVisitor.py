@@ -3,7 +3,7 @@ from antlr4 import *
 if "." in __name__:
     from .TSqlParser import TSqlParser
 else:
-    from generated.mssql.TSqlParser import TSqlParser
+    from TSqlParser import TSqlParser
 
 # This class defines a complete generic visitor for a parse tree produced by TSqlParser.
 
@@ -2486,6 +2486,11 @@ class TSqlParserVisitor(ParseTreeVisitor):
 
     # Visit a parse tree produced by TSqlParser#table_source_item.
     def visitTable_source_item(self, ctx:TSqlParser.Table_source_itemContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by TSqlParser#table_sample_clause.
+    def visitTable_sample_clause(self, ctx:TSqlParser.Table_sample_clauseContext):
         return self.visitChildren(ctx)
 
 
