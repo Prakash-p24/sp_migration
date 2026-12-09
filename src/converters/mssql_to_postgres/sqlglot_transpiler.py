@@ -11,6 +11,10 @@ from src.converters.mssql_to_postgres.function_handlers import (
     FunctionHandlerError,
     apply_mssql_function_handler,
 )
+from src.converters.mssql_to_postgres.query_handlers import (
+    QueryHandlerError,
+    apply_mssql_query_handlers,
+)
 
 
 class SQLFragmentTranslationError(ValueError):
@@ -27,6 +31,9 @@ def transpile_tsql_statement_to_postgres(
     function_handlers: dict[str, str] | None = None,
     datatype_mappings: dict[str, str] | None = None,
     function_handler_options: dict[str, dict[str, Any]] | None = None,
+    function_mappings: dict[str, str] | None = None,
+    variable_types: dict[str, str] | None = None,
+    syntax_handlers: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -49,8 +56,17 @@ def transpile_tsql_statement_to_postgres(
         name.strip().upper().removesuffix("()"): value
         for name, value in (function_handlers or {}).items()
     }
+    direct_function_mappings = {
+        name.strip().upper().removesuffix("()"): target
+        for name, target in (function_mappings or {}).items()
+        if name.strip().upper().removesuffix("()") not in handlers
+    }
     sql_with_markers, function_aliases, _ = _map_sql_tokens(
-        sql, variable_names or {}, handlers
+        sql,
+        variable_names or {},
+        {**handlers, **{name: "" for name in direct_function_mappings}},
+        zero_arg_functions=set(direct_function_mappings),
+        map_merge_action=bool(statement_kind and statement_kind.lower() == "merge"),
     )
     try:
         expressions = sqlglot.parse(sql_with_markers, read="tsql")
@@ -63,6 +79,26 @@ def transpile_tsql_statement_to_postgres(
             _mark_recursive_ctes(expression, sqlglot.exp)
             for expression in expressions
             if expression is not None
+        ]
+        expressions = [
+            _normalize_tsql_merge_output(expression, sqlglot.exp)
+            for expression in expressions
+        ]
+        expressions = [
+            apply_mssql_query_handlers(expression, sqlglot, syntax_handlers)
+            for expression in expressions
+        ]
+        expressions = [
+            _quote_postgres_keyword_aliases(expression, sqlglot)
+            for expression in expressions
+        ]
+        expressions = [
+            _rewrite_boolean_name_contexts(expression, sqlglot.exp)
+            for expression in expressions
+        ]
+        expressions = [
+            _rewrite_tsql_string_addition(expression, sqlglot, variable_types or {})
+            for expression in expressions
         ]
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         expressions = [
@@ -90,7 +126,13 @@ def transpile_tsql_statement_to_postgres(
             for item in expressions
             if item is not None
         ]
-        requested_handlers = set(function_aliases.values())
+        expressions = [
+            _apply_direct_function_mappings(
+                expression, function_aliases, direct_function_mappings, sqlglot
+            )
+            for expression in expressions
+        ]
+        requested_handlers = set(function_aliases.values()) & set(handlers)
         missed_handlers = requested_handlers - matched_handlers
         if missed_handlers:
             raise SQLFragmentTranslationError(
@@ -103,6 +145,8 @@ def transpile_tsql_statement_to_postgres(
         ]
     except SQLFragmentTranslationError:
         raise
+    except QueryHandlerError as exc:
+        raise SQLFragmentTranslationError(str(exc)) from exc
     except Exception as exc:
         raise SQLFragmentTranslationError(
             f"SQLGlot could not translate the T-SQL statement: {exc}"
@@ -113,9 +157,75 @@ def transpile_tsql_statement_to_postgres(
             "Expected exactly one embedded SQL statement."
         )
     postgres_sql = statements[0].strip().rstrip(";").rstrip()
-    if statement_kind and statement_kind.lower() in {"insert", "update", "delete", "merge"}:
+    if statement_kind and statement_kind.lower() in {"insert", "update", "delete"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _rewrite_tsql_string_addition(expression, sqlglot, variable_types: dict[str, str]):
+    """Use SQLGlot type annotations to distinguish concatenation from addition."""
+    from sqlglot.optimizer.annotate_types import annotate_types
+
+    exp = sqlglot.exp
+    normalized_types = {
+        name.casefold(): data_type for name, data_type in variable_types.items()
+    }
+
+    # SQLGlot cannot infer procedure-local variable types on its own. Seed those
+    # types from the declarations; annotate_types then propagates them through
+    # casts, COALESCE/ISNULL, CASE, and functions whose return types it knows.
+    for node in expression.walk():
+        if not isinstance(node, (exp.Column, exp.Var)):
+            continue
+        data_type = normalized_types.get(node.name.casefold())
+        if not data_type:
+            continue
+        try:
+            node.type = exp.DataType.build(data_type, dialect="tsql")
+        except Exception:
+            # An unrecognized/user-defined type remains unknown and is not used
+            # to decide whether a plus operator is string concatenation.
+            continue
+
+    try:
+        annotate_types(expression, dialect="tsql", overwrite_types=False)
+    except Exception:
+        # Type annotation is a best-effort semantic aid. If it cannot annotate
+        # this statement, leave its plus operators unchanged and let normal
+        # translation/fallback handling proceed.
+        return expression
+
+    def is_text(node) -> bool:
+        return bool(
+            node is not None
+            and node.type is not None
+            and node.is_type(*exp.DataType.TEXT_TYPES)
+        )
+
+    def visit(node):
+        if not isinstance(node, exp.Expression):
+            return node
+
+        rewritten = node.copy()
+        for key, value in list(rewritten.args.items()):
+            if isinstance(value, exp.Expression):
+                rewritten.set(key, visit(value))
+            elif isinstance(value, list):
+                rewritten.set(
+                    key,
+                    [
+                        visit(item) if isinstance(item, exp.Expression) else item
+                        for item in value
+                    ],
+                )
+
+        if isinstance(rewritten, exp.Add) and is_text(node.this) and is_text(
+            node.expression
+        ):
+            return exp.DPipe(this=rewritten.this, expression=rewritten.expression)
+        return rewritten
+
+    return visit(expression)
 
 
 def _normalize_tsql_top_with_ties(expression, exp):
@@ -178,6 +288,203 @@ def _mark_recursive_ctes(expression, exp):
         if recursive:
             with_clause.set("recursive", True)
     return expression
+
+
+def _normalize_tsql_merge_output(expression, exp):
+    """Map SQL Server OUTPUT aliases to PostgreSQL MERGE RETURNING names."""
+    for merge in expression.find_all(exp.Merge):
+        returning = merge.args.get("returning")
+        if returning is None:
+            continue
+        target = merge.args.get("this")
+        target_alias = getattr(target, "args", {}).get("alias") if target else None
+        target_identifier = getattr(target_alias, "this", None)
+        target_name = getattr(target_identifier, "this", None)
+        if not isinstance(target_name, str) or not target_name:
+            target_name = getattr(target, "name", None)
+        if not isinstance(target_name, str) or not target_name:
+            raise SQLFragmentTranslationError(
+                "Could not identify the MERGE target for SQL Server OUTPUT columns."
+            )
+
+        for column in returning.find_all(exp.Column):
+            qualifier = column.args.get("table")
+            qualifier_name = getattr(qualifier, "this", "")
+            if str(qualifier_name).casefold() == "inserted":
+                column.set("table", exp.Identifier(this=target_name))
+            elif str(qualifier_name).casefold() == "deleted":
+                raise SQLFragmentTranslationError(
+                    "MERGE OUTPUT deleted columns need explicit PostgreSQL OLD-row handling."
+                )
+    return expression
+
+
+def _quote_postgres_keyword_aliases(expression, sqlglot):
+    """Quote keyword table aliases and their qualifiers for PostgreSQL output.
+
+    SQLGlot's Postgres tokenizer keyword map is the dynamic source of words
+    recognized by that dialect. Quoting is limited to table aliases and their
+    column qualifiers, so an unrelated source column with the same name is
+    left alone.
+    """
+    from sqlglot.dialects.postgres import Postgres
+
+    keywords = {word.upper() for word in Postgres.Tokenizer.KEYWORDS}
+    exp = sqlglot.exp
+    aliases: set[str] = set()
+
+    for relation in expression.walk():
+        if not isinstance(relation, (exp.Table, exp.Subquery)):
+            continue
+        table_alias = relation.args.get("alias")
+        identifier = getattr(table_alias, "this", None)
+        name = getattr(identifier, "this", None)
+        if isinstance(name, str) and name.upper() in keywords:
+            aliases.add(name.casefold())
+            identifier.set("quoted", True)
+
+    # Quote references such as DO.TotalOrders alongside the declaration.
+    for column in expression.find_all(exp.Column):
+        qualifier = column.args.get("table")
+        name = getattr(qualifier, "this", None)
+        if isinstance(name, str) and name.casefold() in aliases:
+            qualifier.set("quoted", True)
+
+    return expression
+
+
+def _rewrite_boolean_name_contexts(expression, exp):
+    """Rewrite 0/1 values in contexts belonging to conventionally named booleans."""
+    boolean_name = re.compile(
+        r"^(?:(?:Is|Has|Can|Should)[A-Z]|(?:is|has|can|should)_)"
+    )
+
+    def is_boolean_column(node):
+        while isinstance(node, exp.Paren):
+            node = node.this
+        return isinstance(node, exp.Column) and bool(boolean_name.match(node.name))
+
+    def boolean_literal(node):
+        if isinstance(node, exp.Literal) and not node.is_string:
+            if node.this in {"0", "1"}:
+                return exp.Boolean(this=node.this == "1")
+        return None
+
+    def boolean_value(node):
+        if node is None:
+            return None
+        replacement = boolean_literal(node)
+        if replacement is not None:
+            return replacement
+        rewritten = node.copy()
+        if isinstance(rewritten, exp.Alias):
+            rewritten.set("this", boolean_value(rewritten.this))
+        elif isinstance(rewritten, exp.Case):
+            for branch in rewritten.args.get("ifs") or []:
+                branch.set("true", boolean_value(branch.args.get("true")))
+            if rewritten.args.get("default") is not None:
+                rewritten.set("default", boolean_value(rewritten.args["default"]))
+        elif isinstance(rewritten, exp.Coalesce):
+            args = [rewritten.this, *(rewritten.expressions or [])]
+            if any(is_boolean_column(arg) for arg in args):
+                rewritten.set("this", boolean_value(args[0]))
+                rewritten.set("expressions", [boolean_value(arg) for arg in args[1:]])
+        elif isinstance(rewritten, exp.Nullif) and is_boolean_column(rewritten.this):
+            rewritten.set("expression", boolean_value(rewritten.expression))
+        return rewritten
+
+    for node in list(expression.walk()):
+        if isinstance(node, (exp.EQ, exp.NEQ)):
+            boolean_side = (
+                node.this
+                if is_boolean_column(node.this)
+                else node.expression
+                if is_boolean_column(node.expression)
+                else None
+            )
+            if boolean_side is not None:
+                other = "expression" if boolean_side is node.this else "this"
+                node.set(other, boolean_value(node.args[other]))
+        elif (
+            isinstance(node, exp.In)
+            and is_boolean_column(node.this)
+            and not node.args.get("query")
+        ):
+            node.set(
+                "expressions",
+                [boolean_value(value) for value in node.expressions or []],
+            )
+        elif isinstance(node, exp.Coalesce):
+            args = [node.this, *(node.expressions or [])]
+            if any(is_boolean_column(arg) for arg in args):
+                node.set("this", boolean_value(args[0]))
+                node.set("expressions", [boolean_value(arg) for arg in args[1:]])
+        elif isinstance(node, exp.Nullif) and is_boolean_column(node.this):
+            node.set("expression", boolean_value(node.expression))
+        elif isinstance(node, exp.Case) and is_boolean_column(node.this):
+            for branch in node.args.get("ifs") or []:
+                branch.set("this", boolean_value(branch.this))
+
+    def coerce_targets(columns, values):
+        paired = [
+            boolean_value(value)
+            if boolean_name.match(getattr(column, "name", ""))
+            else value
+            for column, value in zip(columns, values)
+        ]
+        return paired + values[len(paired):]
+
+    for insert in expression.find_all(exp.Insert):
+        target = insert.this
+        columns = (
+            list(target.expressions or [])
+            if isinstance(target, exp.Schema)
+            else list(insert.args.get("columns") or [])
+        )
+        if not columns:
+            continue
+        source = insert.args.get("expression")
+        if isinstance(source, exp.Values):
+            rows = []
+            for row in source.expressions:
+                values = row.expressions if isinstance(row, exp.Tuple) else [row]
+                converted = coerce_targets(columns, values)
+                if isinstance(row, exp.Tuple):
+                    row.set("expressions", converted)
+                else:
+                    row = converted[0]
+                rows.append(row)
+            source.set("expressions", rows)
+        elif isinstance(source, exp.Select):
+            source.set("expressions", coerce_targets(columns, list(source.expressions)))
+
+    return expression
+
+
+def _apply_direct_function_mappings(expression, aliases, mappings, sqlglot):
+    """Apply configured expression targets to zero-argument function calls."""
+    exp = sqlglot.exp
+
+    def replace(node):
+        if not isinstance(node, exp.Anonymous):
+            return node
+        source_name = aliases.get(str(node.this).upper())
+        target = mappings.get(source_name)
+        if target is None or node.expressions:
+            return node
+        try:
+            replacement = sqlglot.parse_one(target, read="postgres")
+        except Exception as exc:
+            raise SQLFragmentTranslationError(
+                f"Invalid PostgreSQL expression mapping for {source_name}(): {exc}"
+            ) from exc
+        if replacement is None:
+            raise SQLFragmentTranslationError(
+                f"Empty PostgreSQL expression mapping for {source_name}()."
+            )
+        return replacement
+
+    return expression.transform(replace)
 
 
 def extract_tsql_data_types(sql: str) -> set[str]:
@@ -262,12 +569,18 @@ def _map_sql_tokens(
     variable_names: dict[str, str] | None,
     function_handlers: dict[str, str],
     operator_mappings: dict[str, str] | None = None,
+    zero_arg_functions: set[str] | None = None,
+    map_merge_action: bool = False,
 ) -> tuple[str, dict[str, str], list[dict[str, str]]]:
     """Map declared variables, operators, and function calls outside literals."""
     names = {
         name.strip().upper().removesuffix("()")
         for name in function_handlers
         if name.strip()
+    }
+    zero_arg_names = {
+        name.strip().upper().removesuffix("()")
+        for name in (zero_arg_functions or set())
     }
     variables = (
         {
@@ -300,6 +613,13 @@ def _map_sql_tokens(
             continue
 
         char = sql[index]
+        if map_merge_action and char == "$":
+            action_match = re.match(r"\$action\b", sql[index:], re.IGNORECASE)
+            if action_match:
+                output.append("merge_action()")
+                index += action_match.end()
+                continue
+
         if char in {'[', '"'}:
             end = _quoted_end(sql, index, "]" if char == "[" else char)
             source_name = sql[index + 1:end - 1]
@@ -307,7 +627,15 @@ def _map_sql_tokens(
                 source_name = source_name.replace("]]", "]")
             source_name = source_name.upper()
             next_index = _next_call_paren(sql, end)
-            if source_name in names and next_index < len(sql) and sql[next_index] == "(":
+            if (
+                source_name in names
+                and next_index < len(sql)
+                and sql[next_index] == "("
+                and (
+                    source_name not in zero_arg_names
+                    or _is_zero_arg_call(sql, next_index)
+                )
+            ):
                 marker = f"{marker_prefix}{len(aliases)}"
                 aliases[marker.upper()] = source_name
                 output.append(marker)
@@ -364,7 +692,15 @@ def _map_sql_tokens(
         if match:
             source_name = match.group(0).upper()
             next_index = _next_call_paren(sql, match.end())
-            if source_name in names and next_index < len(sql) and sql[next_index] == "(":
+            if (
+                source_name in names
+                and next_index < len(sql)
+                and sql[next_index] == "("
+                and (
+                    source_name not in zero_arg_names
+                    or _is_zero_arg_call(sql, next_index)
+                )
+            ):
                 marker = f"{marker_prefix}{len(aliases)}"
                 aliases[marker.upper()] = source_name
                 output.append(marker)
@@ -377,6 +713,14 @@ def _map_sql_tokens(
         index += 1
 
     return "".join(output), aliases, applied_operators
+
+
+def _is_zero_arg_call(sql: str, open_paren: int) -> bool:
+    """Return whether a function's opening parenthesis is followed by `)` only."""
+    index = open_paren + 1
+    while index < len(sql) and sql[index].isspace():
+        index += 1
+    return index < len(sql) and sql[index] == ")"
 
 
 def _operator_patterns(

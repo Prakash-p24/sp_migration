@@ -10,7 +10,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from dotenv import load_dotenv
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -101,7 +101,7 @@ CATEGORIES = [
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 466
+# Total Unique Rules: 464
 # =========================================================
 
 MAPPINGS = [
@@ -128,6 +128,8 @@ MAPPINGS = [
     ('DATA_TYPE', 'SQL_VARIANT', 'TEXT', 'EXACT', 'sql_variant_handler', 80, {'note': 'Fallback conversion; verify data type semantics'}),
     ('FUNCTION', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
+    ('FUNCTION', 'TODATETIMEOFFSET()', 'timestamp AT TIME ZONE offset', 'PATTERN', 'todatetimeoffset_handler', 90, {}),
     ('FUNCTION', 'ISNULL()', 'COALESCE()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
     ('FUNCTION', 'NEWID()', 'gen_random_uuid()', 'EXACT', None, 100, {}),
@@ -343,7 +345,6 @@ MAPPINGS = [
         },
     }),
     ('SYNTAX', 'OFFSET FETCH', 'OFFSET LIMIT', 'PATTERN', 'pagination_handler', 100, {}),
-    ('SYNTAX', 'MERGE', 'INSERT ON CONFLICT / conditional DML', 'PATTERN', 'merge_handler', 90, {}),
     ('SYNTAX', 'EXEC', 'CALL / dynamic SQL', 'PATTERN', 'exec_handler', 90, {}),
     ('SYNTAX', 'EXEC sp_executesql', 'dynamic SQL', 'PATTERN', 'sp_executesql_handler', 90, {}),
     ('SYNTAX', 'PIVOT', 'conditional aggregation', 'PATTERN', 'pivot_handler', 90, {}),
@@ -612,7 +613,6 @@ MAPPINGS = [
     ('DATE_TIME', 'SYSDATETIME()', 'CURRENT_TIMESTAMP', 'CONTEXT', 'sysdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Review precision and local-time semantics.'}),
     ('DATE_TIME', 'SYSUTCDATETIME()', "CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", 'CONTEXT', 'sysutcdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Use appropriate timestamptz semantics; expression type and session timezone matter.'}),
     ('DATE_TIME', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', 'getdate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('DATE_TIME', 'GETUTCDATE()', "CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", 'CONTEXT', 'getutcdate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATEADD', 'date/time arithmetic', 'CONTEXT', 'dateadd_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Rewrite datepart/value/date arguments; PostgreSQL intervals and dynamic dateparts need structural handling.'}),
     ('DATE_TIME', 'DATEDIFF', 'date/time subtraction or date_part', 'CONTEXT', 'datediff_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server counts datepart boundaries; naive timestamp subtraction may not match.'}),
     ('DATE_TIME', 'DATEPART', 'EXTRACT', 'CONTEXT', 'datepart_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -709,11 +709,8 @@ MAPPINGS = [
     ('REPLICATION', 'SQL Server replication', 'PostgreSQL replication architecture / migration tooling', 'CONTEXT', 'replication_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('CROSS_DATABASE', 'OPENQUERY', 'FDW / dblink / ETL rewrite', 'CONTEXT', 'openquery_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('CROSS_DATABASE', 'OPENROWSET', 'foreign table / external ETL / import rewrite', 'CONTEXT', 'openrowset_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('SPECIAL', 'PIVOT', 'conditional aggregation / tablefunc', 'CONTEXT', 'pivot_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('SPECIAL', 'UNPIVOT', 'VALUES / UNION ALL / unnest rewrite', 'CONTEXT', 'unpivot_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('SPECIAL', 'CROSS APPLY', 'CROSS JOIN LATERAL', 'CONTEXT', 'cross_apply_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('SPECIAL', 'OUTER APPLY', 'LEFT JOIN LATERAL', 'CONTEXT', 'outer_apply_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('SPECIAL', 'MERGE', 'INSERT/UPDATE/DELETE rewrite or PostgreSQL MERGE', 'CONTEXT', 'merge_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Check target PostgreSQL version, matched/unmatched logic, concurrency, and output behavior.'}),
     ('SPECIAL', 'WITH ENCRYPTION', 'unsupported; external protection / access controls', 'CONTEXT', 'procedure_encryption_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('COLLATION', 'COLLATE Latin1_General_CI_AS', 'COLLATE "default" / icu collation', 'PATTERN', 'collation_handler', 80, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL default collation is database or column-level; case-insensitive collations require ICU collations, citext, or LOWER().'}),
     ('COLLATION', 'DATABASE_DEFAULT', 'COLLATE "default"', 'PATTERN', 'collation_handler', 90, {'level': 4, 'auto_convert': True, 'requires_review': False, 'semantic_difference': 'Explicit collation override resolving to database default collation.'}),
@@ -858,6 +855,22 @@ def seed_mappings(
 
     result = session.execute(stmt)
     affected_rows = result.all()
+
+    # Older seed revisions also stored PIVOT/UNPIVOT as advisory SPECIAL rules.
+    # The active SYNTAX rules now dispatch real AST handlers, so deactivate
+    # those redundant entries for databases that were seeded before this cleanup.
+    special_category_id = category_map.get("SPECIAL")
+    if special_category_id is not None:
+        session.execute(
+            update(ConversionMapping)
+            .where(
+                ConversionMapping.source_dialect_id == source_dialect_id,
+                ConversionMapping.target_dialect_id == target_dialect_id,
+                ConversionMapping.category_id == special_category_id,
+                ConversionMapping.source_value.in_(("PIVOT", "UNPIVOT")),
+            )
+            .values(is_active=False, updated_at=func.now())
+        )
     return len(affected_rows)
 
 

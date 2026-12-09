@@ -148,7 +148,9 @@ class PostgreSQLFormatter(BaseOutputFormatter):
         for placeholder, original in replacements:
             formatted = formatted.replace(placeholder, original)
         formatted_expression = sqlglot.parse_one(formatted, read="postgres")
-        if original_expression != formatted_expression:
+        original_canonical = original_expression.sql(dialect="postgres")
+        formatted_canonical = formatted_expression.sql(dialect="postgres")
+        if original_canonical != formatted_canonical:
             raise OutputFormattingError(
                 "Formatting changed the parsed PostgreSQL statement; "
                 "the original statement must be retained."

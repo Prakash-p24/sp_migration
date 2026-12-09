@@ -3,6 +3,7 @@
 import re
 from collections.abc import Iterable
 
+from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
 from src.converters.mssql_to_postgres.statement_converter import build_variable_name_map
 from src.generators.base_generator import BaseGenerator
 from src.ir.enums import SelectIntent, StatementKind
@@ -29,6 +30,11 @@ class PostgreSQLGenerator(BaseGenerator):
             raise PostgreSQLGenerationError("The input IR is not targeted at PostgreSQL.")
         self._syntax_rules = (
             node.metadata.get("conversion_mappings", {}).get("available", {}).get("syntax_rules", {})
+        )
+        self._datatype_converter = MSSQLDataTypeConverter(
+            node.metadata.get("conversion_mappings", {})
+            .get("available", {})
+            .get("data_types", {})
         )
         conversion_warnings = node.metadata.get("warnings", [])
         blocking_warnings = [
@@ -66,7 +72,7 @@ class PostgreSQLGenerator(BaseGenerator):
                     mode="INOUT",
                     metadata={
                         "generated_by": "postgres_generator",
-                        "reason": "return a source SELECT result set",
+                        "reason": "return a source SQL result set",
                     },
                 )
             )
@@ -80,6 +86,9 @@ class PostgreSQLGenerator(BaseGenerator):
             and item.metadata.get("declaration_kind") == "TABLE_VARIABLE"
         ]
         self._result_cursors = iter(result_cursors)
+        # A result cursor remains open after CALL so the caller can fetch it.
+        # Temporary tables used by that query must live until transaction end.
+        self._has_opened_result_cursor = False
 
         parameters = [self._render_parameter(item) for item in node.parameters]
         signature = ",\n    ".join(parameters)
@@ -246,7 +255,26 @@ class PostgreSQLGenerator(BaseGenerator):
             sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.MERGE:
-            sql = self._render_dml(statement, lambda: self._render_merge_from_ir(attrs))
+            postgres_sql = statement.metadata.get("postgres_sql")
+            if postgres_sql and re.search(r"\bRETURNING\b", postgres_sql, re.IGNORECASE):
+                try:
+                    cursor_name = next(self._result_cursors)
+                except StopIteration as exc:
+                    raise PostgreSQLGenerationError(
+                        "No result cursor was allocated for MERGE OUTPUT."
+                    ) from exc
+                sql = (
+                    f"OPEN {self._quote(cursor_name)} FOR\n"
+                    "    WITH merge_result AS (\n"
+                    f"        {postgres_sql}\n"
+                    "    )\n"
+                    "    SELECT * FROM merge_result"
+                )
+                self._has_opened_result_cursor = True
+            else:
+                sql = self._render_dml(
+                    statement, lambda: self._render_merge_from_ir(attrs)
+                )
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.IF:
             condition = attrs.get("condition")
@@ -314,7 +342,8 @@ class PostgreSQLGenerator(BaseGenerator):
         if kind in {StatementKind.BREAK, StatementKind.CONTINUE}:
             return [pad + ("EXIT;" if kind == StatementKind.BREAK else "CONTINUE;")]
         if kind == StatementKind.TEMPORARY_OBJECT:
-            return [pad + self._render_temp_object(str(attrs.get("source_sql", ""))) + ";"]
+            rendered = self._render_temp_object(str(attrs.get("source_sql", "")))
+            return [pad + rendered + ";"] if rendered else []
         if kind in {StatementKind.CURSOR, StatementKind.DYNAMIC_SQL, StatementKind.GOTO, StatementKind.OTHER, StatementKind.HANDLER}:
             raise PostgreSQLGenerationError(
                 f"PostgreSQL rendering for {kind.value} has not been implemented."
@@ -354,6 +383,7 @@ class PostgreSQLGenerator(BaseGenerator):
             except StopIteration as exc:
                 raise PostgreSQLGenerationError("No result cursor was allocated for SELECT.") from exc
             sql = f"OPEN {self._quote(cursor_name)} FOR\n    {sql}"
+            self._has_opened_result_cursor = True
         return sql
 
     def _render_select_from_ir(self, statement: Statement, intent: str | None) -> str:
@@ -435,7 +465,8 @@ class PostgreSQLGenerator(BaseGenerator):
             else:
                 target = self._render_table(into_target)
                 prefix = "CREATE TABLE"
-            sql = f"{prefix} {target} AS\n{sql}"
+            commit_clause = " ON COMMIT DROP" if into_target.startswith("#") else ""
+            sql = f"{prefix} {target}{commit_clause} AS\n{sql}"
         return sql
 
     @staticmethod
@@ -518,9 +549,16 @@ class PostgreSQLGenerator(BaseGenerator):
         )
         result = []
         for index, statement in enumerate(self._walk_statements(node.body), start=1):
-            if statement.statement_type == StatementKind.SELECT and (
+            is_result_select = statement.statement_type == StatementKind.SELECT and (
                 statement.intent or statement.attributes.get("intent")
-            ) == SelectIntent.RESULT_SET.value:
+            ) == SelectIntent.RESULT_SET.value
+            merge_sql = statement.metadata.get("postgres_sql")
+            is_merge_output = (
+                statement.statement_type == StatementKind.MERGE
+                and isinstance(merge_sql, str)
+                and re.search(r"\bRETURNING\b", merge_sql, re.IGNORECASE)
+            )
+            if is_result_select or is_merge_output:
                 name = f"p_migration_result_{index}"
                 while name.lower() in used:
                     name += "_"
@@ -604,11 +642,38 @@ class PostgreSQLGenerator(BaseGenerator):
 
     def _render_temp_object(self, source_sql: str) -> str:
         sql = self._fragment(source_sql)
+        create_temp = re.match(r"\s*CREATE\s+TABLE\s+#", sql, re.IGNORECASE)
+        drop_temp = re.match(r"\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#", sql, re.IGNORECASE)
+        if drop_temp and self._has_opened_result_cursor:
+            # The open refcursor may still be reading this relation after the
+            # procedure returns. ON COMMIT DROP below performs the cleanup
+            # after the caller fetches and closes the cursor.
+            return ""
+        if create_temp:
+            sql = self._map_temp_table_types(sql)
         sql = re.sub(r"\bCREATE\s+TABLE\s+#", "CREATE TEMP TABLE ", sql, flags=re.IGNORECASE)
         sql = re.sub(r"\bDROP\s+TABLE\s+#", "DROP TABLE IF EXISTS ", sql, flags=re.IGNORECASE)
+        if create_temp and not re.search(r"\bON\s+COMMIT\b", sql, re.IGNORECASE):
+            sql = sql.rstrip().rstrip(";") + " ON COMMIT DROP"
         if sql == source_sql:
             raise PostgreSQLGenerationError(f"Cannot translate temporary object statement: {source_sql}")
         return sql.rstrip(";")
+
+    def _map_temp_table_types(self, sql: str) -> str:
+        """Apply seeded SQL Server type mappings in raw #temp table DDL."""
+        pieces = re.split(r"('(?:''|[^'])*')", sql)
+        type_pattern = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)(\s*\([^()]*\))?")
+        for index in range(0, len(pieces), 2):
+            def replace_type(match):
+                source_type = match.group(1).strip()
+                arguments = match.group(2) or ""
+                mapped, found = self._datatype_converter.convert_with_status(
+                    source_type + arguments
+                )
+                return mapped if found else match.group(0)
+
+            pieces[index] = type_pattern.sub(replace_type, pieces[index])
+        return "".join(pieces)
 
     def _fragment(self, sql: str) -> str:
         """Map bracketed identifiers and declared MSSQL variables in fragments."""

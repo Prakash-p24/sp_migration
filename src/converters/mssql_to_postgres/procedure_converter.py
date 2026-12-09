@@ -9,6 +9,7 @@ from src.converters.mssql_to_postgres.function_handlers import REGISTERED_HANDLE
 from src.converters.mssql_to_postgres.statement_converter import (
     MSSQLStatementConverter,
     build_variable_name_map,
+    build_variable_type_map,
 )
 from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
 from src.database.metadata_reader import load_procedure_mappings
@@ -27,6 +28,7 @@ class MSSQLProcedureConverter:
         source_dialect = node.header.source_dialect or "mssql"
         target_dialect = node.header.target_dialect or "postgres"
         syntax_constructs = {"TOP"} if self._contains_top(node.body) else set()
+        syntax_constructs.update(self._collect_query_handler_rules(node.body))
         syntax_constructs.update(self._collect_set_option_rules(node.body))
         source_functions = {
             item.get("name", "")
@@ -58,9 +60,10 @@ class MSSQLProcedureConverter:
 
         converted = deepcopy(node)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
+        variable_names = build_variable_name_map(converted.parameters, converted.declarations)
         statement_converter = MSSQLStatementConverter(
             datatype_mappings,
-            build_variable_name_map(converted.parameters, converted.declarations),
+            variable_names,
             syntax_mappings,
             function_mappings,
             function_handlers,
@@ -71,6 +74,9 @@ class MSSQLProcedureConverter:
                 loaded_mappings.compound_assignment_mappings
             ),
             syntax_metadata=syntax_metadata,
+            variable_types=build_variable_type_map(
+                converted.parameters, converted.declarations, variable_names
+            ),
         )
         warnings: list[dict[str, str]] = []
         warned_functions: set[str] = set()
@@ -330,6 +336,7 @@ class MSSQLProcedureConverter:
                     StatementKind.UPDATE,
                     StatementKind.DELETE,
                     StatementKind.MERGE,
+                    StatementKind.TEMPORARY_OBJECT,
                 } and source_sql:
                     found.update(extract_tsql_data_types(source_sql))
             if isinstance(item, dict):
@@ -363,6 +370,30 @@ class MSSQLProcedureConverter:
                 for field_ in fields(value)
             )
         return False
+
+    @classmethod
+    def _collect_query_handler_rules(cls, statements: list[Statement]) -> set[str]:
+        """Load syntax-handler mappings for relational AST constructs in a procedure."""
+        requested: set[str] = set()
+        construct_pattern = re.compile(r"\b(PIVOT|UNPIVOT)\b", re.IGNORECASE)
+
+        def visit(items):
+            for statement in items:
+                source_sql = (
+                    statement.attributes.get("source_sql")
+                    or statement.original_sql
+                    or ""
+                )
+                requested.update(
+                    match.group(1).upper()
+                    for match in construct_pattern.finditer(source_sql)
+                )
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return requested
 
     @classmethod
     def _collect_set_option_rules(cls, statements: list[Statement]) -> set[str]:

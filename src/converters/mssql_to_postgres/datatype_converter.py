@@ -51,5 +51,12 @@ class MSSQLDataTypeConverter:
                 if target_base in {"VARCHAR", "CHARACTER VARYING"}:
                     return "TEXT", True
                 return target_name, True
+            if target_base in {"TIME", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"}:
+                precision = arguments.strip()
+                if precision.isdigit():
+                    precision = str(min(int(precision), 6))
+                if target_base == "TIMESTAMP WITH TIME ZONE":
+                    return f"TIMESTAMP({precision}) WITH TIME ZONE", True
+                return f"{target_name}({precision})", True
             return f"{target_name}({arguments})", True
         return target_name, True
