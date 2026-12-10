@@ -9,6 +9,7 @@ from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
     find_mapped_function_calls,
     rewrite_tsql_operators,
+    transpile_tsql_expression_to_postgres,
     transpile_tsql_statement_to_postgres,
 )
 from src.ir.enums import SelectIntent, StatementKind
@@ -72,17 +73,17 @@ class MSSQLStatementConverter:
         compound_assignment_mappings: dict[str, str] | None = None,
         syntax_metadata: dict[str, dict[str, Any]] | None = None,
         variable_types: dict[str, str] | None = None,
+        json_document_variables: dict[str, str] | None = None,
     ):
-        self.expression_converter = MSSQLExpressionConverter(
-            datatype_mappings,
-            function_mappings,
-            operator_mappings,
-        )
         self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
         self.variable_types = {
             name.casefold(): data_type
             for name, data_type in (variable_types or {}).items()
+        }
+        self.json_document_variables = {
+            name.casefold(): cache_name
+            for name, cache_name in (json_document_variables or {}).items()
         }
         self.function_mappings = {
             key.strip().upper().removesuffix("()"): value
@@ -125,6 +126,26 @@ class MSSQLStatementConverter:
             for key, metadata in self.syntax_metadata.items()
             if isinstance(metadata.get("handler_options"), dict)
         }
+        self.expression_converter = MSSQLExpressionConverter(
+            datatype_mappings,
+            function_mappings,
+            operator_mappings,
+            function_handlers=self.function_handlers,
+            expression_translator=self._translate_expression_with_handlers,
+        )
+
+    def _translate_expression_with_handlers(self, expression: str) -> str:
+        """Run handler-bearing procedural expressions through SQLGlot."""
+        return transpile_tsql_expression_to_postgres(
+            self._map_operator_text(expression),
+            variable_names=self.variable_names,
+            function_handlers=self.function_handlers,
+            datatype_mappings=self.datatype_mappings,
+            function_handler_options=self.function_handler_options,
+            function_mappings=self.function_mappings,
+            variable_types=self.variable_types,
+            json_document_variables=self.json_document_variables,
+        )
 
     def convert(self, node: Statement) -> Statement:
         """Translate supported SQL fragments and convert nested IR expressions."""
@@ -132,7 +153,9 @@ class MSSQLStatementConverter:
         if isinstance(converted, UnsupportedStatement):
             converted.attributes = deepcopy(node.attributes)
             source_sql = node.original_sql or node.attributes.get("source_sql")
-            if source_sql:
+            if self._map_throw_statement(node, converted):
+                pass
+            elif source_sql:
                 try:
                     postgres_sql = transpile_tsql_statement_to_postgres(
                         self._map_operator_text(source_sql),
@@ -144,6 +167,7 @@ class MSSQLStatementConverter:
                         function_handler_options=self.function_handler_options,
                         syntax_handlers=self.syntax_handlers,
                         syntax_handler_options=self.syntax_handler_options,
+                        json_document_variables=self.json_document_variables,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -172,12 +196,19 @@ class MSSQLStatementConverter:
                     converted.attributes = deepcopy(node.attributes)
                     translated = True
                 else:
-                    mapped_set_option = self._map_set_option(node, converted)
-                    if mapped_set_option:
+                    mapped_assignment = self._map_variable_assignment(
+                        node, converted
+                    )
+                    if mapped_assignment:
                         converted.attributes = deepcopy(node.attributes)
                         translated = True
                     else:
-                        translated = self._translate_embedded_sql(node, converted)
+                        mapped_set_option = self._map_set_option(node, converted)
+                        if mapped_set_option:
+                            converted.attributes = deepcopy(node.attributes)
+                            translated = True
+                        else:
+                            translated = self._translate_embedded_sql(node, converted)
                 if translated:
                     # SQLGlot's complete statement is authoritative on this path.
                     # Keep source attributes for IR structure/intention, but don't
@@ -193,6 +224,72 @@ class MSSQLStatementConverter:
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
+
+    def _map_throw_statement(
+        self, source: Statement, converted: Statement
+    ) -> bool:
+        """Translate SQL Server THROW using its database mapping metadata."""
+        if getattr(source, "parser_rule", None) != "Throw_statementContext":
+            return False
+
+        rule = self.syntax_metadata.get("THROW", {})
+        options = rule.get("handler_options", {})
+        handler_name = rule.get("handler_name")
+        if (
+            not isinstance(handler_name, str)
+            or handler_name.casefold() != "throw_handler"
+            or self.syntax_mappings.get("THROW")
+            != "RAISE EXCEPTION USING MESSAGE / RAISE"
+            or not isinstance(options, dict)
+            or options.get("new_error_target") != "RAISE EXCEPTION USING MESSAGE"
+            or options.get("rethrow_target") != "RAISE"
+            or options.get("message_only") is not True
+        ):
+            return False
+
+        if source.attributes.get("throw_is_rethrow"):
+            postgres_sql = "RAISE"
+        else:
+            message = source.attributes.get("throw_message")
+            if not isinstance(message, str) or not message.strip():
+                return False
+            try:
+                translated_query = transpile_tsql_statement_to_postgres(
+                    f"SELECT {message}",
+                    "select",
+                    variable_names=self.variable_names,
+                    function_mappings=self.function_mappings,
+                    variable_types=self.variable_types,
+                    function_handlers=self.function_handlers,
+                    datatype_mappings=self.datatype_mappings,
+                    function_handler_options=self.function_handler_options,
+                    json_document_variables=self.json_document_variables,
+                )
+            except SQLFragmentTranslationError as exc:
+                converted.metadata = {
+                    **converted.metadata,
+                    "conversion_status": "unsupported",
+                    "sqlglot_fallback_reason": str(exc),
+                }
+                return True
+
+            match = re.fullmatch(
+                r"\s*SELECT\s+(.+?)\s*;?\s*",
+                translated_query,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if match is None:
+                return False
+            postgres_sql = (
+                f"{options['new_error_target']} = {match.group(1).strip()}"
+            )
+
+        converted.metadata = {
+            **converted.metadata,
+            "conversion_status": "mapped_by_database_handler",
+            "postgres_sql": postgres_sql,
+        }
+        return True
 
     def _map_output_statement(self, source: Statement, converted: Statement) -> bool:
         if source.statement_type != StatementKind.OUTPUT:
@@ -219,6 +316,7 @@ class MSSQLStatementConverter:
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
+                json_document_variables=self.json_document_variables,
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {
@@ -296,6 +394,7 @@ class MSSQLStatementConverter:
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
+                json_document_variables=self.json_document_variables,
             )
         except SQLFragmentTranslationError as exc:
             raise ValueError(
@@ -322,6 +421,46 @@ class MSSQLStatementConverter:
         }
         if applied_mapping not in self.applied_operator_mappings:
             self.applied_operator_mappings.append(applied_mapping)
+        return True
+
+    def _map_variable_assignment(
+        self, source: Statement, converted: Statement
+    ) -> bool:
+        """Translate a simple SET assignment's RHS as an expression, not a statement."""
+        if source.statement_type != StatementKind.ASSIGNMENT:
+            return False
+
+        if isinstance(source.attributes.get("json_subquery"), Statement):
+            # The generator has a dedicated renderer for SET ... = (SELECT ... FOR JSON).
+            return True
+
+        source_sql = source.attributes.get("source_sql") or source.original_sql or ""
+        match = re.fullmatch(
+            r"\s*SET\s+@?(?P<variable>[A-Za-z_][\w$]*)\s*=\s*"
+            r"(?P<value>.+?)\s*;?\s*",
+            source_sql,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if match is None:
+            return False
+
+        source_variable = match.group("variable")
+        target_variable = self.variable_names.get(source_variable.casefold())
+        if target_variable is None and source_variable.casefold() in {
+            name.casefold() for name in self.variable_names.values()
+        }:
+            target_variable = source_variable
+        if target_variable is None:
+            raise ValueError(
+                f"MSSQL variable @{source_variable} is not declared as a procedure "
+                "parameter or local variable in the IR."
+            )
+
+        value = self.expression_converter.convert(match.group("value"))
+        converted.metadata = {
+            **converted.metadata,
+            "postgres_sql": f"{target_variable} := {value}",
+        }
         return True
 
     def _map_set_option(self, source: Statement, converted: Statement) -> bool:
@@ -422,6 +561,16 @@ class MSSQLStatementConverter:
         } or not source.original_sql:
             return False
 
+        if (
+            statement_kind == StatementKind.INSERT
+            and isinstance(source.attributes.get("source_query"), Statement)
+        ):
+            return False
+        if statement_kind == StatementKind.SELECT and self._has_openjson_source(
+            source.attributes
+        ):
+            return False
+
         intent = source.intent or source.attributes.get("intent")
         if (
             statement_kind == StatementKind.SELECT
@@ -444,6 +593,7 @@ class MSSQLStatementConverter:
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
+                json_document_variables=self.json_document_variables,
                 syntax_handlers=self.syntax_handlers,
                 syntax_handler_options=self.syntax_handler_options,
                 remove_select_into=(
@@ -467,6 +617,20 @@ class MSSQLStatementConverter:
             "postgres_sql": postgres_sql,
         }
         return True
+
+    @staticmethod
+    def _has_openjson_source(attributes: dict) -> bool:
+        tables = [attributes.get("from")]
+        tables.extend(
+            join.get("table")
+            for join in attributes.get("joins", [])
+            if isinstance(join, dict)
+        )
+        return any(
+            isinstance(table, dict)
+            and str(table.get("kind", "")).upper() == "OPENJSON"
+            for table in tables
+        )
 
     def _map_operator_text(self, sql: str) -> str:
         sql_mappings = self.operator_mappings

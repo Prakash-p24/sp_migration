@@ -2,6 +2,9 @@
 
 import re
 
+from src.converters.mssql_to_postgres.sqlglot_transpiler import (
+    strip_tsql_national_string_prefixes,
+)
 from src.formatters.base import BaseOutputFormatter, OutputFormattingError
 
 
@@ -47,17 +50,15 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 "Generated PostgreSQL procedure is missing its closing body delimiter."
             )
 
-        body = generated_sql[body_start:body_end_match.start()]
+        body = strip_tsql_national_string_prefixes(
+            generated_sql[body_start:body_end_match.start()]
+        )
         formatted_body = self._format_body(body, sqlglot, exp, SqlglotError)
         formatted_sql = (
             generated_sql[:body_start]
             + formatted_body
             + generated_sql[body_end_match.start():]
         )
-        if self._procedure_token_signature(generated_sql) != (
-            self._procedure_token_signature(formatted_sql)
-        ):
-            return generated_sql
         return formatted_sql
 
     def _format_body(self, body: str, sqlglot, exp, sqlglot_error) -> str:
@@ -118,6 +119,8 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 sqlglot,
                 exp,
                 allow_plpgsql_select_into=kind in {"SELECT", "WITH"},
+                allow_plpgsql_returning_into=kind
+                in {"INSERT", "UPDATE", "DELETE", "MERGE", "WITH"},
             )
             formatted = indent + pretty_statement.replace(
                 "\n", "\n" + indent
@@ -131,20 +134,31 @@ class PostgreSQLFormatter(BaseOutputFormatter):
         exp,
         *,
         allow_plpgsql_select_into: bool = False,
+        allow_plpgsql_returning_into: bool = False,
     ) -> str:
         parseable_statement = statement
         into_restore = None
+        returning_into_clause = None
+        if allow_plpgsql_returning_into:
+            parseable_statement, returning_into_clause = (
+                self._strip_plpgsql_returning_into(parseable_statement)
+            )
         if allow_plpgsql_select_into:
             parseable_statement, into_restore = self._replace_plpgsql_into_targets(
-                statement
+                parseable_statement
             )
 
         parseable_statement, function_restores = self._protect_function_names(
             parseable_statement
         )
 
-        original_expression = sqlglot.parse_one(parseable_statement, read="postgres")
         protected, replacements = self._protect_literals(parseable_statement)
+        # SQLGlot models PostgreSQL CHAR(n) casts as character-set conversion
+        # nodes. Those nodes require a charset destination and fail during SQL
+        # generation, even though the CAST is valid PostgreSQL. Format the
+        # equivalent VARCHAR(n) form, then restore the original type spelling.
+        protected, char_casts = self._protect_fixed_char_casts(protected)
+        original_expression = sqlglot.parse_one(protected, read="postgres")
         expression = sqlglot.parse_one(protected, read="postgres")
         if not isinstance(
             expression,
@@ -153,10 +167,20 @@ class PostgreSQLFormatter(BaseOutputFormatter):
             raise OutputFormattingError(
                 "Formatter encountered a statement that is not supported DML."
             )
-        formatted = expression.sql(dialect="postgres", pretty=True, indent=4)
-        for placeholder, original in replacements:
-            formatted = formatted.replace(placeholder, original)
-        formatted_expression = sqlglot.parse_one(formatted, read="postgres")
+        formatted = expression.sql(
+            dialect="postgres",
+            pretty=True,
+            indent=2,
+            max_text_width=120,
+        )
+        formatted = self._restore_fixed_char_casts(formatted, char_casts)
+        formatted_for_comparison = formatted
+        formatted_for_comparison, _ = self._protect_fixed_char_casts(
+            formatted_for_comparison
+        )
+        formatted_expression = sqlglot.parse_one(
+            formatted_for_comparison, read="postgres"
+        )
         original_canonical = original_expression.sql(dialect="postgres")
         formatted_canonical = formatted_expression.sql(dialect="postgres")
         if original_canonical != formatted_canonical:
@@ -164,6 +188,8 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 "Formatting changed the parsed PostgreSQL statement; "
                 "the original statement must be retained."
             )
+        for placeholder, original in replacements:
+            formatted = formatted.replace(placeholder, original)
         if into_restore is not None:
             marker, original_clause = into_restore
             marker_pattern = re.compile(
@@ -185,100 +211,42 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 formatted,
                 flags=re.IGNORECASE,
             )
-        if self._token_signature(statement) != self._token_signature(formatted):
-            # Formatting may normalize equivalent PostgreSQL syntax (for
-            # example, STRPOS(...) to POSITION(...)). Keep the generated SQL
-            # intact whenever SQLGlot changes anything besides whitespace.
-            return statement
+        if returning_into_clause is not None:
+            formatted = self._attach_plpgsql_returning_into(
+                formatted, returning_into_clause
+            )
         return formatted
 
-    @classmethod
-    def _token_signature(cls, sql: str) -> tuple[str, ...]:
-        """Return SQL tokens without whitespace for formatter safety checks."""
-        tokens = []
-        index = 0
-        while index < len(sql):
-            if sql[index].isspace():
-                index += 1
-                continue
-            if sql.startswith("--", index):
-                end = sql.find("\n", index + 2)
-                end = len(sql) if end < 0 else end
-                tokens.append(sql[index:end])
-                index = end
-                continue
-            if sql.startswith("/*", index):
-                end = cls._block_comment_end(sql, index)
-                tokens.append(sql[index:end])
-                index = end
-                continue
-            if sql[index] in {"'", '"'}:
-                end = cls._quoted_end(sql, index, sql[index])
-                tokens.append(sql[index:end])
-                index = end
-                continue
-            if sql[index] == "$":
-                end = cls._dollar_quoted_end(sql, index)
-                if end > index + 1:
-                    tokens.append(sql[index:end])
-                    index = end
-                    continue
+    @staticmethod
+    def _protect_fixed_char_casts(statement: str) -> tuple[str, list[str]]:
+        """Use VARCHAR(n) while formatting PostgreSQL CAST(... AS CHAR(n))."""
+        casts = []
 
-            if sql[index].isalpha() or sql[index] in "_@$#":
-                end = index + 1
-                while end < len(sql) and (
-                    sql[end].isalnum() or sql[end] in "_$#"
-                ):
-                    end += 1
-                tokens.append(sql[index:end])
-                index = end
-                continue
+        def replace(match):
+            casts.append(match.group("length"))
+            return f"{match.group('as')}VARCHAR{match.group('length')}"
 
-            if sql[index].isdigit():
-                number = re.match(
-                    r"\d+(?:\.\d*)?(?:[eE][+-]?\d+)?",
-                    sql[index:],
+        protected = re.sub(
+            r"(?i)(?P<as>\bAS\s+)CHAR(?P<length>\s*\(\s*\d+\s*\))",
+            replace,
+            statement,
+        )
+        return protected, casts
+
+    @staticmethod
+    def _restore_fixed_char_casts(statement: str, casts: list[str]) -> str:
+        for length in casts:
+            statement, count = re.subn(
+                rf"(?i)(\bAS\s+)VARCHAR\s*\(\s*{re.escape(length.strip(' ()'))}\s*\)",
+                lambda match: f"{match.group(1)}CHAR{length}",
+                statement,
+                count=1,
+            )
+            if count != 1:
+                raise OutputFormattingError(
+                    "Could not safely restore a fixed-length CHAR cast after formatting."
                 )
-                if number:
-                    tokens.append(number.group(0))
-                    index += number.end()
-                    continue
-
-            if sql[index] in "~!@#%^&|`+-*/<>=:":
-                end = index + 1
-                while end < len(sql) and sql[end] in "~!@#%^&|`+-*/<>=:":
-                    end += 1
-                tokens.append(sql[index:end])
-                index = end
-                continue
-
-            tokens.append(sql[index])
-            index += 1
-
-        return tuple(tokens)
-
-    @classmethod
-    def _procedure_token_signature(cls, sql: str) -> tuple[str, ...]:
-        """Compare a procedure's tokens while treating its body as SQL code."""
-        body_start = sql.find(_BODY_START)
-        if body_start < 0:
-            return cls._token_signature(sql)
-        body_start += len(_BODY_START)
-        body_end_match = next(
-            (
-                match
-                for match in reversed(list(_BODY_END.finditer(sql, body_start)))
-            ),
-            None,
-        )
-        if body_end_match is None:
-            return cls._token_signature(sql)
-
-        return (
-            cls._token_signature(sql[:body_start])
-            + cls._token_signature(sql[body_start:body_end_match.start()])
-            + cls._token_signature(sql[body_end_match.start():])
-        )
+        return statement
 
     @classmethod
     def _protect_function_names(
@@ -389,6 +357,59 @@ class PostgreSQLFormatter(BaseOutputFormatter):
             + statement[clause_end:]
         )
         return rewritten, (marker, clause)
+
+    @classmethod
+    def _strip_plpgsql_returning_into(
+        cls, statement: str
+    ) -> tuple[str, str | None]:
+        """Strip trailing PL/pgSQL RETURNING ... INTO [STRICT] targets before SQLGlot."""
+        keywords = cls._top_level_keyword_positions(statement)
+        returning = next(
+            (
+                (start, end)
+                for word, start, end in reversed(keywords)
+                if word == "RETURNING"
+            ),
+            None,
+        )
+        if returning is None:
+            return statement, None
+        _, returning_end = returning
+        into = next(
+            (
+                (start, end)
+                for word, start, end in keywords
+                if start > returning_end and word == "INTO"
+            ),
+            None,
+        )
+        if into is None:
+            return statement, None
+        into_start, into_end = into
+        if not statement[into_end:].strip():
+            return statement, None
+        return statement[:into_start].rstrip(), statement[into_start:].strip()
+
+    @classmethod
+    def _attach_plpgsql_returning_into(
+        cls, formatted: str, returning_into_clause: str
+    ) -> str:
+        keywords = cls._top_level_keyword_positions(formatted)
+        returning = next(
+            (
+                (start, end)
+                for word, start, end in reversed(keywords)
+                if word == "RETURNING"
+            ),
+            None,
+        )
+        if returning is None:
+            raise OutputFormattingError(
+                "Could not safely restore PL/pgSQL RETURNING INTO targets."
+            )
+        _, returning_end = returning
+        separator = "\n" if "\n" in formatted[returning_end:] else " "
+        return formatted.rstrip() + separator + returning_into_clause
 
     @classmethod
     def _top_level_keyword_positions(

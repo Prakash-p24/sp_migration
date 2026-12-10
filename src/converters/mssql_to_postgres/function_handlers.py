@@ -623,6 +623,110 @@ def _isnumeric(call: _FunctionCall):
     return _substitute(_parse(template, sqlglot), {"__value": args[0]}, exp)
 
 
+def _isjson(call: _FunctionCall):
+    """Translate ISJSON while retaining SQL Server's default object/array rule."""
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {1, 2}:
+        raise FunctionHandlerError("ISJSON requires one expression and an optional type constraint.")
+
+    validation_function = _configured_function_name(call, "validation_function")
+    input_type = str(call.options.get("input_type") or "").strip()
+    json_type = str(call.options.get("json_type") or "").strip()
+    if not input_type or not json_type:
+        raise FunctionHandlerError(
+            "ISJSON requires input_type and json_type in handler metadata."
+        )
+
+    accepted_types = call.options.get("default_types")
+    if not isinstance(accepted_types, list) or not accepted_types:
+        raise FunctionHandlerError("ISJSON requires default_types in handler metadata.")
+    accepted_types = [str(item).strip().lower() for item in accepted_types]
+
+    if len(args) == 2:
+        constraint = args[1].sql(dialect="tsql").strip().strip("'\"").upper()
+        constraint_types = {
+            "VALUE": None,
+            "ARRAY": ["array"],
+            "OBJECT": ["object"],
+            "SCALAR": ["string", "number", "boolean", "null"],
+        }
+        if constraint not in constraint_types:
+            raise FunctionHandlerError(
+                f"ISJSON type constraint {constraint!r} is unsupported."
+            )
+        accepted_types = constraint_types[constraint]
+
+    validation = f"{validation_function}(CAST(__value AS TEXT), '{input_type}')"
+    branches = ["WHEN __value IS NULL THEN NULL"]
+    predicate_value = "TRUE"
+    if accepted_types is not None:
+        if not all(re.fullmatch(r"[a-z]+", item) for item in accepted_types):
+            raise FunctionHandlerError("ISJSON accepted_types contains an invalid JSON type.")
+        type_list = ", ".join("'" + item.replace("'", "''") + "'" for item in accepted_types)
+        branches.append(f"WHEN NOT {validation} THEN 0")
+        predicate_value = (
+            f"JSONB_TYPEOF(CAST(__value AS {json_type})) IN ({type_list})"
+        )
+        branches.append(
+            f"WHEN JSONB_TYPEOF(CAST(__value AS {json_type})) "
+            f"IN ({type_list}) THEN 1"
+        )
+    else:
+        branches.append(f"WHEN {validation} THEN 1")
+    template = "CASE " + " ".join(branches) + " ELSE 0 END"
+    converted = _substitute(_parse(template, sqlglot), {"__value": args[0]}, exp)
+    predicate_template = (
+        f"CASE WHEN __value IS NULL THEN NULL "
+        f"WHEN {validation} THEN {predicate_value} ELSE FALSE END"
+    )
+    predicate = _substitute(
+        _parse(predicate_template, sqlglot), {"__value": args[0]}, exp
+    )
+    converted.meta["mssql_isjson_predicate"] = predicate.sql(dialect="postgres")
+    return converted
+
+
+def _nchar(call: _FunctionCall):
+    if len(call.arguments) != 1:
+        raise FunctionHandlerError("NCHAR requires exactly one code-point argument.")
+    return call.exp.Anonymous(this="CHR", expressions=[call.arguments[0].copy()])
+
+
+def _space(call: _FunctionCall):
+    if len(call.arguments) != 1:
+        raise FunctionHandlerError("SPACE requires exactly one length argument.")
+    template = "REPEAT(' ', __length)"
+    return _substitute(
+        _parse(template, call.sqlglot), {"__length": call.arguments[0]}, call.exp
+    )
+
+
+def _atn2(call: _FunctionCall):
+    if len(call.arguments) != 2:
+        raise FunctionHandlerError("ATN2 requires two numeric arguments.")
+    return call.exp.Anonymous(
+        this="ATAN2",
+        expressions=[argument.copy() for argument in call.arguments],
+    )
+
+
+def _datetrunc(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError("DATETRUNC requires a datepart and a date expression.")
+    aliases = call.options.get("datepart_aliases", {})
+    if not isinstance(aliases, dict):
+        raise FunctionHandlerError("DATETRUNC requires datepart_aliases in handler metadata.")
+    raw_unit = str(getattr(args[0], "this", args[0])).strip("'\"[] ").lower()
+    units = {str(key).lower(): str(value).lower() for key, value in aliases.items()}
+    if raw_unit not in units:
+        raise FunctionHandlerError(f"DATETRUNC datepart {raw_unit!r} is unsupported.")
+    return exp.Anonymous(
+        this="DATE_TRUNC",
+        expressions=[exp.Literal.string(units[raw_unit]), args[1].copy()],
+    )
+
+
 def _charindex(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) not in {2, 3}:
@@ -995,16 +1099,24 @@ def _json_value(call: _FunctionCall):
         )
     if append:
         raise FunctionHandlerError("JSON_VALUE does not support append paths.")
-    template = (
-        "CASE WHEN JSONB_TYPEOF(__json #> __path) "
-        "IN ('string', 'number', 'boolean') "
-        "AND CHAR_LENGTH(__json #>> __path) <= 4000 "
-        "THEN __json #>> __path ELSE NULL END"
-    )
-    path = _json_path_expression(parts, exp, sqlglot)
+    path_text = "{" + ",".join(
+        part.replace("\\", "\\\\").replace('"', '\\"')
+        if re.fullmatch(r"[A-Za-z0-9_]+", part)
+        else '"' + part.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        for part in parts
+    ) + "}"
+    template = "__json #>> __path"
+    path = exp.Literal.string(path_text)
     return _substitute(
         _parse(template, sqlglot),
-        {"__json": _jsonb_document(args[0], exp), "__path": path},
+        {
+            "__json": (
+                args[0]
+                if getattr(args[0], "meta", {}).get("mssql_jsonb_cached")
+                else _jsonb_document(args[0], exp)
+            ),
+            "__path": path,
+        },
         exp,
     )
 
@@ -1149,6 +1261,11 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "datename_handler": _datename,
     "format_handler": _format,
     "isnumeric_handler": _isnumeric,
+    "isjson_handler": _isjson,
+    "nchar_handler": _nchar,
+    "space_handler": _space,
+    "atn2_handler": _atn2,
+    "datetrunc_handler": _datetrunc,
     "charindex_handler": _charindex,
     "timefromparts_handler": _timefromparts,
     "eomonth_handler": _eomonth,
@@ -1170,10 +1287,6 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "try_convert_handler": _try_convert,
     "try_cast_handler": _try_cast,
     "patindex_handler": _patindex,
-    "openjson_handler": (
-        "OPENJSON is a table-valued function with schema and type-conversion "
-        "semantics not represented by this expression IR."
-    ),
     "newsequentialid_handler": (
         "NEWSEQUENTIALID is restricted to SQL Server defaults and has no "
         "equivalent sequential PostgreSQL UUID generator."

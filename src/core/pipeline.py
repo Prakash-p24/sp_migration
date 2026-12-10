@@ -134,8 +134,8 @@ class MigrationPipeline:
             "data": {
                 "source": source,
                 "target": target,
-                "converted_code": converted_code,
-                "issues": formatting_issues,
+                "converted_code": converted_code
+                # "issues": formatting_issues,
             },
         }
 

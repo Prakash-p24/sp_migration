@@ -52,6 +52,7 @@ class ExpressionKind(StrEnum):
 
 class SelectIntent(StrEnum):
     RESULT_SET = "RESULT_SET"
+    SCALAR_RESULT = "SCALAR_RESULT"
     VARIABLE_ASSIGNMENT = "VARIABLE_ASSIGNMENT"
     INTO_TABLE = "INTO_TABLE"
     EXISTS_CHECK = "EXISTS_CHECK"

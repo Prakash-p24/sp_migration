@@ -3,6 +3,7 @@
 import re
 from copy import deepcopy
 from dataclasses import fields, is_dataclass
+from typing import Callable
 
 from src.ir.expressions import (
     AggregateExpression,
@@ -20,7 +21,10 @@ from src.ir.expressions import (
 )
 from src.ir.procedure import VariableDeclaration
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
-from src.converters.mssql_to_postgres.sqlglot_transpiler import rewrite_tsql_operators
+from src.converters.mssql_to_postgres.sqlglot_transpiler import (
+    find_mapped_function_calls,
+    rewrite_tsql_operators,
+)
 
 
 class MSSQLExpressionConverter:
@@ -31,6 +35,8 @@ class MSSQLExpressionConverter:
         datatype_mappings: dict[str, str] | None = None,
         function_mappings: dict[str, str] | None = None,
         operator_mappings: dict[str, str] | None = None,
+        function_handlers: dict[str, str] | None = None,
+        expression_translator: Callable[[str], str] | None = None,
     ):
         self.datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         self.function_mappings = {
@@ -41,6 +47,11 @@ class MSSQLExpressionConverter:
             source.strip().upper(): target
             for source, target in (operator_mappings or {}).items()
         }
+        self.function_handlers = {
+            source.strip().upper().removesuffix("()"): target
+            for source, target in (function_handlers or {}).items()
+        }
+        self.expression_translator = expression_translator
         self.applied_function_mappings: list[dict[str, str]] = []
         self.applied_operator_mappings: list[dict[str, str]] = []
 
@@ -57,6 +68,19 @@ class MSSQLExpressionConverter:
             converted.source_text = self._map_text(node.source_text)
             return converted
         if isinstance(node, FunctionCall):
+            source_sql = getattr(node, "original_sql", None)
+            if (
+                self.expression_translator
+                and node.name.strip().upper() in self.function_handlers
+                and isinstance(source_sql, str)
+                and source_sql.strip()
+            ):
+                return RawExpression(
+                    source_text=self._map_text(source_sql),
+                    location=node.location,
+                    original_sql=node.original_sql,
+                    metadata=dict(node.metadata),
+                )
             converted = deepcopy(node)
             mapping = self.function_mappings.get(node.name.upper())
             mapped_function = self._mapped_function_name(mapping) if mapping else None
@@ -122,6 +146,13 @@ class MSSQLExpressionConverter:
         return node
 
     def _map_text(self, text: str) -> str:
+        if self.expression_translator and self.function_handlers:
+            mapped_handlers = find_mapped_function_calls(
+                text, self.function_handlers
+            )
+            if mapped_handlers:
+                return self.expression_translator(text)
+
         result = text
         for source, target in self.function_mappings.items():
             function_name = self._mapped_function_name(target)

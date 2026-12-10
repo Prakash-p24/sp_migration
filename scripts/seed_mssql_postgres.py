@@ -50,6 +50,7 @@ CATEGORIES = [
     ('INDEX', 'Index conversion rules'),
     ('DDL', 'DDL transformation rules'),
     ('PROCEDURE', 'Stored procedure conversion'),
+    ('IDENTITY_COLUMN', 'Source table identity-column metadata'),
     ('CONTROL_FLOW', 'Control flow conversion'),
     ('CURSOR', 'Cursor conversion'),
     ('DYNAMIC_SQL', 'Dynamic SQL conversion'),
@@ -169,6 +170,7 @@ def _format_handler_options():
         "y": "TMMonth YYYY",
 
         # Common custom date formats.
+        "yyyy-MM": "YYYY-MM",
         "yyyy-MM-dd": "YYYY-MM-DD",
         "yyyy-MM-dd HH:mm:ss": "YYYY-MM-DD HH24:MI:SS",
     }
@@ -191,15 +193,20 @@ def _format_handler_options():
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 470
+# Total unique rules are reported by the seeder at runtime.
 # =========================================================
 
 MAPPINGS = [
     ('DATA_TYPE', 'INT', 'INTEGER', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'BIGINT', 'BIGINT', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'SMALLINT', 'SMALLINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DATE', 'DATE', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'TIME', 'TIME', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DECIMAL', 'NUMERIC', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'NUMERIC', 'NUMERIC', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TINYINT', 'SMALLINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BIT', 'BOOLEAN', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'CHAR', 'CHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'VARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NVARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NCHAR', 'CHAR', 'PATTERN', None, 100, {}),
@@ -212,11 +219,15 @@ MAPPINGS = [
     ('DATA_TYPE', 'MONEY', 'NUMERIC(19,4)', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'FLOAT', 'DOUBLE PRECISION', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'REAL', 'REAL', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'TEXT', 'TEXT', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'SYSNAME', 'VARCHAR(128)', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BINARY', 'BYTEA', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'VARBINARY', 'BYTEA', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'IMAGE', 'BYTEA', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SQL_VARIANT', 'TEXT', 'EXACT', 'sql_variant_handler', 80, {'note': 'Fallback conversion; verify data type semantics'}),
     ('FUNCTION', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {}),
+    ('FUNCTION', 'LOWER()', 'LOWER()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
     ('FUNCTION', 'TODATETIMEOFFSET()', 'timestamp AT TIME ZONE offset', 'PATTERN', 'todatetimeoffset_handler', 90, {}),
@@ -224,6 +235,30 @@ MAPPINGS = [
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
     ('FUNCTION', 'NEWID()', 'gen_random_uuid()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'SUSER_NAME()', 'CURRENT_USER', 'EXACT', None, 100, {}),
+    ('FUNCTION', 'SYSDATETIME()', 'clock_timestamp()::timestamp', 'EXACT', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'SYSUTCDATETIME()', "timezone('UTC', clock_timestamp())", 'EXACT', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'ISJSON()', 'JSON validity check', 'PATTERN', 'isjson_handler', 90, {
+        'handler_options': {
+            'validation_function': 'pg_input_is_valid',
+            'input_type': 'JSONB',
+            'json_type': 'JSONB',
+            'default_types': ['object', 'array'],
+        },
+    }),
+    ('FUNCTION', 'NCHAR()', 'CHR()', 'PATTERN', 'nchar_handler', 90, {}),
+    ('FUNCTION', 'SPACE()', 'REPEAT()', 'PATTERN', 'space_handler', 90, {}),
+    ('FUNCTION', 'ATN2()', 'ATAN2()', 'PATTERN', 'atn2_handler', 90, {}),
+    ('FUNCTION', 'DATETRUNC()', 'DATE_TRUNC()', 'PATTERN', 'datetrunc_handler', 90, {
+        'handler_options': {
+            'datepart_aliases': {
+                'year': 'year', 'quarter': 'quarter', 'month': 'month',
+                'dayofyear': 'day', 'day': 'day', 'week': 'week',
+                'iso_week': 'week', 'hour': 'hour', 'minute': 'minute',
+                'second': 'second', 'millisecond': 'milliseconds',
+                'microsecond': 'microseconds',
+            },
+        },
+    }),
     ('FUNCTION', 'CHAR()', 'CHR()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'CEILING()', 'CEIL()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'REPLICATE()', 'REPEAT()', 'PATTERN', 'replicate_handler', 90, {'note': 'Negative repeat counts differ between SQL Server and PostgreSQL'}),
@@ -250,11 +285,38 @@ MAPPINGS = [
     ('SYNTAX', 'ALTER VIEW', 'CREATE OR REPLACE VIEW', 'PATTERN', 'alter_view_handler', 90, {}),
     ('SYNTAX', '[identifier]', '"identifier"', 'PATTERN', 'identifier_handler', 90, {}),
     ('SYSTEM_VARIABLE', '@@IDENTITY', 'LASTVAL()', 'EXACT', 'identity_handler', 80, {'note': 'Not always equivalent; prefer INSERT RETURNING'}),
-    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'RETURNING', 'EXACT', 'scope_identity_handler', 90, {
-        'requires_review': True,
-        'unsupported_reason': 'SCOPE_IDENTITY must be attached to the corresponding INSERT ... RETURNING INTO target; a standalone replacement cannot preserve statement scope.',
+    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', None, 90, {
+        'requires_review': False,
+        'handler_options': {
+            'identity_mapping_category': 'IDENTITY_COLUMN',
+            'dynamic_strategy': 'lastval',
+        },
     }),
-    ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', 'rowcount_handler', 90, {}),
+    ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', None, 90, {
+        'requires_handler_actions': True,
+        'handler_options': {
+            'actions': [
+                {
+                    'type': 'declare_variable',
+                    'name': '_rowcount',
+                    'data_type': 'BIGINT',
+                },
+                {
+                    'type': 'replace_source_value',
+                    'target_variable': '_rowcount',
+                },
+                {
+                    'type': 'capture_diagnostics',
+                    'target_variable': '_rowcount',
+                    'diagnostics_item': 'ROW_COUNT',
+                    'timing': 'before_read',
+                    'statement_template': (
+                        'GET DIAGNOSTICS {target_variable} = {diagnostics_item}'
+                    ),
+                },
+            ],
+        },
+    }),
     ('SYSTEM_VARIABLE', '@@VERSION', 'VERSION()', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@SPID', 'pg_backend_pid()', 'EXACT', None, 100, {}),
     ('BATCH', 'GO', '', 'EXACT', 'go_handler', 100, {'note': 'SQL Server batch separator; split batches'}),
@@ -432,11 +494,6 @@ MAPPINGS = [
     ('FUNCTION', 'JSON_VALUE()', 'JSON extraction', 'PATTERN', 'json_value_handler', 90, {}),
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
-    ('FUNCTION', 'OPENJSON()', 'JSON expansion', 'PATTERN', 'openjson_handler', 90, {
-        'handler_options': {
-            'unsupported_reason': 'OPENJSON is a table-valued function with schema and type-conversion semantics not represented by this expression IR.',
-        },
-    }),
     ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
         'handler_options': {
             'target_function': 'DIGEST',
@@ -470,7 +527,19 @@ MAPPINGS = [
     ('SYNTAX', '#temp_table', 'TEMP TABLE', 'PATTERN', 'temp_table_handler', 90, {}),
     ('SYNTAX', '@table_variable', 'temporary table / equivalent', 'PATTERN', 'table_variable_handler', 80, {}),
     ('SYNTAX', 'FOR XML PATH', 'XML aggregation', 'PATTERN', 'for_xml_handler', 90, {}),
-    ('SYSTEM_VARIABLE', '@@TRANCOUNT', 'transaction state', 'EXACT', 'trancount_handler', 80, {}),
+    ('SYSTEM_VARIABLE', '@@TRANCOUNT', 'transaction state', 'EXACT', 'trancount_handler', 80, {
+        'requires_handler_actions': True,
+        'handler_options': {
+            'actions': [
+                {
+                    'type': 'remove_guarded_statement',
+                    'scope': 'catch_body',
+                    'guard_source': '@@TRANCOUNT',
+                    'statement_keyword': 'ROLLBACK',
+                },
+            ],
+        },
+    }),
     ('SYSTEM_VARIABLE', '@@ERROR', 'exception handling', 'EXACT', 'error_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@LANGUAGE', 'session locale/configuration', 'EXACT', 'language_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@DATEFIRST', 'week configuration', 'EXACT', 'datefirst_handler', 80, {}),
@@ -547,8 +616,22 @@ MAPPINGS = [
     ('TRANSACTION', 'nested transaction', 'savepoint-based rewrite', 'CONTEXT', 'nested_transaction_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL does not implement SQL Server nested transactions identically.'}),
     ('TRANSACTION', 'distributed transaction', 'distributed transaction review', 'PATTERN', 'distributed_transaction_handler', 70, {}),
     ('TRANSACTION', 'implicit transaction mode', 'transaction mode review', 'PATTERN', 'implicit_transaction_handler', 80, {}),
-    ('ERROR_HANDLING', 'TRY...CATCH', 'BEGIN...EXCEPTION', 'PATTERN', 'try_catch_handler', 100, {}),
-    ('ERROR_HANDLING', 'THROW', 'RAISE', 'CONTEXT', 'throw_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('ERROR_HANDLING', 'TRY...CATCH', 'BEGIN...EXCEPTION', 'PATTERN', 'try_catch_handler', 100, {
+        'handler_options': {
+            'target_handler': 'EXCEPTION WHEN OTHERS',
+        },
+    }),
+    ('ERROR_HANDLING', 'THROW', 'RAISE EXCEPTION USING MESSAGE / RAISE', 'CONTEXT', 'throw_handler', 100, {
+        'handler_options': {
+            'new_error_target': 'RAISE EXCEPTION USING MESSAGE',
+            'rethrow_target': 'RAISE',
+            'message_only': True,
+            'discarded_fields': ['error_number', 'state'],
+        },
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
     ('ERROR_HANDLING', 'RAISERROR', 'RAISE', 'CONTEXT', 'raiserror_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Severity, state, formatting, and NOWAIT behavior are not one-to-one.'}),
     ('ERROR_HANDLING', 'ERROR_MESSAGE()', 'SQLERRM', 'CONTEXT', 'error_message_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_NUMBER()', 'SQLSTATE / exception diagnostics', 'CONTEXT', 'error_number_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -656,17 +739,54 @@ MAPPINGS = [
     ('XML', 'FOR XML PATH', 'XML aggregation', 'PATTERN', 'for_xml_handler', 90, {}),
     ('XML', 'FOR XML AUTO', 'XML aggregation', 'PATTERN', 'for_xml_auto_handler', 90, {}),
     ('XML', 'FOR XML EXPLICIT', 'XML construction strategy', 'PATTERN', 'for_xml_explicit_handler', 80, {}),
-    ('JSON', 'FOR JSON PATH', 'JSON aggregation', 'PATTERN', 'for_json_handler', 100, {
-        'requires_review': True,
-        'unsupported_reason': 'FOR JSON PATH is not yet lowered to PostgreSQL JSON constructors.',
+    ('JSON', 'OPENJSON', 'jsonb_to_record', 'PATTERN', None, 100, {
+        'handler_options': {
+            'object_function': 'jsonb_to_record',
+            'array_elements_function': 'jsonb_array_elements',
+            'object_constructor': 'jsonb_build_object',
+            'json_type': 'JSONB',
+            'default_table_alias': 'openjson',
+            'rows_alias': '__openjson_rows',
+            'row_value_alias': 'value',
+            'record_alias': '__openjson_record',
+            'input_cast_template': '({expression})::jsonb',
+            'array_input_template': "CASE WHEN jsonb_typeof({input}) = 'array' THEN {input} ELSE jsonb_build_array({input}) END",
+            'path_expression_template': '({input}) #> {path}',
+            'array_mode': 'object_or_array',
+        },
+    }),
+    ('JSON', 'FOR JSON PATH', 'jsonb_build_object / jsonb_agg', 'PATTERN', None, 100, {
+        'handler_options': {
+            'path_separator': '.',
+            'object_constructor': 'jsonb_build_object',
+            'array_aggregate': 'jsonb_agg',
+            'array_mode': 'array',
+            'empty_array_expression': "'[]'::jsonb",
+            'omit_null_function': 'jsonb_strip_nulls',
+            'null_mode': 'omit',
+            'rows_alias': '__json_rows',
+            'row_alias': '__json_value',
+            'single_row_limit': 'LIMIT 1',
+            'array_result_template': 'COALESCE({aggregate}, {empty_array})',
+            'root_result_template': '{object_constructor}({root_literal}, {value})',
+            'text_result_template': '{value}::text',
+        },
     }),
     ('JSON', 'FOR JSON AUTO', 'JSON aggregation', 'PATTERN', 'for_json_auto_handler', 90, {
         'requires_review': True,
         'unsupported_reason': 'FOR JSON AUTO is not yet lowered to PostgreSQL JSON constructors.',
     }),
-    ('JSON', 'FOR JSON ROOT', 'rooted JSON output', 'PATTERN', 'for_json_root_handler', 90, {}),
-    ('JSON', 'FOR JSON INCLUDE_NULL_VALUES', 'include null values', 'PATTERN', 'json_null_handler', 90, {}),
-    ('JSON', 'FOR JSON WITHOUT_ARRAY_WRAPPER', 'single JSON object', 'PATTERN', 'json_wrapper_handler', 90, {}),
+    ('JSON', 'FOR JSON ROOT', 'rooted JSON output', 'PATTERN', None, 90, {
+        'handler_options': {
+            'root_result_template': '{object_constructor}({root_literal}, {value})',
+        },
+    }),
+    ('JSON', 'FOR JSON INCLUDE_NULL_VALUES', 'include null values', 'PATTERN', None, 90, {
+        'handler_options': {'null_mode': 'include'},
+    }),
+    ('JSON', 'FOR JSON WITHOUT_ARRAY_WRAPPER', 'single JSON object', 'PATTERN', None, 90, {
+        'handler_options': {'array_mode': 'single_object'},
+    }),
     ('JSON', 'nested JSON PATH', 'nested jsonb_build_object', 'PATTERN', 'json_nested_handler', 100, {}),
     ('JSON', 'JSON_QUERY nested array', 'jsonb nested extraction', 'PATTERN', 'json_nested_array_handler', 90, {}),
     ('JSON', 'JSON validation', 'json/jsonb validation', 'PATTERN', 'json_validation_handler', 90, {}),
@@ -1011,8 +1131,9 @@ def seed_mappings(
             )
             .values(is_active=False, updated_at=func.now())
         )
-    # SQLGlot translates SQL Server IIF directly to CASE. Deactivate the old
-    # handler mapping so it cannot produce a false missing-handler warning.
+    # OPENJSON is handled as a structured JSON table source, not as a scalar
+    # FUNCTION handler. Deactivate that legacy row along with the obsolete IIF
+    # handler so stale metadata cannot dispatch the wrong conversion path.
     function_category_id = category_map.get("FUNCTION")
     if function_category_id is not None:
         session.execute(
@@ -1021,7 +1142,7 @@ def seed_mappings(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == function_category_id,
-                func.upper(ConversionMapping.source_value) == "IIF()",
+                func.upper(ConversionMapping.source_value).in_(("IIF()", "OPENJSON()")),
             )
             .values(is_active=False, updated_at=func.now())
         )
