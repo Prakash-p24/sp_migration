@@ -852,14 +852,14 @@ def extract_tsql_data_types(sql: str) -> set[str]:
 
     expressions = sqlglot.parse(sql, read="tsql", error_level=ErrorLevel.IGNORE)
     return {
-        # Do not serialize with the T-SQL dialect here: SQLGlot's T-SQL
-        # generator canonicalizes aliases such as INT -> INTEGER and
-        # DECIMAL -> NUMERIC. Those are target spellings and no longer match
-        # the source_value keys in the mapping database.
-        data_type.sql()
+        spelling
         for expression in expressions
         if expression is not None
         for data_type in expression.find_all(sqlglot.exp.DataType)
+        for spelling in {
+            data_type.sql(),
+            data_type.sql(dialect="tsql"),
+        }
     }
 
 

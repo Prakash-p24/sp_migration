@@ -32,11 +32,16 @@ class PostgreSQLGenerationError(ValueError):
 class PostgreSQLGenerator(BaseGenerator):
     """Render the supported common IR subset as a PL/pgSQL procedure."""
 
-    def generate(self, node: Procedure) -> str:
+    def generate(self, node: Procedure, target_version: str = "16") -> str:
         if not isinstance(node, Procedure):
             raise PostgreSQLGenerationError("PostgreSQLGenerator expects a Procedure IR node.")
         if node.header.target_dialect.lower() != "postgres":
             raise PostgreSQLGenerationError("The input IR is not targeted at PostgreSQL.")
+        if str(target_version) not in {"16", "17", "18", "19"}:
+            raise PostgreSQLGenerationError(
+                "Unsupported PostgreSQL target version. Supported majors: 16, 17, 18, 19."
+            )
+        self._target_version = int(target_version)
         self._syntax_rules = (
             node.metadata.get("conversion_mappings", {}).get("available", {}).get("syntax_rules", {})
         )
@@ -159,12 +164,27 @@ class PostgreSQLGenerator(BaseGenerator):
         self._variable_types = build_variable_type_map(
             node.parameters, node.declarations, self._variable_names
         )
+        self._function_handler_options = {
+            key: dict(value) if isinstance(value, dict) else value
+            for key, value in self._function_handler_options.items()
+        }
+        for key, value in self._function_handler_options.items():
+            if key.casefold() in {"format", "try_convert", "try_cast"} and isinstance(value, dict):
+                value.setdefault("variable_types", self._variable_types)
+                if key.casefold() in {"try_convert", "try_cast"}:
+                    value.setdefault(
+                        "source_variable_types",
+                        available_mappings.get("source_variable_types", {}),
+                    )
         table_variables = [
             item
             for item in node.declarations
             if isinstance(item, VariableDeclaration)
             and item.metadata.get("declaration_kind") == "TABLE_VARIABLE"
         ]
+        self._table_variable_declarations = {
+            item.name.casefold(): item for item in table_variables
+        }
         self._result_cursors = iter(result_cursors)
         self._scalar_results = iter(scalar_results)
         # A result cursor remains open after CALL so the caller can fetch it.
@@ -414,7 +434,10 @@ class PostgreSQLGenerator(BaseGenerator):
             sql = self._render_select(statement)
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.UPDATE:
-            sql = self._render_dml(statement, lambda: self._render_update_from_ir(attrs))
+            if isinstance(attrs.get("output_into"), dict):
+                sql = self._render_update_output_into(statement)
+            else:
+                sql = self._render_dml(statement, lambda: self._render_update_from_ir(attrs))
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.DELETE:
             sql = self._render_dml(statement, lambda: self._render_delete_from_ir(attrs))
@@ -1001,6 +1024,263 @@ class PostgreSQLGenerator(BaseGenerator):
             sql += f" WHERE {self._fragment(str(attrs['where']))}"
         return sql
 
+    def _render_update_output_into(self, statement: Statement) -> str:
+        """Capture UPDATE OUTPUT INTO using PostgreSQL 18+ OLD/NEW RETURNING."""
+        import sqlglot
+        from sqlglot import exp
+
+        output = statement.attributes.get("output_into")
+        postgres_sql = statement.metadata.get("postgres_sql")
+        if not isinstance(output, dict) or not isinstance(postgres_sql, str):
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT INTO requires a translated UPDATE and structured output metadata."
+            )
+        target_source = str(output.get("target", "")).strip()
+        if not target_source.startswith("@"):
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT INTO currently requires a declared table-variable target."
+            )
+        target_key = target_source.lstrip("@").casefold()
+        declaration = getattr(self, "_table_variable_declarations", {}).get(target_key)
+        if declaration is None:
+            raise PostgreSQLGenerationError(
+                f"UPDATE OUTPUT INTO target {target_source} is not a declared table variable."
+            )
+
+        declared_columns = declaration.metadata.get("columns", [])
+        if isinstance(output.get("columns"), list):
+            destination_columns = [str(item).strip() for item in output["columns"]]
+        elif output.get("columns"):
+            destination_columns = [
+                item.strip()
+                for item in str(output["columns"]).strip().strip("() ").split(",")
+                if item.strip()
+            ]
+        else:
+            destination_columns = [str(item.get("name", "")) for item in declared_columns]
+        expressions = output.get("expressions", [])
+        if not expressions or len(expressions) != len(destination_columns):
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT expression count must match the table-variable destination columns."
+            )
+        if any(re.search(r"(?:INSERTED|DELETED)\s*\.\s*\*", str(item), re.IGNORECASE)
+               for item in expressions):
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT INTO with INSERTED.* or DELETED.* needs explicit output columns."
+            )
+
+        try:
+            update = sqlglot.parse_one(postgres_sql, read="postgres")
+        except Exception as exc:
+            raise PostgreSQLGenerationError(
+                "Could not parse translated UPDATE for OUTPUT INTO capture."
+            ) from exc
+        if not isinstance(update, exp.Update):
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT INTO did not translate to a PostgreSQL UPDATE statement."
+            )
+
+        target = update.this
+        if not isinstance(target, exp.Table):
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT INTO requires a named UPDATE target table."
+            )
+
+        used_names = {
+            item.casefold()
+            for item in re.findall(
+                r"[A-Za-z_][A-Za-z0-9_$]*",
+                postgres_sql + " " + " ".join(map(str, expressions)),
+            )
+        }
+
+        def unique_internal_name(base: str) -> str:
+            candidate = base
+            suffix = 2
+            while candidate.casefold() in used_names:
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            used_names.add(candidate.casefold())
+            return candidate
+
+        readable_target = re.sub(r"[^A-Za-z0-9_$]", "_", target_key).lower()
+        if not readable_target or not re.match(r"[A-Za-z_]", readable_target):
+            readable_target = "table_variable_" + readable_target
+        updated_cte_name = unique_internal_name(f"{readable_target}_updated_rows")
+        native_old_new = self._target_version >= 18
+        old_cte = None
+        old_values_alias = unique_internal_name(
+            "old_values" if native_old_new else "old_row"
+        )
+        new_values_alias = (
+            unique_internal_name("new_values") if native_old_new else None
+        )
+        if not native_old_new:
+            target_alias_node = target.args.get("alias")
+            if target_alias_node is not None and target_alias_node.this is not None:
+                target_alias = target_alias_node.this.copy()
+            elif isinstance(target.this, exp.Identifier):
+                target_alias = target.this.copy()
+                target.set(
+                    "alias",
+                    exp.TableAlias(this=target_alias.copy()),
+                )
+            else:
+                raise PostgreSQLGenerationError(
+                    "Could not resolve the UPDATE target alias for pre-18 OUTPUT capture."
+                )
+            target_alias_sql = target_alias.sql(dialect="postgres")
+            target_sql = target.sql(dialect="postgres")
+
+            old_cte_name = unique_internal_name(f"{readable_target}_old_rows")
+            old_tableoid_name = unique_internal_name("old_tableoid")
+            old_ctid_name = unique_internal_name("old_ctid")
+            deleted_columns = []
+            deleted_column_keys = set()
+            deleted_identifier = re.compile(
+                r"\bDELETED\s*\.\s*(?:\[([^\]]+)\]|\"([^\"]+)\"|([A-Za-z_][\w$]*))",
+                re.IGNORECASE,
+            )
+            for source_expression in expressions:
+                for part_index, part in enumerate(
+                    re.split(r"('(?:''|[^'])*')", str(source_expression))
+                ):
+                    if part_index % 2:
+                        continue
+                    for match in deleted_identifier.finditer(part):
+                        column = next(
+                            group for group in match.groups() if group is not None
+                        )
+                        if column.casefold() not in deleted_column_keys:
+                            deleted_column_keys.add(column.casefold())
+                            deleted_columns.append(column)
+            old_projection = [
+                f"{target_alias_sql}.tableoid AS {old_tableoid_name}",
+                f"{target_alias_sql}.ctid AS {old_ctid_name}",
+                *(
+                    f"{target_alias_sql}.{self._identifier_path(column)}"
+                    for column in deleted_columns
+                ),
+            ]
+            old_select = (
+                f"SELECT {', '.join(old_projection)} FROM {target_sql}"
+            )
+            old_cte = (
+                f"{old_cte_name} AS MATERIALIZED (\n{old_select}\n)"
+            )
+            old_table = exp.Table(
+                this=exp.Identifier(this=old_cte_name),
+                alias=exp.TableAlias(
+                    this=exp.Identifier(this=old_values_alias)
+                ),
+            )
+            from_clause = update.args.get("from_")
+            if from_clause is None:
+                update.set("from_", exp.From(this=old_table))
+            elif from_clause.this is None:
+                from_clause.set("this", old_table)
+            else:
+                from_clause.this.append(
+                    "joins", exp.Join(this=old_table, kind="CROSS")
+                )
+            row_identity = exp.And(
+                this=exp.EQ(
+                    this=exp.Column(
+                        this=exp.Identifier(this="ctid"),
+                        table=target_alias.copy(),
+                    ),
+                    expression=exp.Column(
+                        this=exp.Identifier(this=old_ctid_name),
+                        table=exp.Identifier(this=old_values_alias),
+                    ),
+                ),
+                expression=exp.EQ(
+                    this=exp.Column(
+                        this=exp.Identifier(this="tableoid"),
+                        table=target_alias.copy(),
+                    ),
+                    expression=exp.Column(
+                        this=exp.Identifier(this=old_tableoid_name),
+                        table=exp.Identifier(this=old_values_alias),
+                    ),
+                ),
+            )
+            where_clause = update.args.get("where")
+            update.set(
+                "where",
+                exp.Where(
+                    this=(
+                        row_identity
+                        if where_clause is None
+                        else exp.And(
+                            this=exp.Paren(this=where_clause.this.copy()),
+                            expression=row_identity,
+                        )
+                    )
+                ),
+            )
+
+        returning_items = []
+        for index, source_expression in enumerate(expressions, start=1):
+            expression_parts = re.split(
+                r"('(?:''|[^'])*')", str(source_expression).strip()
+            )
+            for part_index in range(0, len(expression_parts), 2):
+                expression_parts[part_index] = re.sub(
+                    r"\bINSERTED\s*\.\s*",
+                    (new_values_alias or target_alias_sql) + ".",
+                    expression_parts[part_index],
+                    flags=re.IGNORECASE,
+                )
+                expression_parts[part_index] = re.sub(
+                    r"\bDELETED\s*\.\s*",
+                    old_values_alias + ".",
+                    expression_parts[part_index],
+                    flags=re.IGNORECASE,
+                )
+            expression_sql = "".join(expression_parts)
+            returning_items.append(
+                f"{self._translate_tsql_expression(expression_sql)} "
+                f"AS {self._identifier_path(destination_columns[index - 1])}"
+            )
+
+        existing_with = update.args.get("with_")
+        existing_ctes = []
+        recursive = False
+        if existing_with is not None:
+            existing_ctes = [
+                item.sql(dialect="postgres")
+                for item in existing_with.expressions
+            ]
+            recursive = bool(existing_with.args.get("recursive"))
+            update.set("with_", None)
+
+        update_sql = update.sql(dialect="postgres").rstrip().rstrip(";")
+        returning_prefix = (
+            f"\nRETURNING WITH (OLD AS {old_values_alias}, "
+            f"NEW AS {new_values_alias}) "
+            if native_old_new
+            else "\nRETURNING "
+        )
+        update_sql += returning_prefix + ", ".join(returning_items)
+        updated_cte = f"{updated_cte_name} AS (\n{update_sql}\n)"
+        ctes = [*existing_ctes, *([old_cte] if old_cte else []), updated_cte]
+        recursive_sql = " RECURSIVE" if recursive else ""
+
+        target_table = self._target_variable(target_key)
+        destination_sql = "(" + ", ".join(
+            self._identifier_path(column) for column in destination_columns
+        ) + ")"
+        selected_columns = ", ".join(
+            f"{updated_cte_name}.{self._identifier_path(column)}"
+            for column in destination_columns
+        )
+        return (
+            f"WITH{recursive_sql} " + ",\n".join(ctes) + "\n"
+            f"INSERT INTO {self._quote(target_table)} {destination_sql}\n"
+            f"SELECT {selected_columns} FROM {updated_cte_name}"
+        )
+
     def _render_delete_from_ir(self, attrs: dict) -> str:
         sql = f"DELETE FROM {self._render_table(attrs.get('table'))}"
         if attrs.get("where"):
@@ -1332,6 +1612,22 @@ class PostgreSQLGenerator(BaseGenerator):
         )
         create_temp = re.match(r"\s*CREATE\s+TABLE\s+#", sql, re.IGNORECASE)
         drop_temp = re.match(r"\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#", sql, re.IGNORECASE)
+        drop_match = re.match(
+            r"\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(##|#)([A-Za-z_][\w$]*)",
+            sql,
+            re.IGNORECASE,
+        )
+        if drop_match:
+            marker = drop_match.group(1)
+            temp_rule = self._temp_table_rule(
+                "##GLOBAL_TEMP" if marker == "##" else "#LOCAL_TEMP"
+            )
+            if (
+                str(temp_rule.get("on_commit", "")).strip().upper() == "DROP"
+                and not temp_rule.get("drop_before_create", False)
+            ):
+                # ON COMMIT DROP owns the lifetime of this temp table.
+                return ""
         if drop_temp and self._has_opened_result_cursor:
             # The open refcursor may still be reading this relation after the
             # procedure returns. ON COMMIT DROP below performs the cleanup

@@ -364,19 +364,59 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                         assignment_expressions[target.strip()] = self._raw_expression(
                             item.expression()
                         )
+            attributes = {
+                "table": self._source_text(ctx.ddl_object())
+                if ctx.ddl_object()
+                else self._source_text(ctx.rowset_function_limited()),
+                "set": assignments,
+                "set_expressions": assignment_expressions,
+                **({"where": self._source_text(ctx.search_condition())}
+                   if ctx.search_condition() else {}),
+                **({"where_expression": self._raw_expression(ctx.search_condition())}
+                   if ctx.search_condition() else {}),
+            }
+            if ctx.output_clause():
+                output_clause = ctx.output_clause()
+                output_target = (
+                    output_clause.LOCAL_ID().getText()
+                    if output_clause.LOCAL_ID()
+                    else self._source_text(output_clause.table_name())
+                    if output_clause.table_name()
+                    else None
+                )
+                if not output_clause.INTO() or not output_clause.LOCAL_ID():
+                    attributes["unsupported_output_clause"] = self._source_text(
+                        output_clause
+                    )
+                else:
+                    output_columns = (
+                        [
+                            self._source_text(item)
+                            for item in output_clause.column_name_list().id_()
+                        ]
+                        if output_clause.column_name_list()
+                        else None
+                    )
+                    output_expressions = []
+                    for output_element in output_clause.output_dml_list_elem():
+                        expression = output_element.expression()
+                        asterisk = output_element.asterisk()
+                        output_expressions.append(
+                            self._source_text(expression or asterisk)
+                        )
+                    source_sql = self._source_text(ctx)
+                    output_sql = self._source_text(output_clause)
+                    attributes["output_into"] = {
+                        "target": output_target,
+                        "columns": output_columns,
+                        "expressions": output_expressions,
+                        "source_sql_without_output": source_sql.replace(
+                            output_sql, "", 1
+                        ),
+                    }
             return Statement(
                 statement_type=StatementKind.UPDATE,
-                attributes={
-                    "table": self._source_text(ctx.ddl_object())
-                    if ctx.ddl_object()
-                    else self._source_text(ctx.rowset_function_limited()),
-                    "set": assignments,
-                    "set_expressions": assignment_expressions,
-                    **({"where": self._source_text(ctx.search_condition())}
-                       if ctx.search_condition() else {}),
-                    **({"where_expression": self._raw_expression(ctx.search_condition())}
-                       if ctx.search_condition() else {}),
-                },
+                attributes=attributes,
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
             )

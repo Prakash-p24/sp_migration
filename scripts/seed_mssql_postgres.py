@@ -175,17 +175,150 @@ def _format_handler_options():
         "yyyy-MM-dd HH:mm:ss": "YYYY-MM-DD HH24:MI:SS",
     }
 
+    # Dynamic .NET custom date/time tokens. The handler combines these tokens
+    # with literal separators, so common combinations need no exact pattern row.
+    date_format_tokens = {
+        "d": "FMDD",
+        "dd": "DD",
+        "ddd": "Dy",
+        "dddd": "FMDay",
+        "M": "FMMM",
+        "MM": "MM",
+        "MMM": "Mon",
+        "MMMM": "FMMonth",
+        "y": "FMYYYY",
+        "yy": "YY",
+        "yyy": "YYYY",
+        "yyyy": "YYYY",
+        "h": "FMHH12",
+        "hh": "HH12",
+        "H": "FMHH24",
+        "HH": "HH24",
+        "m": "FMMI",
+        "mm": "MI",
+        "s": "FMSS",
+        "ss": "SS",
+        "tt": "AM",
+        "fff": "MS",
+        "ffffff": "US",
+        "z": "TZH",
+        "zz": "TZH",
+        "zzz": "TZH:TZM",
+        "K": "OF",
+    }
+
+    western_grouped_pattern = grouped_integer_pattern.replace("G", ",")
+    indian_grouped_pattern = "FM99" + ",99" * 17 + ",999"
+
+    en_us_templates = {key: dict(value) for key, value in templates.items()}
+    en_us_templates["C"].update({
+        "prefix": '"$"',
+        "integer_pattern": western_grouped_pattern,
+        "decimal_token": ".",
+    })
+    en_us_templates["N"].update({
+        "integer_pattern": western_grouped_pattern,
+        "decimal_token": ".",
+    })
+    en_us_templates["P"].update({
+        "integer_pattern": western_grouped_pattern,
+        "decimal_token": ".",
+    })
+    for key in ("C", "N", "P"):
+        en_us_templates[key.lower()] = dict(en_us_templates[key])
+
+    en_in_templates = {key: dict(value) for key, value in templates.items()}
+    for key in ("C", "N", "P"):
+        en_in_templates[key].update({
+            "integer_pattern": indian_grouped_pattern,
+            "decimal_token": ".",
+        })
+    en_in_templates["C"]["prefix"] = '"\u20b9"'
+    for key in ("C", "N", "P"):
+        en_in_templates[key.lower()] = dict(en_in_templates[key])
+
+    de_de_templates = {key: dict(value) for key, value in templates.items()}
+    for key in ("C", "N", "P"):
+        de_de_templates[key].update({
+            "integer_pattern": western_grouped_pattern,
+            "decimal_token": ".",
+            "character_translation": {"from": ".,", "to": ",."},
+        })
+    de_de_templates["C"].update({"prefix": "", "suffix": '" \u20ac"'})
+    for key in ("C", "N", "P"):
+        de_de_templates[key.lower()] = dict(de_de_templates[key])
+
+    en_in_patterns = dict(patterns)
+    en_in_patterns.update({
+        "d": "DD/MM/YYYY",
+        "D": "FMDay, FMDD FMMonth YYYY",
+        "t": "FMHH24:MI",
+        "T": "FMHH24:MI:SS",
+    })
+    de_de_patterns = dict(patterns)
+    de_de_patterns.update({
+        "d": "DD.MM.YYYY",
+        "D": "FMDay, FMDD. FMMonth YYYY",
+        "t": "FMHH24:MI",
+        "T": "FMHH24:MI:SS",
+    })
+
+    custom_number_formats = {
+        "max_integer_digits": 38,
+        "default": {
+            "group_sizes": [3],
+            "group_token": "G",
+            "decimal_token": "D",
+            "percent_symbol": "%",
+            "permille_symbol": "\u2030",
+        },
+        "cultures": {
+            "en-US": {
+                "group_sizes": [3],
+                "group_token": ",",
+                "decimal_token": ".",
+                "percent_symbol": "%",
+                "permille_symbol": "\u2030",
+            },
+            "en-IN": {
+                "group_sizes": [3, 2],
+                "group_token": ",",
+                "decimal_token": ".",
+                "percent_symbol": "%",
+                "permille_symbol": "\u2030",
+            },
+            "de-DE": {
+                "group_sizes": [3],
+                "group_token": ",",
+                "decimal_token": ".",
+                "percent_symbol": "%",
+                "permille_symbol": "\u2030",
+                "character_translation": {"from": ".,", "to": ",."},
+            },
+        },
+    }
+
     return {
         "format_function": "TO_CHAR",
         "format_patterns": patterns,
         "format_templates": templates,
+        "date_format_tokens": date_format_tokens,
+        "custom_number_formats": custom_number_formats,
+        "boolean_formats": {
+            "G": {"true": "True", "false": "False"},
+        },
+        "text_format_options": {"passthrough": True},
 
         "culture_patterns": {
             "en-US": dict(patterns),
+            "en-IN": en_in_patterns,
+            "de-DE": de_de_patterns,
         },
 
         "culture_templates": {
-            "en-US": templates,
+            "en-US": en_us_templates,
+            "en-IN": en_in_templates,
+            "de-DE": de_de_templates,
         },
     }
 
@@ -451,6 +584,275 @@ MAPPINGS = [
             'validation_function': 'pg_input_is_valid',
             'validation_input_type': 'TEXT',
             'failure_value': 'NULL',
+            'styles': {
+                # These target-type mappings are usable without source-column
+                # metadata. Hijri calendar styles and XML DTD styles are listed
+                # explicitly so the handler can report their semantic gap.
+                'DATE': {
+                    '0': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '1': 'DATE_FORMAT:MM/DD/YY',
+                    '2': 'DATE_FORMAT:YY.MM.DD',
+                    '3': 'DATE_FORMAT:DD/MM/YY',
+                    '4': 'DATE_FORMAT:DD.MM.YY',
+                    '5': 'DATE_FORMAT:DD-MM-YY',
+                    '6': 'DATE_FORMAT:DD Mon YY',
+                    '7': 'DATE_FORMAT:Mon DD, YY',
+                    '8': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '9': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '10': 'DATE_FORMAT:MM-DD-YY',
+                    '11': 'DATE_FORMAT:YY/MM/DD',
+                    '12': 'DATE_FORMAT:YYMMDD',
+                    '13': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '14': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '20': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '21': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '22': 'TIMESTAMP_FORMAT:MM/DD/YY HH12:MI:SS AM',
+                    '23': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}$',
+                        'validation_type': 'DATE',
+                        'cast_type': 'DATE',
+                    },
+                    '24': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '25': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '100': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '101': 'DATE_FORMAT:MM/DD/YYYY',
+                    '102': 'DATE_FORMAT:YYYY.MM.DD',
+                    '103': 'DATE_FORMAT:DD/MM/YYYY',
+                    '104': 'DATE_FORMAT:DD.MM.YYYY',
+                    '105': 'DATE_FORMAT:DD-MM-YYYY',
+                    '106': 'DATE_FORMAT:DD Mon YYYY',
+                    '107': 'DATE_FORMAT:Mon DD, YYYY',
+                    '108': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '109': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '110': 'DATE_FORMAT:MM-DD-YYYY',
+                    '111': 'DATE_FORMAT:YYYY/MM/DD',
+                    '112': 'DATE_FORMAT:YYYYMMDD',
+                    '113': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '114': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '120': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '121': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '126': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?$',
+                        'validation_type': 'TIMESTAMP',
+                        'cast_type': 'TIMESTAMP',
+                    },
+                    '127': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$',
+                        'validation_type': 'TIMESTAMP WITH TIME ZONE',
+                        'cast_type': 'TIMESTAMP WITH TIME ZONE',
+                        'normalize': {'pattern': 'Z$', 'replacement': '+00:00'},
+                    },
+                    '130': 'UNSUPPORTED_HIJRI_STYLE',
+                    '131': 'UNSUPPORTED_HIJRI_STYLE',
+                },
+                'TIMESTAMP': {
+                    '0': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '1': 'TIMESTAMP_FORMAT:MM/DD/YY',
+                    '2': 'TIMESTAMP_FORMAT:YY.MM.DD',
+                    '3': 'TIMESTAMP_FORMAT:DD/MM/YY',
+                    '4': 'TIMESTAMP_FORMAT:DD.MM.YY',
+                    '5': 'TIMESTAMP_FORMAT:DD-MM-YY',
+                    '6': 'TIMESTAMP_FORMAT:DD Mon YY',
+                    '7': 'TIMESTAMP_FORMAT:Mon DD, YY',
+                    '8': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '9': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '10': 'TIMESTAMP_FORMAT:MM-DD-YY',
+                    '11': 'TIMESTAMP_FORMAT:YY/MM/DD',
+                    '12': 'TIMESTAMP_FORMAT:YYMMDD',
+                    '13': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '14': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '20': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '21': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '22': 'TIMESTAMP_FORMAT:MM/DD/YY HH12:MI:SS AM',
+                    '23': 'TIMESTAMP_FORMAT:YYYY-MM-DD',
+                    '24': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '25': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '100': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '101': 'TIMESTAMP_FORMAT:MM/DD/YYYY',
+                    '102': 'TIMESTAMP_FORMAT:YYYY.MM.DD',
+                    '103': 'TIMESTAMP_FORMAT:DD/MM/YYYY',
+                    '104': 'TIMESTAMP_FORMAT:DD.MM.YYYY',
+                    '105': 'TIMESTAMP_FORMAT:DD-MM-YYYY',
+                    '106': 'TIMESTAMP_FORMAT:DD Mon YYYY',
+                    '107': 'TIMESTAMP_FORMAT:Mon DD, YYYY',
+                    '108': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '109': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '110': 'TIMESTAMP_FORMAT:MM-DD-YYYY',
+                    '111': 'TIMESTAMP_FORMAT:YYYY/MM/DD',
+                    '112': 'TIMESTAMP_FORMAT:YYYYMMDD',
+                    '113': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '114': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '120': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '121': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '126': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?$',
+                        'validation_type': 'TIMESTAMP',
+                        'cast_type': 'TIMESTAMP',
+                    },
+                    '127': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$',
+                        'validation_type': 'TIMESTAMP WITH TIME ZONE',
+                        'cast_type': 'TIMESTAMP WITH TIME ZONE',
+                        'normalize': {'pattern': 'Z$', 'replacement': '+00:00'},
+                    },
+                    '130': 'UNSUPPORTED_HIJRI_STYLE',
+                    '131': 'UNSUPPORTED_HIJRI_STYLE',
+                },
+                'TIMESTAMPTZ': {
+                    '127': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$',
+                        'validation_type': 'TIMESTAMP WITH TIME ZONE',
+                        'cast_type': 'TIMESTAMP WITH TIME ZONE',
+                        'normalize': {'pattern': 'Z$', 'replacement': '+00:00'},
+                    },
+                },
+                'TIME': {
+                    '8': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                    },
+                    '14': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}:\d{3}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                        'normalize': {'pattern': r':(\d{3})$', 'replacement': r'.\1'},
+                    },
+                    '24': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                    },
+                    '108': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                    },
+                    '114': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}:\d{3}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                        'normalize': {'pattern': r':(\d{3})$', 'replacement': r'.\1'},
+                    },
+                },
+                'XML': {
+                    '0': 'UNSUPPORTED_XML_WHITESPACE_STYLE',
+                    '1': 'XML_DOCUMENT',
+                    '2': 'UNSUPPORTED_XML_DTD_STYLE',
+                    '3': 'UNSUPPORTED_XML_DTD_STYLE',
+                },
+                'BYTEA': {
+                    '0': 'BYTEA_TEXT',
+                    '1': 'BYTEA_HEX_PREFIX',
+                    '2': 'BYTEA_HEX',
+                },
+                # Float/money -> character, date/time -> character, and
+                # binary -> character overlap on target character types. Leave
+                # them in source_styles, where variable type metadata disambiguates.
+            },
+            'source_styles': {
+                'DATE_TIME': {
+                    '0': 'TO_CHAR:Mon DD YYYY HH12:MI AM',
+                    '1': 'TO_CHAR:MM/DD/YY', '2': 'TO_CHAR:YY.MM.DD',
+                    '3': 'TO_CHAR:DD/MM/YY', '4': 'TO_CHAR:DD.MM.YY',
+                    '5': 'TO_CHAR:DD-MM-YY', '6': 'TO_CHAR:DD Mon YY',
+                    '7': 'TO_CHAR:Mon DD, YY', '8': 'TO_CHAR:HH24:MI:SS',
+                    '9': 'TO_CHAR:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '10': 'TO_CHAR:MM-DD-YY', '11': 'TO_CHAR:YY/MM/DD',
+                    '12': 'TO_CHAR:YYMMDD', '13': 'TO_CHAR:DD Mon YYYY HH24:MI:SS:MS',
+                    '14': 'TO_CHAR:HH24:MI:SS:MS', '20': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS',
+                    '21': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS.MS',
+                    '22': 'TO_CHAR:MM/DD/YY HH12:MI:SS AM', '23': 'TO_CHAR:YYYY-MM-DD',
+                    '24': 'TO_CHAR:HH24:MI:SS', '25': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS.MS',
+                    '100': 'TO_CHAR:Mon DD YYYY HH12:MI AM', '101': 'TO_CHAR:MM/DD/YYYY',
+                    '102': 'TO_CHAR:YYYY.MM.DD', '103': 'TO_CHAR:DD/MM/YYYY',
+                    '104': 'TO_CHAR:DD.MM.YYYY', '105': 'TO_CHAR:DD-MM-YYYY',
+                    '106': 'TO_CHAR:DD Mon YYYY', '107': 'TO_CHAR:Mon DD, YYYY',
+                    '108': 'TO_CHAR:HH24:MI:SS',
+                    '109': 'TO_CHAR:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '110': 'TO_CHAR:MM-DD-YYYY', '111': 'TO_CHAR:YYYY/MM/DD',
+                    '112': 'TO_CHAR:YYYYMMDD', '113': 'TO_CHAR:DD Mon YYYY HH24:MI:SS:MS',
+                    '114': 'TO_CHAR:HH24:MI:SS:MS', '120': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS',
+                    '121': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS.MS',
+                    '126': 'TO_CHAR:YYYY-MM-DD"T"HH24:MI:SS.MS',
+                    '127': 'TO_CHAR:YYYY-MM-DD"T"HH24:MI:SS.MSOF',
+                    '130': 'UNSUPPORTED_HIJRI_STYLE', '131': 'UNSUPPORTED_HIJRI_STYLE',
+                },
+                'FLOAT_REAL': {
+                    '0': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                    '1': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 8,
+                        'notation': 'SCIENTIFIC',
+                        'exponent_digits': 3,
+                    },
+                    '2': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 16,
+                        'notation': 'SCIENTIFIC',
+                        'exponent_digits': 3,
+                    },
+                    '3': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 17,
+                        'notation': 'SCIENTIFIC',
+                        'exponent_digits': 3,
+                    },
+                    '126': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                    '128': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                    '129': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                },
+                'MONEY': {
+                    '0': 'TO_CHAR:FM999999999999990.00',
+                    '1': 'TO_CHAR:FM999,999,999,999,990.00',
+                    '2': 'TO_CHAR:FM999999999999990.0000',
+                    '126': 'TO_CHAR:FM999999999999990.0000',
+                },
+                'BINARY': {
+                    '0': 'BYTEA_TO_TEXT',
+                    '1': 'BYTEA_TO_HEX_PREFIX',
+                    '2': 'BYTEA_TO_HEX',
+                },
+            },
         },
     }),
     ('FUNCTION', 'TRY_CAST()', 'safe cast', 'PATTERN', 'try_cast_handler', 90, {
@@ -841,8 +1243,6 @@ MAPPINGS = [
     ('DATA_TYPE_ADVANCED', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', 'money_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': True, 'semantic_difference': 'Verify range and rounding behavior.'}),
     ('DATA_TYPE_ADVANCED', 'XML', 'XML', 'EXACT', 'xml_type_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL XML exists, but SQL Server XML methods, schema collections, and indexing need rewrites.'}),
     ('DATA_TYPE_ADVANCED', 'VARBINARY(MAX)', 'BYTEA', 'EXACT', 'binary_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': False}),
-    ('DATA_TYPE_ADVANCED', 'DATETIMEOFFSET', 'TIMESTAMP WITH TIME ZONE', 'EXACT', 'datetimeoffset_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Verify offset preservation versus PostgreSQL timestamptz normalization.'}),
-    ('DATA_TYPE_ADVANCED', 'DATETIME2', 'TIMESTAMP', 'CONTEXT', 'datetime_precision_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Preserve fractional-second precision.'}),
     ('DATA_TYPE_ADVANCED', 'DATETIME', 'TIMESTAMP', 'CONTEXT', 'datetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server datetime range and rounding differ from PostgreSQL timestamp.'}),
     ('DATA_TYPE_ADVANCED', 'SMALLDATETIME', 'TIMESTAMP(0)', 'CONTEXT', 'smalldatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server rounds to minute; preserve this behavior if required.'}),
     ('AGGREGATE', 'COUNT_BIG', 'COUNT', 'EXACT', 'count_big_conversion', 30, {'level': 4, 'auto_convert': True}),

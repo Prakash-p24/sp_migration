@@ -39,6 +39,18 @@ class MSSQLProcedureConverter:
         syntax_constructs.update(self._collect_query_handler_rules(node.body))
         syntax_constructs.update(self._collect_set_option_rules(node.body))
         syntax_constructs.update(self._collect_error_handling_constructs(node.body))
+        object_id_cleanup_locations = self._collect_temp_object_id_cleanup_locations(
+            node.body
+        )
+        source_sql_for_cleanup = "\n".join(
+            statement.original_sql or "" for statement in node.body
+        )
+        object_id_occurrences = len(
+            re.findall(r"\bOBJECT_ID\s*\(", source_sql_for_cleanup, re.IGNORECASE)
+        )
+        object_id_cleanup_only = bool(object_id_cleanup_locations) and (
+            object_id_occurrences == len(object_id_cleanup_locations)
+        )
         if any(
             getattr(item, "metadata", {}).get("declaration_kind") == "TABLE_VARIABLE"
             for item in node.declarations
@@ -49,6 +61,8 @@ class MSSQLProcedureConverter:
             for item in node.metadata.get("source_function_calls", [])
             if item.get("name")
         }
+        if object_id_cleanup_only:
+            source_functions.discard("OBJECT_ID")
         loaded_mappings = load_procedure_mappings(
             source_dialect,
             target_dialect,
@@ -85,6 +99,8 @@ class MSSQLProcedureConverter:
         operator_mappings = loaded_mappings.operator_mappings
 
         converted = deepcopy(node)
+        if object_id_cleanup_only:
+            self._remove_temp_object_id_cleanup_guards(converted.body)
         action_plan = prepare_mapping_actions(
             loaded_mappings.source_mappings,
             converted.parameters,
@@ -94,6 +110,9 @@ class MSSQLProcedureConverter:
         json_document_variables = self._prepare_json_document_cache(converted)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         variable_names = build_variable_name_map(converted.parameters, converted.declarations)
+        source_variable_types = build_variable_type_map(
+            converted.parameters, converted.declarations, variable_names
+        )
         statement_converter = MSSQLStatementConverter(
             datatype_mappings,
             variable_names,
@@ -107,9 +126,7 @@ class MSSQLProcedureConverter:
                 loaded_mappings.compound_assignment_mappings
             ),
             syntax_metadata=syntax_metadata,
-            variable_types=build_variable_type_map(
-                converted.parameters, converted.declarations, variable_names
-            ),
+            variable_types=source_variable_types,
             json_document_variables={
                 variable_names[source_name.casefold()].casefold(): cache_name
                 for source_name, cache_name in json_document_variables.items()
@@ -143,6 +160,8 @@ class MSSQLProcedureConverter:
         for function_call in node.metadata.get("source_function_calls", []):
             function_name = function_call.get("name", "")
             if not function_name or function_name in warned_functions:
+                continue
+            if object_id_cleanup_only and function_name.strip().upper() == "OBJECT_ID":
                 continue
             warned_functions.add(function_name)
             if (
@@ -390,6 +409,8 @@ class MSSQLProcedureConverter:
                     "data_types": datatype_mappings,
                     "functions": available_functions,
                     "function_handlers": function_handlers,
+                    "function_handler_options": function_handler_options,
+                    "source_variable_types": source_variable_types,
                     "operators": available_operators,
                     "compound_assignments": (
                         loaded_mappings.compound_assignment_mappings
@@ -777,6 +798,72 @@ class MSSQLProcedureConverter:
 
         visit(statements)
         return requested
+
+    @classmethod
+    def _collect_temp_object_id_cleanup_locations(
+        cls, statements: list[Statement]
+    ) -> list[str]:
+        """Find OBJECT_ID guards whose only purpose is dropping the matching #temp."""
+        locations: list[str] = []
+
+        def is_matching_cleanup(statement: Statement) -> bool:
+            if statement.statement_type != StatementKind.IF:
+                return False
+            condition = str(statement.attributes.get("condition", ""))
+            match = re.search(
+                r"\bOBJECT_ID\s*\(\s*['\"]tempdb\s*\.\s*\.\s*#([\w$]+)['\"]\s*\)\s*IS\s+NOT\s+NULL\b",
+                condition,
+                re.IGNORECASE,
+            )
+            if not match or statement.else_body:
+                return False
+            expected_name = match.group(1).casefold()
+            body = statement.body
+            while len(body) == 1 and body[0].statement_type == StatementKind.BLOCK:
+                body = body[0].body
+            if len(body) != 1 or body[0].statement_type != StatementKind.TEMPORARY_OBJECT:
+                return False
+            source_sql = str(body[0].attributes.get("source_sql", ""))
+            drop = re.fullmatch(
+                r"\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#([\w$]+)\s*;?\s*",
+                source_sql,
+                re.IGNORECASE,
+            )
+            return bool(drop and drop.group(1).casefold() == expected_name)
+
+        def visit(items):
+            for statement in items:
+                if is_matching_cleanup(statement):
+                    locations.append(cls._location_text(statement.location))
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return locations
+
+    @classmethod
+    def _remove_temp_object_id_cleanup_guards(
+        cls, statements: list[Statement]
+    ) -> None:
+        """Remove matching temp cleanup guards handled by PostgreSQL ON COMMIT DROP."""
+        def is_matching_cleanup(statement: Statement) -> bool:
+            return cls._collect_temp_object_id_cleanup_locations([statement]) == [
+                cls._location_text(statement.location)
+            ] and statement.statement_type == StatementKind.IF
+
+        def visit(items):
+            kept = []
+            for statement in items:
+                if is_matching_cleanup(statement):
+                    continue
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+                kept.append(statement)
+            items[:] = kept
+
+        visit(statements)
 
     @classmethod
     def _collect_output_constructs(cls, statements: list[Statement]) -> set[str]:

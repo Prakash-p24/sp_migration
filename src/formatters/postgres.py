@@ -136,7 +136,9 @@ class PostgreSQLFormatter(BaseOutputFormatter):
         allow_plpgsql_select_into: bool = False,
         allow_plpgsql_returning_into: bool = False,
     ) -> str:
-        parseable_statement = statement
+        parseable_statement, old_new_returning_restores = (
+            self._protect_old_new_returning(statement)
+        )
         into_restore = None
         returning_into_clause = None
         if allow_plpgsql_returning_into:
@@ -189,7 +191,12 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 "the original statement must be retained."
             )
         for placeholder, original in replacements:
-            formatted = formatted.replace(placeholder, original)
+            formatted = re.sub(
+                re.escape(placeholder),
+                lambda _: original,
+                formatted,
+                flags=re.IGNORECASE,
+            )
         if into_restore is not None:
             marker, original_clause = into_restore
             marker_pattern = re.compile(
@@ -215,7 +222,44 @@ class PostgreSQLFormatter(BaseOutputFormatter):
             formatted = self._attach_plpgsql_returning_into(
                 formatted, returning_into_clause
             )
+        for marker, clause in old_new_returning_restores:
+            marker_pattern = re.compile(
+                rf"\bRETURNING\s+0\s+AS\s+\"?{re.escape(marker)}\"?\s*,",
+                flags=re.IGNORECASE,
+            )
+            if len(marker_pattern.findall(formatted)) != 1:
+                raise OutputFormattingError(
+                    "Could not safely restore PostgreSQL OLD/NEW RETURNING aliases."
+                )
+            formatted = marker_pattern.sub(lambda _: clause, formatted)
         return formatted
+
+    @staticmethod
+    def _protect_old_new_returning(
+        statement: str,
+    ) -> tuple[str, list[tuple[str, str]]]:
+        """Hide PostgreSQL 18+ RETURNING aliases while SQLGlot formats a query."""
+        pattern = re.compile(
+            r"\bRETURNING\s+WITH\s*\(\s*OLD\s+AS\s+"
+            r"(?P<old>\"(?:\"\"|[^\"])+\"|[A-Za-z_][A-Za-z0-9_$]*)\s*,\s*"
+            r"NEW\s+AS\s+"
+            r"(?P<new>\"(?:\"\"|[^\"])+\"|[A-Za-z_][A-Za-z0-9_$]*)\s*\)",
+            flags=re.IGNORECASE,
+        )
+        restores: list[tuple[str, str]] = []
+
+        def replace(match: re.Match[str]) -> str:
+            marker = f"__spmig_old_new_returning_{len(restores)}"
+            while marker.casefold() in statement.casefold():
+                marker = "_" + marker
+            restores.append((
+                marker,
+                f"RETURNING WITH (OLD AS {match.group('old')}, "
+                f"NEW AS {match.group('new')})",
+            ))
+            return f"RETURNING 0 AS {marker},"
+
+        return pattern.sub(replace, statement), restores
 
     @staticmethod
     def _protect_fixed_char_casts(statement: str) -> tuple[str, list[str]]:

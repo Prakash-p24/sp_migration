@@ -93,7 +93,19 @@ class MSSQLStatementConverter:
             key.strip().upper(): value
             for key, value in (function_handlers or {}).items()
         }
-        self.function_handler_options = function_handler_options or {}
+        self.function_handler_options = deepcopy(function_handler_options or {})
+        if "FORMAT" in self.function_handler_options:
+            self.function_handler_options["FORMAT"].setdefault(
+                "variable_types", self.variable_types
+            )
+        for handler in ("TRY_CONVERT", "TRY_CAST"):
+            if handler in self.function_handler_options:
+                self.function_handler_options[handler].setdefault(
+                    "variable_types", self.variable_types
+                )
+                self.function_handler_options[handler].setdefault(
+                    "source_variable_types", self.variable_types
+                )
         self.output_mappings = {
             key.strip().upper(): value
             for key, value in (output_mappings or {}).items()
@@ -584,8 +596,12 @@ class MSSQLStatementConverter:
             return False
 
         try:
+            source_sql = source.original_sql
+            output_into = source.attributes.get("output_into")
+            if statement_kind == StatementKind.UPDATE and isinstance(output_into, dict):
+                source_sql = output_into.get("source_sql_without_output", source_sql)
             postgres_sql = transpile_tsql_statement_to_postgres(
-                self._map_operator_text(source.original_sql),
+                self._map_operator_text(source_sql),
                 statement_kind.value.lower(),
                 variable_names=self.variable_names,
                 function_mappings=self.function_mappings,
