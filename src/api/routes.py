@@ -18,7 +18,6 @@ def migrate_stored_procedure(request: MigrationRequest):
             request.source_code,
             source_dialect=request.source,
             target_dialect=request.target,
-            target_version=request.target_version,
         )
     except MigrationHistoryPersistenceError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

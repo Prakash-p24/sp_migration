@@ -548,12 +548,39 @@ def _rewrite_tsql_string_addition(expression, sqlglot, variable_types: dict[str,
         # translation/fallback handling proceed.
         return expression
 
+    def is_type(node, type_names) -> bool:
+        if node is None:
+            return False
+        inferred_type = getattr(node, "type", None)
+        if inferred_type is not None and inferred_type.is_type(*type_names):
+            return True
+        if isinstance(node, exp.Cast):
+            target_type = node.args.get("to")
+            return bool(
+                target_type is not None
+                and target_type.is_type(*type_names)
+            )
+        return False
+
     def is_text(node) -> bool:
-        return bool(
-            node is not None
-            and node.type is not None
-            and node.is_type(*exp.DataType.TEXT_TYPES)
+        if node is None:
+            return False
+        if isinstance(node, exp.Literal) and node.is_string:
+            return True
+        if isinstance(node, exp.DPipe) or is_type(node, exp.DataType.TEXT_TYPES):
+            return True
+        # Type inference does not propagate through every recursive CTE
+        # reference. Still recognize an addition already proven to be text.
+        return isinstance(node, exp.Add) and is_text(node.this) and is_text(
+            node.expression
         )
+
+    def is_numeric(node) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, exp.Literal) and not node.is_string:
+            return True
+        return is_type(node, exp.DataType.NUMERIC_TYPES)
 
     def visit(node):
         if not isinstance(node, exp.Expression):
@@ -572,8 +599,13 @@ def _rewrite_tsql_string_addition(expression, sqlglot, variable_types: dict[str,
                     ],
                 )
 
-        if isinstance(rewritten, exp.Add) and is_text(node.this) and is_text(
-            node.expression
+        if (
+            isinstance(rewritten, exp.Add)
+            and (is_text(rewritten.this) or is_text(rewritten.expression))
+            and not (
+                is_numeric(rewritten.this)
+                or is_numeric(rewritten.expression)
+            )
         ):
             return exp.DPipe(this=rewritten.this, expression=rewritten.expression)
         return rewritten

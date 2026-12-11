@@ -10,10 +10,6 @@ class MigrationRequest(BaseModel):
 
     source: Literal["mssql", "mysql"] = Field(description="Source SQL dialect")
     target: Literal["postgres"] = Field(description="Target SQL dialect")
-    target_version: Literal["16", "17", "18", "19"] = Field(
-        default="16",
-        description="PostgreSQL major version targeted by generated SQL",
-    )
     source_code: str = Field(
         min_length=1, description="Stored procedure SQL to migrate"
     )
@@ -24,7 +20,6 @@ class MigrationData(BaseModel):
 
     source: str
     target: str
-    target_version: str = "16"
     converted_code: str
     issues: list[dict[str, str]] = Field(default_factory=list)
 

@@ -27,7 +27,6 @@ class MigrationPipeline:
         source_sql: str,
         source_dialect: str,
         target_dialect: str = "postgres",
-        target_version: str = "16",
     ):
         source = source_dialect.strip().lower()
         target = target_dialect.strip().lower()
@@ -41,10 +40,6 @@ class MigrationPipeline:
                 raise ValueError("Unsupported source dialect. Supported values: mssql, mysql.")
             if target != "postgres":
                 raise ValueError("Unsupported target dialect. Supported value: postgres.")
-            if str(target_version) not in {"16", "17", "18", "19"}:
-                raise ValueError(
-                    "Unsupported PostgreSQL target version. Supported majors: 16, 17, 18, 19."
-                )
             if source == "mysql":
                 raise MigrationNotImplementedError(
                     "MySQL parsing is not implemented yet because the project does not "
@@ -77,9 +72,8 @@ class MigrationPipeline:
             )
 
             stage = "sql_generation"
-            generated_code = PostgreSQLGenerator().generate(
-                postgres_ir, target_version=str(target_version)
-            )
+            # The API targets the generator's default PostgreSQL version.
+            generated_code = PostgreSQLGenerator().generate(postgres_ir)
             stage = "sql_formatting"
             formatter = output_formatter_registry.get(target)
             formatting_issues = []
@@ -141,7 +135,6 @@ class MigrationPipeline:
             "data": {
                 "source": source,
                 "target": target,
-                "target_version": str(target_version),
                 "converted_code": converted_code
                 # "issues": formatting_issues,
             },

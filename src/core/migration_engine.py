@@ -14,8 +14,7 @@ class MigrationEngine:
         sql: str,
         source_dialect: str,
         target_dialect: str = "postgres",
-        target_version: str = "16",
     ):
         if self.pipeline is None:
             raise MigrationNotImplementedError("Migration pipeline has not been configured.")
-        return self.pipeline.run(sql, source_dialect, target_dialect, target_version)
+        return self.pipeline.run(sql, source_dialect, target_dialect)

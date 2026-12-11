@@ -114,11 +114,21 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 + pretty_query.replace("\n", "\n" + query_indent)
             )
         else:
+            with_statement_kind = (
+                self._with_statement_kind(statement)
+                if kind == "WITH"
+                else None
+            )
             pretty_statement = self._render_dml(
                 statement,
                 sqlglot,
                 exp,
-                allow_plpgsql_select_into=kind in {"SELECT", "WITH"},
+                # WITH is only a prefix. A WITH ... INSERT must not be
+                # mistaken for PL/pgSQL SELECT ... INTO when its INSERT column
+                # list and SELECT projections contain commas.
+                allow_plpgsql_select_into=(
+                    kind == "SELECT" or with_statement_kind == "SELECT"
+                ),
                 allow_plpgsql_returning_into=kind
                 in {"INSERT", "UPDATE", "DELETE", "MERGE", "WITH"},
             )
@@ -126,6 +136,14 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 "\n", "\n" + indent
             )
         return formatted + (";" if semicolon else "")
+
+    @classmethod
+    def _with_statement_kind(cls, statement: str) -> str | None:
+        """Return the top-level DML keyword following a WITH clause."""
+        for keyword, _, _ in cls._top_level_keyword_positions(statement):
+            if keyword in {"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"}:
+                return keyword
+        return None
 
     def _render_dml(
         self,
