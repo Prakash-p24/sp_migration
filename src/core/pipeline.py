@@ -72,6 +72,7 @@ class MigrationPipeline:
             )
 
             stage = "sql_generation"
+            # The API targets the generator's default PostgreSQL version.
             generated_code = PostgreSQLGenerator().generate(postgres_ir)
             stage = "sql_formatting"
             formatter = output_formatter_registry.get(target)
@@ -134,8 +135,8 @@ class MigrationPipeline:
             "data": {
                 "source": source,
                 "target": target,
-                "converted_code": converted_code,
-                "issues": formatting_issues,
+                "converted_code": converted_code
+                # "issues": formatting_issues,
             },
         }
 

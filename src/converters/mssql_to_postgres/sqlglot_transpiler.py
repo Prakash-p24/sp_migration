@@ -27,6 +27,105 @@ class SQLFragmentTranslationError(ValueError):
 _IDENTIFIER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 
+def strip_tsql_national_string_prefixes(sql: str) -> str:
+    """Remove T-SQL N prefixes from string literals without changing quoted text."""
+    result = []
+    index = 0
+    while index < len(sql):
+        if sql.startswith("--", index):
+            end = sql.find("\n", index + 2)
+            end = len(sql) if end < 0 else end
+            result.append(sql[index:end])
+            index = end
+            continue
+
+        if sql.startswith("/*", index):
+            start = index
+            index += 2
+            depth = 1
+            while index < len(sql) and depth:
+                if sql.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif sql.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            result.append(sql[start:index])
+            continue
+
+        if sql[index] == "'":
+            start = index
+            escape_string = (
+                index > 0
+                and sql[index - 1] in "eE"
+                and (
+                    index == 1
+                    or not (sql[index - 2].isalnum() or sql[index - 2] in "_$")
+                )
+            )
+            index += 1
+            while index < len(sql):
+                if escape_string and sql[index] == "\\" and index + 1 < len(sql):
+                    index += 2
+                    continue
+                if sql[index] == "'":
+                    if index + 1 < len(sql) and sql[index + 1] == "'":
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            result.append(sql[start:index])
+            continue
+
+        if sql[index] in {'"', '['}:
+            opening = sql[index]
+            closing = ']' if opening == '[' else opening
+            start = index
+            index += 1
+            while index < len(sql):
+                if sql[index] == closing:
+                    if index + 1 < len(sql) and sql[index + 1] == closing:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            result.append(sql[start:index])
+            continue
+
+        if sql[index] == "$":
+            delimiter = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|)\$", sql[index:])
+            if delimiter:
+                marker = delimiter.group(0)
+                end = sql.find(marker, index + len(marker))
+                if end >= 0:
+                    end += len(marker)
+                    result.append(sql[index:end])
+                    index = end
+                    continue
+
+        previous_is_identifier = (
+            index > 0
+            and (sql[index - 1].isalnum() or sql[index - 1] in "_$")
+        )
+        if (
+            sql[index] in "nN"
+            and index + 1 < len(sql)
+            and sql[index + 1] == "'"
+            and not previous_is_identifier
+        ):
+            index += 1
+            continue
+
+        result.append(sql[index])
+        index += 1
+
+    return "".join(result)
+
+
 def transpile_tsql_statement_to_postgres(
     sql: str,
     statement_kind: str | None = None,
@@ -39,6 +138,7 @@ def transpile_tsql_statement_to_postgres(
     syntax_handlers: dict[str, str] | None = None,
     syntax_handler_options: dict[str, dict[str, Any]] | None = None,
     remove_select_into: bool = False,
+    json_document_variables: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -54,6 +154,7 @@ def transpile_tsql_statement_to_postgres(
             "SQLGlot is required to translate T-SQL query fragments. Install project dependencies."
         ) from exc
 
+    sql = strip_tsql_national_string_prefixes(sql)
     if statement_kind is None:
         _ensure_generic_statement_is_dml(sql)
 
@@ -165,6 +266,13 @@ def transpile_tsql_statement_to_postgres(
             _rewrite_tsql_string_addition(expression, sqlglot, variable_types or {})
             for expression in expressions
         ]
+        expressions = [
+            _use_cached_json_documents(
+                expression, sqlglot, function_aliases,
+                json_document_variables or {},
+            )
+            for expression in expressions
+        ]
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         expressions = [
             item.transform(
@@ -190,6 +298,10 @@ def transpile_tsql_statement_to_postgres(
             )
             for item in expressions
             if item is not None
+        ]
+        expressions = [
+            _rewrite_isjson_predicates(expression, sqlglot)
+            for expression in expressions
         ]
         expressions = [
             _apply_direct_function_mappings(
@@ -225,6 +337,98 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _rewrite_isjson_predicates(expression, sqlglot):
+    """Use ISJSON's boolean form when it is compared with SQL Server's 0/1 result."""
+    exp = sqlglot.exp
+
+    def unwrap(node):
+        while isinstance(node, exp.Paren):
+            node = node.this
+        return node
+
+    def is_zero_or_one(node):
+        node = unwrap(node)
+        if not isinstance(node, exp.Literal) or node.is_string:
+            return None
+        if node.this == "1":
+            return 1
+        if node.this == "0":
+            return 0
+        return None
+
+    def rewrite(node):
+        if not isinstance(node, (exp.EQ, exp.NEQ)):
+            return node
+
+        left, right = node.this, node.expression
+        function_result = unwrap(left)
+        comparison_value = is_zero_or_one(right)
+        if "mssql_isjson_predicate" not in getattr(function_result, "meta", {}):
+            function_result = unwrap(right)
+            comparison_value = is_zero_or_one(left)
+        if (
+            "mssql_isjson_predicate" not in getattr(function_result, "meta", {})
+            or comparison_value is None
+        ):
+            return node
+
+        predicate = sqlglot.parse_one(
+            function_result.meta["mssql_isjson_predicate"], read="postgres"
+        )
+        negate = (isinstance(node, exp.EQ) and comparison_value == 0) or (
+            isinstance(node, exp.NEQ) and comparison_value == 1
+        )
+        return exp.Not(this=predicate) if negate else predicate
+
+    return expression.transform(rewrite)
+
+
+def transpile_tsql_expression_to_postgres(
+    expression: str,
+    variable_names: dict[str, str] | None = None,
+    function_handlers: dict[str, str] | None = None,
+    datatype_mappings: dict[str, str] | None = None,
+    function_handler_options: dict[str, dict[str, Any]] | None = None,
+    function_mappings: dict[str, str] | None = None,
+    variable_types: dict[str, str] | None = None,
+    json_document_variables: dict[str, str] | None = None,
+) -> str:
+    """Translate one T-SQL expression using the statement handler pipeline."""
+    try:
+        import sqlglot
+        from sqlglot import exp
+    except ImportError as exc:  # pragma: no cover - dependency/configuration failure
+        raise SQLFragmentTranslationError(
+            "SQLGlot is required to translate T-SQL expressions. Install project dependencies."
+        ) from exc
+
+    translated = transpile_tsql_statement_to_postgres(
+        f"SELECT ({expression}) AS __codex_expression",
+        statement_kind="select",
+        variable_names=variable_names,
+        function_handlers=function_handlers,
+        datatype_mappings=datatype_mappings,
+        function_handler_options=function_handler_options,
+        function_mappings=function_mappings,
+        variable_types=variable_types,
+        json_document_variables=json_document_variables,
+    )
+    try:
+        select = sqlglot.parse_one(translated, read="postgres")
+    except Exception as exc:
+        raise SQLFragmentTranslationError(
+            f"SQLGlot could not read the translated expression: {exc}"
+        ) from exc
+    if not isinstance(select, exp.Select) or len(select.expressions) != 1:
+        raise SQLFragmentTranslationError(
+            "Expected one translated expression in the SQLGlot SELECT result."
+        )
+    projection = select.expressions[0]
+    if isinstance(projection, exp.Alias):
+        projection = projection.this
+    return projection.sql(dialect="postgres")
 
 
 def _apply_maxrecursion_limit(expression, limit: int, exp):
@@ -344,12 +548,39 @@ def _rewrite_tsql_string_addition(expression, sqlglot, variable_types: dict[str,
         # translation/fallback handling proceed.
         return expression
 
+    def is_type(node, type_names) -> bool:
+        if node is None:
+            return False
+        inferred_type = getattr(node, "type", None)
+        if inferred_type is not None and inferred_type.is_type(*type_names):
+            return True
+        if isinstance(node, exp.Cast):
+            target_type = node.args.get("to")
+            return bool(
+                target_type is not None
+                and target_type.is_type(*type_names)
+            )
+        return False
+
     def is_text(node) -> bool:
-        return bool(
-            node is not None
-            and node.type is not None
-            and node.is_type(*exp.DataType.TEXT_TYPES)
+        if node is None:
+            return False
+        if isinstance(node, exp.Literal) and node.is_string:
+            return True
+        if isinstance(node, exp.DPipe) or is_type(node, exp.DataType.TEXT_TYPES):
+            return True
+        # Type inference does not propagate through every recursive CTE
+        # reference. Still recognize an addition already proven to be text.
+        return isinstance(node, exp.Add) and is_text(node.this) and is_text(
+            node.expression
         )
+
+    def is_numeric(node) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, exp.Literal) and not node.is_string:
+            return True
+        return is_type(node, exp.DataType.NUMERIC_TYPES)
 
     def visit(node):
         if not isinstance(node, exp.Expression):
@@ -368,8 +599,13 @@ def _rewrite_tsql_string_addition(expression, sqlglot, variable_types: dict[str,
                     ],
                 )
 
-        if isinstance(rewritten, exp.Add) and is_text(node.this) and is_text(
-            node.expression
+        if (
+            isinstance(rewritten, exp.Add)
+            and (is_text(rewritten.this) or is_text(rewritten.expression))
+            and not (
+                is_numeric(rewritten.this)
+                or is_numeric(rewritten.expression)
+            )
         ):
             return exp.DPipe(this=rewritten.this, expression=rewritten.expression)
         return rewritten
@@ -648,14 +884,14 @@ def extract_tsql_data_types(sql: str) -> set[str]:
 
     expressions = sqlglot.parse(sql, read="tsql", error_level=ErrorLevel.IGNORE)
     return {
-        # Do not serialize with the T-SQL dialect here: SQLGlot's T-SQL
-        # generator canonicalizes aliases such as INT -> INTEGER and
-        # DECIMAL -> NUMERIC. Those are target spellings and no longer match
-        # the source_value keys in the mapping database.
-        data_type.sql()
+        spelling
         for expression in expressions
         if expression is not None
         for data_type in expression.find_all(sqlglot.exp.DataType)
+        for spelling in {
+            data_type.sql(),
+            data_type.sql(dialect="tsql"),
+        }
     }
 
 
@@ -690,6 +926,35 @@ def _apply_function_handler(
         )
     except FunctionHandlerError as exc:
         raise SQLFragmentTranslationError(str(exc)) from exc
+
+
+def _use_cached_json_documents(expression, sqlglot, aliases, cache_variables):
+    """Replace JSON_VALUE's repeated text argument with its procedure JSONB local."""
+    if not cache_variables:
+        return expression
+    exp = sqlglot.exp
+
+    def replace(node):
+        if not isinstance(node, exp.Anonymous):
+            return node
+        if aliases.get(str(node.this).upper()) != "JSON_VALUE" or len(node.expressions) != 2:
+            return node
+        source = node.expressions[0]
+        if isinstance(source, exp.Column):
+            name = source.name
+        elif isinstance(source, exp.Identifier):
+            name = source.this
+        else:
+            return node
+        cache_name = cache_variables.get(name.casefold())
+        if not cache_name:
+            return node
+        cached_document = exp.Column(this=exp.to_identifier(cache_name))
+        cached_document.meta["mssql_jsonb_cached"] = True
+        node.set("expressions", [cached_document, node.expressions[1]])
+        return node
+
+    return expression.transform(replace)
 
 
 def find_mapped_function_calls(

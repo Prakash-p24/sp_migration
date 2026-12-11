@@ -5301,6 +5301,7 @@ keyword
     | ACTIVE
     | ADD // ?
     | ADDRESS
+    | PUBLIC
     | AES_128
     | AES_192
     | AES_256
