@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -276,6 +277,133 @@ def _datepart(call: _FunctionCall):
     return exp.Extract(this=exp.Var(this=unit), expression=args[1].copy())
 
 
+def _choose(call: _FunctionCall):
+    """Render SQL Server CHOOSE as a configured PostgreSQL CASE expression."""
+    args, exp = call.arguments, call.exp
+    if len(args) < 2:
+        raise FunctionHandlerError(
+            "CHOOSE requires an index and at least one choice expression."
+        )
+
+    target_kind = str(call.options.get("target_kind", "")).strip().upper()
+    if target_kind != "CASE":
+        raise FunctionHandlerError(
+            "CHOOSE requires target_kind='CASE' in handler metadata."
+        )
+
+    index_base = call.options.get("index_base")
+    if isinstance(index_base, bool) or not isinstance(index_base, int):
+        raise FunctionHandlerError(
+            "CHOOSE requires an integer index_base in handler metadata."
+        )
+
+    index_type = call.options.get("index_type")
+    if not isinstance(index_type, str) or not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_ ]*", index_type.strip()
+    ):
+        raise FunctionHandlerError(
+            "CHOOSE requires a valid index_type in handler metadata."
+        )
+
+    out_of_range = str(call.options.get("out_of_range", "")).strip().upper()
+    if out_of_range != "NULL":
+        raise FunctionHandlerError(
+            "CHOOSE currently requires out_of_range='NULL' in handler metadata."
+        )
+
+    index = exp.Cast(
+        this=args[0].copy(),
+        to=exp.DataType.build(index_type),
+    )
+    choices = [
+        exp.If(
+            this=exp.Literal.number(index_base + offset),
+            true=choice.copy(),
+        )
+        for offset, choice in enumerate(args[1:])
+    ]
+    return exp.Case(this=index, ifs=choices, default=exp.Null())
+
+
+def _try_convert(call: _FunctionCall):
+    """Use configured input validation before applying a mapped PostgreSQL cast."""
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError(
+            "TRY_CONVERT/TRY_CAST currently requires a target type and value; "
+            "TRY_CONVERT style arguments need an explicit style mapping."
+        )
+
+    options = call.options
+    validation_function = options.get("validation_function")
+    if not isinstance(validation_function, str) or not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*",
+        validation_function,
+    ):
+        raise FunctionHandlerError(
+            f"{call.source_name} requires validation_function in handler metadata."
+        )
+    input_type = options.get("validation_input_type")
+    if not isinstance(input_type, str) or not input_type.strip():
+        raise FunctionHandlerError(
+            f"{call.source_name} requires validation_input_type in handler metadata."
+        )
+    failure_value = str(options.get("failure_value", "")).strip().upper()
+    if failure_value != "NULL":
+        raise FunctionHandlerError(
+            f"{call.source_name} currently requires failure_value='NULL' in handler metadata."
+        )
+
+    source_type = args[0].sql()
+    datatype_converter = MSSQLDataTypeConverter(call.datatype_mappings)
+    target_type, found_mapping = datatype_converter.convert_with_status(source_type)
+    if not found_mapping:
+        # SQLGlot can canonicalize source aliases before the handler runs.
+        # Accept the AST type if it already matches a configured mapping target.
+        normalized_type = " ".join(source_type.upper().split())
+        configured_targets = {
+            " ".join(str(target).upper().split())
+            for target in call.datatype_mappings.values()
+        }
+        if normalized_type not in configured_targets:
+            raise FunctionHandlerError(
+                f"{call.source_name} target type {source_type!r} has no database type mapping."
+            )
+        target_type = source_type
+
+    target = exp.DataType.build(target_type, dialect="postgres")
+    validation_value = exp.Cast(
+        this=args[1].copy(),
+        to=exp.DataType.build(input_type, dialect="postgres"),
+    )
+    validation = exp.Anonymous(
+        this=validation_function,
+        expressions=[validation_value, exp.Literal.string(target_type)],
+    )
+    converted = exp.Cast(this=args[1].copy(), to=target)
+    return exp.Case(
+        ifs=[exp.If(this=validation, true=converted)],
+        default=exp.Null(),
+    )
+
+
+def _try_cast(call: _FunctionCall):
+    """Translate TRY_CAST with the same configured safe-cast policy as TRY_CONVERT."""
+    args, exp = call.arguments, call.exp
+    # Once the function name is markerized for handler dispatch, SQLGlot
+    # parses `TRY_CAST(value AS type)` as one Alias-shaped argument.
+    if len(args) == 1 and isinstance(args[0], exp.Alias):
+        alias = args[0].args.get("alias")
+        value = args[0].this
+        if alias is None or value is None:
+            raise FunctionHandlerError("TRY_CAST has an unsupported argument shape.")
+        target_type = exp.DataType.build(alias.sql(), dialect="tsql")
+        return _try_convert(
+            call._replace(arguments=[target_type, value])
+        )
+    return _try_convert(call)
+
+
 def _convert(call: _FunctionCall):
     args, exp = call.arguments, call.exp
     if len(args) not in {2, 3}:
@@ -357,6 +485,127 @@ def _datename(call: _FunctionCall):
         expressions=[args[1].copy(), exp.Literal.string(pattern)],
     )
     return formatted
+
+def _format_pattern(call: _FunctionCall, format_key: str):
+    """Resolve a seeded literal pattern or build one from a seeded template."""
+    options = call.options
+    args = call.arguments
+    if len(args) == 3:
+        culture_value = args[2]
+        if not isinstance(culture_value, call.exp.Literal) or not culture_value.is_string:
+            raise FunctionHandlerError("FORMAT culture must be a string literal.")
+        culture = str(culture_value.this)
+        patterns = options.get("culture_patterns", {})
+        templates = options.get("culture_templates", {})
+        patterns = next(
+            (value for key, value in patterns.items()
+             if str(key).casefold() == culture.casefold()),
+            None,
+        ) if isinstance(patterns, dict) else None
+        templates = next(
+            (value for key, value in templates.items()
+             if str(key).casefold() == culture.casefold()),
+            None,
+        ) if isinstance(templates, dict) else None
+        if not isinstance(patterns, dict) or not isinstance(templates, dict):
+            raise FunctionHandlerError(
+                f"FORMAT culture {culture!r} does not have complete PostgreSQL mappings."
+            )
+    else:
+        patterns = options.get("format_patterns", {})
+        templates = options.get("format_templates", {})
+        if not isinstance(patterns, dict) or not isinstance(templates, dict):
+            raise FunctionHandlerError("FORMAT mapping metadata must be dictionaries.")
+
+    pattern = patterns.get(format_key)
+    multiplier = 1
+    if isinstance(pattern, dict):
+        multiplier = pattern.get("multiplier", 1)
+        pattern = pattern.get("pattern")
+    if pattern is not None:
+        if not isinstance(pattern, str) or not pattern:
+            raise FunctionHandlerError(
+                f"FORMAT string {format_key!r} has an invalid configured pattern."
+            )
+        return pattern, multiplier, None
+
+    match = re.fullmatch(r"([A-Za-z])(\d*)", format_key)
+    template = templates.get(match.group(1)) if match else None
+    if not isinstance(template, dict):
+        raise FunctionHandlerError(
+            f"FORMAT string {format_key!r} has no configured mapping."
+        )
+    try:
+        precision = int(match.group(2)) if match.group(2) else int(
+            template.get("default_precision", 2)
+        )
+        max_precision = int(template.get("max_precision", 38))
+    except (TypeError, ValueError) as exc:
+        raise FunctionHandlerError(f"Invalid FORMAT precision in {format_key!r}.") from exc
+    if not 0 <= precision <= max_precision:
+        raise FunctionHandlerError(
+            f"FORMAT precision {precision} exceeds the configured limit ({max_precision})."
+        )
+
+    integer = template.get("integer_pattern")
+    prefix = template.get("prefix", "")
+    suffix = template.get("suffix", "")
+    decimal = template.get("decimal_token", "D")
+    digit = template.get("fraction_digit", "0")
+    exponent = template.get("exponent_token", "")
+    if not isinstance(integer, str) or not integer:
+        raise FunctionHandlerError(f"FORMAT template {match.group(1)!r} has no integer pattern.")
+    if any(not isinstance(item, str) for item in (prefix, suffix, decimal, digit, exponent)):
+        raise FunctionHandlerError(f"FORMAT template {match.group(1)!r} contains invalid fields.")
+    if precision and (not decimal or digit not in {"0", "9"}):
+        raise FunctionHandlerError(f"FORMAT template {match.group(1)!r} has invalid precision fields.")
+
+    pattern = (
+        prefix + integer
+        + (decimal + digit * precision if precision else "")
+        + exponent + suffix
+    )
+    return pattern, template.get("multiplier", 1), template
+
+
+def _format(call: _FunctionCall):
+    """Translate SQL Server FORMAT() to a configured PostgreSQL TO_CHAR()."""
+    args = call.arguments
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError(
+            "FORMAT requires a value, a literal format string, and optional culture."
+        )
+    format_value = args[1]
+    if not isinstance(format_value, call.exp.Literal) or not format_value.is_string:
+        raise FunctionHandlerError("FORMAT requires a literal format string.")
+    format_key = str(format_value.this)
+    if not format_key:
+        raise FunctionHandlerError("FORMAT requires a non-empty format string.")
+
+    pattern, multiplier, template = _format_pattern(call, format_key)
+    if not isinstance(pattern, str) or not pattern:
+        raise FunctionHandlerError(f"FORMAT string {format_key!r} has an invalid mapping.")
+    if (
+        isinstance(multiplier, bool)
+        or not isinstance(multiplier, (int, float))
+        or (isinstance(multiplier, float) and not math.isfinite(multiplier))
+    ):
+        raise FunctionHandlerError("FORMAT mapping multiplier must be a finite number.")
+
+    value = args[0].copy()
+    if multiplier != 1:
+        value = call.exp.Mul(
+            this=value,
+            expression=call.exp.Literal.number(str(multiplier)),
+        )
+    formatted = call.exp.Anonymous(
+        this=_configured_function_name(call, "format_function"),
+        expressions=[value, call.exp.Literal.string(pattern)],
+    )
+    if template and template.get("lowercase_result"):
+        return call.exp.Lower(this=formatted)
+    return formatted
+
 
 
 def _isnumeric(call: _FunctionCall):
@@ -517,6 +766,132 @@ def _stuff(call: _FunctionCall):
         },
         exp,
     )
+
+
+def _patindex_regex(pattern: str) -> str:
+    """Translate a literal SQL Server PATINDEX pattern to PostgreSQL regex.
+
+    A leading `%` is omitted from the regex so REGEXP_INSTR reports the start
+    of the matched pattern rather than position 1.
+    """
+    leading_wildcard = pattern.startswith("%")
+    trailing_wildcard = pattern.endswith("%")
+    body = pattern
+    if leading_wildcard:
+        body = body.lstrip("%")
+    if trailing_wildcard:
+        body = body.rstrip("%")
+
+    translated = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "%":
+            translated.append(".*")
+            index += 1
+            continue
+        if char == "_":
+            translated.append(".")
+            index += 1
+            continue
+        if char == "[":
+            end = body.find("]", index + 1)
+            if end < 0:
+                raise FunctionHandlerError(
+                    "PATINDEX pattern contains an unterminated character class."
+                )
+            members = body[index + 1:end]
+            if not members or not re.fullmatch(r"\^?[A-Za-z0-9 -]+", members):
+                raise FunctionHandlerError(
+                    f"PATINDEX character class [{members}] is not supported safely."
+                )
+            translated.append("[" + members + "]")
+            index = end + 1
+            continue
+        if char == "]":
+            raise FunctionHandlerError(
+                "PATINDEX pattern contains a closing bracket without an opening bracket."
+            )
+        translated.append(re.escape(char))
+        index += 1
+
+    regex = "".join(translated)
+    if not leading_wildcard:
+        regex = "^" + regex
+    if not trailing_wildcard:
+        regex += "$"
+    return regex
+
+
+def _patindex(call: _FunctionCall):
+    """Translate SQL Server PATINDEX using the configured PostgreSQL functions."""
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("PATINDEX requires a pattern and an expression.")
+
+    result_type = call.options.get("result_type")
+    if not isinstance(result_type, str) or not result_type.strip():
+        raise FunctionHandlerError("PATINDEX requires result_type in handler metadata.")
+
+    if isinstance(args[0], exp.Null):
+        return exp.Cast(
+            this=exp.Null(),
+            to=exp.DataType.build(result_type, dialect="postgres"),
+        )
+    if not isinstance(args[0], exp.Literal) or not args[0].is_string:
+        raise FunctionHandlerError(
+            "PATINDEX requires a string-literal pattern so SQL Server wildcards "
+            "can be translated safely."
+        )
+
+    pattern = str(args[0].this)
+    if len(pattern) > 8000:
+        raise FunctionHandlerError("PATINDEX patterns cannot exceed 8000 characters.")
+
+    substring_function = _configured_function_name(call, "substring_function")
+    regex_function = _configured_function_name(call, "regex_function")
+    case_insensitive = call.options.get("case_insensitive", False)
+    if not isinstance(case_insensitive, bool):
+        raise FunctionHandlerError("PATINDEX case_insensitive must be a boolean.")
+    regex_flags = call.options.get("regex_flags", "")
+    if not isinstance(regex_flags, str):
+        raise FunctionHandlerError("PATINDEX regex_flags must be a string.")
+    if case_insensitive and "i" not in regex_flags:
+        regex_flags += "i"
+
+    leading = pattern.startswith("%")
+    trailing = pattern.endswith("%")
+    body = pattern.lstrip("%") if leading else pattern
+    body = body.rstrip("%") if trailing else body
+    is_simple_substring = (
+        leading
+        and trailing
+        and not any(token in body for token in ("%", "_", "[", "]"))
+    )
+    expression = args[1].copy()
+
+    if is_simple_substring:
+        needle = exp.Literal.string(body)
+        if case_insensitive:
+            expression = exp.Lower(this=expression)
+            needle = exp.Lower(this=needle)
+        return exp.Anonymous(
+            this=substring_function,
+            expressions=[expression, needle],
+        )
+
+    regex = _patindex_regex(pattern)
+    regex_args = [expression, exp.Literal.string(regex)]
+    if regex_flags:
+        # PostgreSQL REGEXP_INSTR positional arguments before flags are
+        # start=1, occurrence=1, endoption=0.
+        regex_args.extend([
+            exp.Literal.number(1),
+            exp.Literal.number(1),
+            exp.Literal.number(0),
+            exp.Literal.string(regex_flags),
+        ])
+    return exp.Anonymous(this=regex_function, expressions=regex_args)
 
 
 def _parse_json_path(path, exp, *, allow_append: bool = False):
@@ -766,11 +1141,13 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "datediff_handler": _datediff,
     "datediff_big_handler": _datediff,
     "datepart_handler": _datepart,
+    "choose_handler": _choose,
     "year_conversion": _date_part_integer("YEAR"),
     "month_conversion": _date_part_integer("MONTH"),
     "day_conversion": _date_part_integer("DAY"),
     "convert_handler": _convert,
     "datename_handler": _datename,
+    "format_handler": _format,
     "isnumeric_handler": _isnumeric,
     "charindex_handler": _charindex,
     "timefromparts_handler": _timefromparts,
@@ -790,22 +1167,9 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
         "ISDATE depends on SQL Server language/dateformat and cannot be "
         "represented by a generic PostgreSQL cast."
     ),
-    "try_convert_handler": (
-        "TRY_CONVERT needs a safe-cast helper that catches PostgreSQL input "
-        "errors and depends on target type semantics."
-    ),
-    "try_cast_handler": (
-        "TRY_CAST needs a safe-cast helper that catches PostgreSQL input "
-        "errors and depends on target type semantics."
-    ),
-    "format_handler": (
-        "FORMAT uses .NET culture and format strings; convert its "
-        "format/culture explicitly."
-    ),
-    "patindex_handler": (
-        "PATINDEX wildcard semantics require translating SQL Server patterns "
-        "to PostgreSQL regular expressions."
-    ),
+    "try_convert_handler": _try_convert,
+    "try_cast_handler": _try_cast,
+    "patindex_handler": _patindex,
     "openjson_handler": (
         "OPENJSON is a table-valued function with schema and type-conversion "
         "semantics not represented by this expression IR."

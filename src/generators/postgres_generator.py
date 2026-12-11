@@ -31,6 +31,11 @@ class PostgreSQLGenerator(BaseGenerator):
         self._syntax_rules = (
             node.metadata.get("conversion_mappings", {}).get("available", {}).get("syntax_rules", {})
         )
+        self._temp_table_rules = (
+            node.metadata.get("conversion_mappings", {})
+            .get("available", {})
+            .get("temp_tables", {})
+        )
         self._datatype_converter = MSSQLDataTypeConverter(
             node.metadata.get("conversion_mappings", {})
             .get("available", {})
@@ -48,14 +53,27 @@ class PostgreSQLGenerator(BaseGenerator):
                 "FUNCTION_HANDLER_NOT_FOUND",
                 "FUNCTION_HANDLER_REQUIRES_REVIEW",
                 "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
+                "DATABASE_MAPPING_REQUIRES_REVIEW",
                 "OUTPUT_MAPPING_NOT_FOUND",
                 "OUTPUT_SEMANTIC_TRANSLATION_FAILED",
             }
         ]
         if blocking_warnings:
+            details = sorted({
+                ": ".join(
+                    part
+                    for part in (
+                        item.get("code", ""),
+                        item.get("construct", ""),
+                        item.get("message", ""),
+                    )
+                    if part
+                )
+                for item in blocking_warnings
+            })
             raise PostgreSQLGenerationError(
                 "Cannot safely generate SQL while conversion warnings remain: "
-                + ", ".join(sorted({item["code"] for item in blocking_warnings}))
+                + "; ".join(details)
             )
         node.parameters = [
             parameter
@@ -135,12 +153,65 @@ class PostgreSQLGenerator(BaseGenerator):
             rendered_columns.append(f"{name} {column['target_data_type']}")
         pad = "    " * indent
         table = self._quote(target_name)
-        return [
-            pad + f"DROP TABLE IF EXISTS pg_temp.{table};",
+        rule = self._temp_table_rule("@TABLE_VARIABLE")
+        create_prefix = self._temp_table_create_prefix(rule)
+        commit_clause = self._temp_table_commit_clause(rule)
+        drop_before_create = bool(rule.get("drop_before_create", False))
+        lines = []
+        if drop_before_create:
+            drop_rule = self._temp_table_rules.get("TEMP TABLE DROP", {})
+            drop_prefix = str(drop_rule.get("target", "")).strip()
+            if not drop_prefix:
+                raise PostgreSQLGenerationError(
+                    "The database mapping for dropping a temporary table is missing."
+                )
+            lines.append(pad + f"{drop_prefix} pg_temp.{table};")
+        lines.append(
             pad
-            + f"CREATE TEMP TABLE {table} "
-            + f"({', '.join(rendered_columns)}) ON COMMIT DROP;",
-        ]
+            + f"{create_prefix} {table} "
+            + f"({', '.join(rendered_columns)}){commit_clause};"
+        )
+        return lines
+
+    def _temp_table_rule(self, source_key: str) -> dict:
+        rule = self._temp_table_rules.get(source_key.upper())
+        if not isinstance(rule, dict) or not rule:
+            raise PostgreSQLGenerationError(
+                f"The database temp-table mapping for {source_key} is missing."
+            )
+        return rule
+
+    @staticmethod
+    def _temp_table_create_prefix(rule: dict) -> str:
+        target = str(rule.get("target", "")).strip()
+        if not re.fullmatch(r"CREATE\s+TEMP(?:ORARY)?\s+TABLE", target, re.IGNORECASE):
+            raise PostgreSQLGenerationError(
+                f"Invalid PostgreSQL temporary-table creation mapping: {target!r}."
+            )
+        return target
+
+    @staticmethod
+    def _temp_table_commit_clause(rule: dict) -> str:
+        policy = str(rule.get("on_commit", "")).strip().upper()
+        if not policy:
+            return ""
+        if policy not in {"PRESERVE ROWS", "DELETE ROWS", "DROP"}:
+            raise PostgreSQLGenerationError(
+                f"Invalid temporary-table ON COMMIT policy: {policy!r}."
+            )
+        return f" ON COMMIT {policy}"
+
+    @staticmethod
+    def _temp_table_message(rule: dict, name: str) -> str:
+        lines = rule.get("message_lines", [])
+        if not isinstance(lines, list):
+            raise PostgreSQLGenerationError(
+                "Temporary-table message_lines mapping must be a list."
+            )
+        return "\n".join(
+            "-- " + str(line).replace("{name}", name)
+            for line in lines
+        )
 
     def _table_variable_column_name(self, column: dict) -> str:
         name = str(column.get("name", "")).strip()
@@ -343,7 +414,7 @@ class PostgreSQLGenerator(BaseGenerator):
             return [pad + ("EXIT;" if kind == StatementKind.BREAK else "CONTINUE;")]
         if kind == StatementKind.TEMPORARY_OBJECT:
             rendered = self._render_temp_object(str(attrs.get("source_sql", "")))
-            return [pad + rendered + ";"] if rendered else []
+            return self._format_sql_statement(rendered, pad) if rendered else []
         if kind in {StatementKind.CURSOR, StatementKind.DYNAMIC_SQL, StatementKind.GOTO, StatementKind.OTHER, StatementKind.HANDLER}:
             raise PostgreSQLGenerationError(
                 f"PostgreSQL rendering for {kind.value} has not been implemented."
@@ -359,6 +430,10 @@ class PostgreSQLGenerator(BaseGenerator):
         ):
             raise PostgreSQLGenerationError(
                 "TOP PERCENT and TOP WITH TIES need additional ordering semantics and are not yet generated."
+            )
+        if sqlglot_sql is None and attrs.get("has_cte"):
+            raise PostgreSQLGenerationError(
+                "SQLGlot could not translate a SELECT with a CTE; the IR fallback would omit the CTE."
             )
         if sqlglot_sql is None and re.search(
             r"\b(OPTION|UNION|EXCEPT|INTERSECT|APPLY|PIVOT|UNPIVOT)\b",
@@ -376,6 +451,26 @@ class PostgreSQLGenerator(BaseGenerator):
                 statement,
                 lambda: self._render_select_from_ir(statement, intent),
             )
+
+        if intent == SelectIntent.INTO_TABLE.value:
+            into_target = str(attrs.get("into") or "").strip()
+            if not into_target:
+                raise PostgreSQLGenerationError("SELECT INTO IR has no target table.")
+            if into_target.startswith("#"):
+                source_key = "##GLOBAL_TEMP" if into_target.startswith("##") else "#LOCAL_TEMP"
+                rule = self._temp_table_rule(source_key)
+                target = self._identifier_path(into_target)
+                prefix = self._temp_table_create_prefix(rule)
+                commit_clause = self._temp_table_commit_clause(rule)
+            else:
+                target = self._render_table(into_target)
+                prefix = "CREATE TABLE"
+                commit_clause = ""
+            sql = f"{prefix} {target}{commit_clause} AS\n{sql.rstrip().rstrip(';')}"
+            if into_target.startswith("#"):
+                message = self._temp_table_message(rule, into_target.lstrip("#"))
+                if message:
+                    sql = f"{message}\n{sql}"
 
         if intent == SelectIntent.RESULT_SET.value:
             try:
@@ -454,19 +549,6 @@ class PostgreSQLGenerator(BaseGenerator):
                     "TOP count must be a numeric literal or a simple PL/pgSQL variable."
                 )
             sql += f"\n    {row_limit_keyword} {limit}"
-        if intent == SelectIntent.INTO_TABLE.value or attrs.get("into"):
-            into_target = str(attrs.get("into") or "").strip()
-            if not into_target:
-                raise PostgreSQLGenerationError("SELECT INTO IR has no target table.")
-            if into_target.startswith("#"):
-                table_name = into_target[1:]
-                target = self._quote(table_name)
-                prefix = "CREATE TEMP TABLE"
-            else:
-                target = self._render_table(into_target)
-                prefix = "CREATE TABLE"
-            commit_clause = " ON COMMIT DROP" if into_target.startswith("#") else ""
-            sql = f"{prefix} {target}{commit_clause} AS\n{sql}"
         return sql
 
     @staticmethod
@@ -477,9 +559,33 @@ class PostgreSQLGenerator(BaseGenerator):
         """Use the converted SQL fragment when present, otherwise render the IR."""
         postgres_sql = statement.metadata.get("postgres_sql")
         if postgres_sql is not None:
+            if statement.statement_type == StatementKind.UPDATE:
+                postgres_sql = self._unqualify_update_targets(postgres_sql)
             return postgres_sql
         self._ensure_ir_fallback_safe(statement)
         return fallback()
+
+    @staticmethod
+    def _unqualify_update_targets(sql: str) -> str:
+        """Remove relation qualifiers from PostgreSQL UPDATE assignment targets."""
+        try:
+            import sqlglot
+            from sqlglot import exp
+
+            expression = sqlglot.parse_one(sql, read="postgres")
+            if not isinstance(expression, exp.Update):
+                return sql
+            for assignment in expression.expressions:
+                target = assignment.this
+                if isinstance(target, exp.Column):
+                    target.set("db", None)
+                    target.set("catalog", None)
+                    target.set("table", None)
+            return expression.sql(dialect="postgres")
+        except Exception as exc:
+            raise PostgreSQLGenerationError(
+                "Could not safely normalize UPDATE assignment targets in translated PostgreSQL SQL."
+            ) from exc
 
     def _ensure_ir_fallback_safe(self, statement: Statement) -> None:
         """Reject source clauses the current IR renderer would otherwise omit."""
@@ -508,7 +614,10 @@ class PostgreSQLGenerator(BaseGenerator):
         if not assignments:
             raise PostgreSQLGenerationError("UPDATE IR has no SET assignments.")
         set_clause = ", ".join(
-            f"{self._identifier_path(key)} = {self._fragment(str(value))}"
+            # PostgreSQL does not allow the target table or its alias to
+            # qualify a column on the left side of SET (although qualifiers
+            # remain valid in the right side and in WHERE/FROM clauses).
+            f"{self._identifier_path(str(key).rsplit('.', 1)[-1])} = {self._fragment(str(value))}"
             for key, value in assignments.items()
         )
         sql = f"UPDATE {table} SET {set_clause}"
@@ -642,6 +751,11 @@ class PostgreSQLGenerator(BaseGenerator):
 
     def _render_temp_object(self, source_sql: str) -> str:
         sql = self._fragment(source_sql)
+        create_match = re.match(
+            r"\s*CREATE\s+TABLE\s+(##|#)([A-Za-z_][\w$]*)",
+            sql,
+            re.IGNORECASE,
+        )
         create_temp = re.match(r"\s*CREATE\s+TABLE\s+#", sql, re.IGNORECASE)
         drop_temp = re.match(r"\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#", sql, re.IGNORECASE)
         if drop_temp and self._has_opened_result_cursor:
@@ -649,15 +763,51 @@ class PostgreSQLGenerator(BaseGenerator):
             # procedure returns. ON COMMIT DROP below performs the cleanup
             # after the caller fetches and closes the cursor.
             return ""
+        if re.match(r"\s*DROP\s+TABLE\b", sql, re.IGNORECASE) and not drop_temp:
+            # SQL Server's single-statement DROP TABLE form is also valid in
+            # PostgreSQL. _fragment above still converts bracketed identifiers.
+            return sql.rstrip().rstrip(";")
         if create_temp:
+            if create_match is None:
+                raise PostgreSQLGenerationError(
+                    f"Cannot safely read SQL Server temp table name from: {source_sql}"
+                )
+            marker, name = create_match.groups()
+            source_key = "##GLOBAL_TEMP" if marker == "##" else "#LOCAL_TEMP"
+            rule = self._temp_table_rule(source_key)
+            create_prefix = self._temp_table_create_prefix(rule)
             sql = self._map_temp_table_types(sql)
-        sql = re.sub(r"\bCREATE\s+TABLE\s+#", "CREATE TEMP TABLE ", sql, flags=re.IGNORECASE)
-        sql = re.sub(r"\bDROP\s+TABLE\s+#", "DROP TABLE IF EXISTS ", sql, flags=re.IGNORECASE)
-        if create_temp and not re.search(r"\bON\s+COMMIT\b", sql, re.IGNORECASE):
-            sql = sql.rstrip().rstrip(";") + " ON COMMIT DROP"
+            sql = re.sub(
+                r"\bCREATE\s+TABLE\s+#{1,2}",
+                create_prefix + " ",
+                sql,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            commit_clause = self._temp_table_commit_clause(rule)
+            if commit_clause and not re.search(r"\bON\s+COMMIT\b", sql, re.IGNORECASE):
+                sql = sql.rstrip().rstrip(";") + commit_clause
+        elif drop_temp:
+            rule = self._temp_table_rule("TEMP TABLE DROP")
+            drop_prefix = str(rule.get("target", "")).strip()
+            if not re.fullmatch(r"DROP\s+TABLE\s+IF\s+EXISTS", drop_prefix, re.IGNORECASE):
+                raise PostgreSQLGenerationError(
+                    f"Invalid PostgreSQL temporary-table drop mapping: {drop_prefix!r}."
+                )
+            sql = re.sub(
+                r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#{1,2}",
+                drop_prefix + " ",
+                sql,
+                count=1,
+                flags=re.IGNORECASE,
+            )
         if sql == source_sql:
             raise PostgreSQLGenerationError(f"Cannot translate temporary object statement: {source_sql}")
-        return sql.rstrip(";")
+        sql = sql.rstrip(";")
+        if create_match:
+            message = self._temp_table_message(rule, name)
+            return f"{message}\n{sql}" if message else sql
+        return sql
 
     def _map_temp_table_types(self, sql: str) -> str:
         """Apply seeded SQL Server type mappings in raw #temp table DDL."""
@@ -713,8 +863,10 @@ class PostgreSQLGenerator(BaseGenerator):
 
     @classmethod
     def _identifier_path(cls, name: str) -> str:
+        name = re.sub(r"^tempdb\s*\.\s*\.\s*##", "##", name.strip(), flags=re.IGNORECASE)
         parts = re.findall(r"\[([^\]]+)\]|([^\.\[\]]+)", name.strip())
         values = [(left or right).strip() for left, right in parts]
+        values = [part.lstrip("#") if part.startswith("#") else part for part in values]
         if not values:
             raise PostgreSQLGenerationError("SQL identifier is missing in IR.")
         return ".".join(cls._quote(part) for part in values)

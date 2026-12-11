@@ -4164,8 +4164,8 @@ table_source
     ;
 
 table_source_item
-    : full_table_name deprecated_table_hint as_table_alias // this is currently allowed
-    | full_table_name as_table_alias? (
+    : full_table_name deprecated_table_hint as_table_alias table_sample_clause? // this is currently allowed
+    | full_table_name as_table_alias? table_sample_clause? (
         with_table_hints
         | deprecated_table_hint
         | sybase_legacy_hints
@@ -4181,6 +4181,12 @@ table_source_item
     | open_json
     | DOUBLE_COLON oldstyle_fcall = function_call as_table_alias? // Build-in function (old syntax)
     | '(' table_source ')'
+    ;
+
+// SQL Server uses page-based SYSTEM sampling. PERCENT is the default.
+table_sample_clause
+    : TABLESAMPLE SYSTEM? '(' (DECIMAL | FLOAT | REAL) (PERCENT | ROWS)? ')'
+      (REPEATABLE '(' (DECIMAL | FLOAT | REAL) ')')?
     ;
 
 // https://docs.microsoft.com/en-us/sql/t-sql/functions/openxml-transact-sql
