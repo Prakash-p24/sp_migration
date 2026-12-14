@@ -1611,9 +1611,9 @@ class PostgreSQLGenerator(BaseGenerator):
         if str(call.get("procedure", "")).split(".")[-1].strip("[]").casefold() != "sp_executesql":
             return None
         arguments = call.get("arguments", [])
-        if not isinstance(arguments, list) or len(arguments) < 2:
+        if not isinstance(arguments, list) or not arguments:
             raise PostgreSQLGenerationError(
-                "sp_executesql requires a query variable and parameter declaration."
+                "sp_executesql requires a query variable."
             )
         query_match = re.fullmatch(
             r"@?([A-Za-z_][\w$]*)", str(arguments[0].get("value", "")).strip()
@@ -1623,8 +1623,12 @@ class PostgreSQLGenerator(BaseGenerator):
                 "sp_executesql query text must be stored in a declared variable."
             )
         query_variable = self._target_variable(query_match.group(1))
-        parameters = parse_sp_executesql_parameters(
-            str(arguments[1].get("value", ""))
+        # SQL Server permits EXEC sp_executesql @stmt with no parameter
+        # declaration. Treat that form as a zero-parameter dynamic statement.
+        parameters = (
+            parse_sp_executesql_parameters(str(arguments[1].get("value", "")))
+            if len(arguments) >= 2 and not arguments[1].get("name")
+            else []
         )
         named = {
             str(item.get("name", "")).casefold(): item
