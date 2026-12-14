@@ -408,6 +408,28 @@ MAPPINGS = [
         },
     }),
     ('SYNTAX', 'TOP', 'LIMIT', 'PATTERN', 'top_handler', 90, {'note': 'Structural query transformation'}),
+    ('SYNTAX', 'SYSTEM_TIME', 'PERIOD_FILTER', 'PATTERN', None, 90, {
+        'handler_options': {
+            'period_start_column': 'valid_from',
+            'period_end_column': 'valid_to',
+            'predicate_template': (
+                '{alias}.{start_column} <= {timestamp} AND '
+                '{alias}.{end_column} > {timestamp}'
+            ),
+            'table_template': (
+                '{comment}\n'
+                '(SELECT * FROM {table} AS {alias} WHERE {predicate}) AS {alias}'
+            ),
+            'comment_template': (
+                '/*\n'
+                ' * PostgreSQL has no built-in FOR SYSTEM_TIME AS OF clause.\n'
+                ' * This period-column filter selects the row version valid at\n'
+                ' * the requested timestamp. Historical versions must be\n'
+                ' * available in this table.\n'
+                ' */'
+            ),
+        },
+    }),
     ('SYNTAX', 'OUTPUT INSERTED', 'RETURNING', 'PATTERN', 'output_inserted_handler', 90, {}),
     ('SYNTAX', 'OUTPUT DELETED', 'RETURNING', 'PATTERN', 'output_deleted_handler', 90, {}),
     ('SYNTAX', 'WITH (NOLOCK)', '', 'PATTERN', 'nolock_handler', 90, {'note': 'Remove SQL Server locking hint'}),
@@ -896,6 +918,8 @@ MAPPINGS = [
     ('FUNCTION', 'JSON_VALUE()', 'JSON extraction', 'PATTERN', 'json_value_handler', 90, {}),
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
+    ('FUNCTION', 'STRING_ESCAPE()', 'JSON string escaping', 'PATTERN', 'string_escape_handler', 90, {}),
+    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {}),
     ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
         'handler_options': {
             'target_function': 'DIGEST',

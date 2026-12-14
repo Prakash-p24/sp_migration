@@ -109,10 +109,42 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                     if kind == StatementKind.CALL and "SP_EXECUTESQL" in sql.upper():
                         kind = StatementKind.DYNAMIC_SQL
                     attributes = {"source_sql": sql}
-                    if kind == StatementKind.CALL:
+                    if kind in {StatementKind.CALL, StatementKind.DYNAMIC_SQL}:
                         call = self._execute_call_attributes(context)
                         if call is not None:
                             attributes["call"] = call
+                    if kind == StatementKind.DYNAMIC_SQL:
+                        dynamic_variable = re.search(
+                            r"(?is)^\s*EXEC(?:UTE)?\s+(?:sp_executesql\s+)?"
+                            r"@(?P<name>[A-Za-z_][\w$]*)\b",
+                            sql,
+                        )
+                        if dynamic_variable:
+                            attributes["dynamic_sql_variable"] = (
+                                dynamic_variable.group("name")
+                            )
+                        elif (
+                            call is not None
+                            and str(call.get("procedure", ""))
+                            .split(".")[-1]
+                            .strip("[]")
+                            .casefold()
+                            == "sp_executesql"
+                        ):
+                            # Schema-qualified calls such as
+                            # EXEC sys.sp_executesql @sql do not match the
+                            # simple EXEC @sql regex above. The parsed call
+                            # already identifies the query-text argument.
+                            arguments = call.get("arguments", [])
+                            if arguments:
+                                query_text = str(arguments[0].get("value", "")).strip()
+                                query_variable = re.fullmatch(
+                                    r"@?([A-Za-z_][\w$]*)", query_text
+                                )
+                                if query_variable:
+                                    attributes["dynamic_sql_variable"] = (
+                                        query_variable.group(1)
+                                    )
                     if kind == StatementKind.ASSIGNMENT and context.expression():
                         nested_query = next(
                             (
@@ -432,6 +464,19 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 else None,
                 "values_or_query": self._source_text(insert_value),
             }
+            execute_context = (
+                insert_value.execute_statement()
+                if insert_value and insert_value.execute_statement()
+                else None
+            )
+            if execute_context:
+                execute_call = self._execute_call_attributes(execute_context)
+                if (
+                    execute_call
+                    and str(execute_call.get("procedure", "")).split(".")[-1].strip("[]").casefold()
+                    == "sp_executesql"
+                ):
+                    attributes["dynamic_sql_exec"] = execute_call
             derived_table = insert_value.derived_table() if insert_value else None
             subqueries = derived_table.subquery() if derived_table else []
             if (
@@ -481,7 +526,8 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             if callable(getattr(ctx, "select_statement", None))
             else ctx
         )
-        query = select_statement.query_expression().query_specification()
+        query_expression = select_statement.query_expression()
+        query = query_expression.query_specification()
         elements = query.columns.selectElement
         assignment_targets = [element.LOCAL_ID().getText() for element in elements if element.LOCAL_ID()]
         intent = SelectIntentAnalyzer.analyze(
@@ -494,10 +540,9 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             and len(elements) == 1
         ):
             intent = SelectIntent.SCALAR_RESULT
-        select_context = select_statement
         order_by = []
-        if select_context.select_order_by_clause():
-            order_clause = select_context.select_order_by_clause().order_by_clause()
+        if query_expression.select_order_by_clause():
+            order_clause = query_expression.select_order_by_clause().order_by_clause()
             if order_clause:
                 order_by = [self._source_text(item) for item in order_clause.order_bys]
         attrs = {
@@ -513,7 +558,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             "having": self._source_text(query.having) if query.having else None,
             "order_by": order_by,
         }
-        for_clause = select_context.for_clause()
+        for_clause = select_statement.for_clause()
         if for_clause and for_clause.JSON():
             root_name = None
             root_tokens = for_clause.ROOT()
@@ -614,7 +659,22 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         if open_json:
             return self._openjson_table_reference(open_json)
 
+        temporal_clause = (
+            ctx.for_system_time_clause()
+            if hasattr(ctx, "for_system_time_clause")
+            else None
+        )
+
         source = self._source_text(ctx).strip()
+        alias_from_context = None
+        if temporal_clause:
+            full_table_name = ctx.full_table_name()
+            source = self._source_text(full_table_name).strip()
+            alias_context = ctx.as_table_alias()
+            if alias_context:
+                alias_from_context = (
+                    self._source_text(alias_context.table_alias()).strip().strip("[]")
+                )
         identifier = r"(?:\[[^\]]+\]|[A-Za-z_][\w$]*)"
         match = re.fullmatch(
             rf"\s*(?P<first>{identifier})(?:\s*\.\s*(?P<second>{identifier}))?"
@@ -626,14 +686,18 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             return {"kind": "RAW", "source_sql": source}
         first = match.group("first").strip("[]")
         second = match.group("second")
-        alias = match.group("alias")
+        alias = alias_from_context or match.group("alias")
         if second:
             schema, name = first, second.strip("[]")
         else:
             schema, name = None, first
         if alias:
             alias = alias.strip("[]")
-        return {"kind": "TABLE", "name": name, "schema": schema, "alias": alias}
+        table = {"kind": "TABLE", "name": name, "schema": schema, "alias": alias}
+        if temporal_clause:
+            expression = temporal_clause.expression()
+            table["system_time_as_of"] = self._source_text(expression).strip()
+        return table
 
     def _openjson_table_reference(self, ctx) -> dict:
         """Keep OPENJSON table-source details structured for target rendering."""
@@ -705,6 +769,10 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         return base, joins
 
     def _build_clauses(self, clauses, procedure: Procedure) -> list[Statement]:
+        if clauses is None:
+            return []
+        if isinstance(clauses, TSqlParser.Sql_clausesContext):
+            clauses = [clauses]
         result = []
         for clause in clauses:
             statement = self._build_clause(clause, procedure)
@@ -877,6 +945,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             exp.NEQ,
             exp.GT,
             exp.GTE,
+            exp.In,
             exp.LT,
             exp.LTE,
         )
@@ -890,6 +959,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             exp.Null,
             exp.Column,
             exp.Identifier,
+            exp.Tuple,
         )
         if (
             isinstance(condition, boolean_nodes)

@@ -2489,6 +2489,11 @@ class TSqlParserVisitor(ParseTreeVisitor):
         return self.visitChildren(ctx)
 
 
+    # Visit a parse tree produced by TSqlParser#for_system_time_clause.
+    def visitFor_system_time_clause(self, ctx:TSqlParser.For_system_time_clauseContext):
+        return self.visitChildren(ctx)
+
+
     # Visit a parse tree produced by TSqlParser#table_sample_clause.
     def visitTable_sample_clause(self, ctx:TSqlParser.Table_sample_clauseContext):
         return self.visitChildren(ctx)

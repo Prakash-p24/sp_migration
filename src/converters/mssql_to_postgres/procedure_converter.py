@@ -5,6 +5,10 @@ from dataclasses import fields, is_dataclass
 import re
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
+from src.converters.mssql_to_postgres.dynamic_sql import (
+    parse_sp_executesql_parameters,
+    split_sql_commas,
+)
 from src.converters.mssql_to_postgres.function_handlers import REGISTERED_HANDLERS
 from src.converters.mssql_to_postgres.statement_handlers import (
     apply_mapping_actions,
@@ -113,6 +117,7 @@ class MSSQLProcedureConverter:
         source_variable_types = build_variable_type_map(
             converted.parameters, converted.declarations, variable_names
         )
+        dynamic_sql_contexts = self._collect_dynamic_sql_contexts(converted.body)
         statement_converter = MSSQLStatementConverter(
             datatype_mappings,
             variable_names,
@@ -132,6 +137,7 @@ class MSSQLProcedureConverter:
                 for source_name, cache_name in json_document_variables.items()
                 if source_name.casefold() in variable_names
             },
+            dynamic_sql_contexts=dynamic_sql_contexts,
         )
         warnings: list[dict[str, str]] = action_plan.warnings
         # for construct, mapping_metadata in loaded_mappings.construct_metadata.items():
@@ -444,10 +450,19 @@ class MSSQLProcedureConverter:
             r"\bJSON_VALUE\s*\(\s*@?([A-Za-z_][A-Za-z0-9_$]*)",
             re.IGNORECASE,
         )
-        declared = {
+        # Reusing a JSONB cache is safe for input parameters only when their
+        # value is stable after defaulting. Local JSON variables are commonly
+        # assigned inside loops or SELECT ... INTO statements, so a one-time
+        # cache can become stale and change JSON_VALUE/JSON_QUERY results.
+        parameter_names = {
             (item.name[1:] if item.name.startswith("@") else item.name).casefold()
-            for item in [*procedure.parameters, *procedure.declarations]
+            for item in procedure.parameters
         }
+        assigned_parameter_names: set[str] = set()
+        assignment_pattern = re.compile(
+            r"\b(?:SET\s+|SELECT\s+)@?([A-Za-z_][A-Za-z0-9_$]*)\s*=",
+            re.IGNORECASE,
+        )
         target_names = {}
         for item in [*procedure.parameters, *procedure.declarations]:
             source_name = item.name[1:] if item.name.startswith("@") else item.name
@@ -461,11 +476,20 @@ class MSSQLProcedureConverter:
             if isinstance(item, Statement):
                 for text in (item.original_sql, item.attributes.get("source_sql")):
                     if isinstance(text, str):
+                        assigned_parameter_names.update(
+                            match.group(1).casefold()
+                            for match in assignment_pattern.finditer(text)
+                            if match.group(1).casefold() in parameter_names
+                        )
                         for match in pattern.finditer(text):
                             name = match.group(1)
-                            if name.casefold() in declared and all(
-                                name.casefold() != value.casefold()
-                                for value in source_names
+                            if (
+                                name.casefold() in parameter_names
+                                and name.casefold() not in assigned_parameter_names
+                                and all(
+                                    name.casefold() != value.casefold()
+                                    for value in source_names
+                                )
                             ):
                                 source_names.append(name)
             if isinstance(item, dict):
@@ -480,6 +504,11 @@ class MSSQLProcedureConverter:
                         visit(getattr(item, field_.name))
 
         visit(procedure.body)
+        source_names = [
+            name
+            for name in source_names
+            if name.casefold() not in assigned_parameter_names
+        ]
         result: dict[str, str] = {}
         for index, source_name in enumerate(source_names, start=1):
             cache_name = "v_json" if index == 1 else f"v_json_{index}"
@@ -628,7 +657,9 @@ class MSSQLProcedureConverter:
     def _collect_query_handler_rules(cls, statements: list[Statement]) -> set[str]:
         """Load syntax-handler mappings for relational AST constructs in a procedure."""
         requested: set[str] = set()
-        construct_pattern = re.compile(r"\b(PIVOT|UNPIVOT|TABLESAMPLE)\b", re.IGNORECASE)
+        construct_pattern = re.compile(
+            r"\b(PIVOT|UNPIVOT|TABLESAMPLE|SYSTEM_TIME)\b", re.IGNORECASE
+        )
 
         def visit(items):
             for statement in items:
@@ -647,6 +678,85 @@ class MSSQLProcedureConverter:
 
         visit(statements)
         return requested
+
+    @classmethod
+    def _collect_dynamic_sql_contexts(
+        cls, statements: list[Statement]
+    ) -> dict[str, dict]:
+        """Collect dynamic SQL variable signatures and INSERT result columns."""
+        contexts: dict[str, dict] = {}
+
+        def visit(items):
+            for statement in items:
+                executions = []
+                if statement.statement_type == StatementKind.INSERT:
+                    call = statement.attributes.get("dynamic_sql_exec")
+                    if isinstance(call, dict):
+                        executions.append((call, statement.attributes.get("columns")))
+                if statement.statement_type == StatementKind.DYNAMIC_SQL:
+                    call = statement.attributes.get("call")
+                    if isinstance(call, dict):
+                        executions.append((call, None))
+                    variable = statement.attributes.get("dynamic_sql_variable")
+                    if variable:
+                        contexts.setdefault(str(variable).casefold(), {
+                            "variable": str(variable),
+                            "parameter_names": [],
+                            "parameters": [],
+                            "result_columns": [],
+                        })
+
+                for call, target_columns in executions:
+                    if str(call.get("procedure", "")).split(".")[-1].strip("[]").casefold() != "sp_executesql":
+                        continue
+                    arguments = call.get("arguments", [])
+                    if not isinstance(arguments, list) or not arguments:
+                        continue
+                    query_match = re.fullmatch(
+                        r"\s*@?([A-Za-z_][\w$]*)\s*", str(arguments[0].get("value", ""))
+                    )
+                    if not query_match:
+                        continue
+                    variable_name = query_match.group(1)
+                    key = variable_name.casefold()
+                    context = contexts.setdefault(key, {
+                        "variable": variable_name,
+                        "parameter_names": [],
+                        "parameters": [],
+                        "result_columns": [],
+                    })
+                    definition = (
+                        str(arguments[1].get("value", ""))
+                        if len(arguments) > 1 and not arguments[1].get("name")
+                        else None
+                    )
+                    parameters = parse_sp_executesql_parameters(definition)
+                    for parameter in parameters:
+                        name = str(parameter["name"])
+                        if name.casefold() not in {
+                            item.casefold() for item in context["parameter_names"]
+                        }:
+                            context["parameter_names"].append(name)
+                            context["parameters"].append(parameter)
+                    context["call"] = call
+                    if target_columns:
+                        column_list = str(target_columns).strip()
+                        if column_list.startswith("(") and column_list.endswith(")"):
+                            column_list = column_list[1:-1]
+                        columns = [
+                            item.strip().strip("[]\"")
+                            for item in split_sql_commas(column_list)
+                            if item.strip()
+                        ]
+                        if not context["result_columns"]:
+                            context["result_columns"] = columns
+
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return contexts
 
     @classmethod
     def _collect_json_mapping_constructs(

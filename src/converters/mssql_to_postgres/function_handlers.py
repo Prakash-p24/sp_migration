@@ -1662,6 +1662,46 @@ def _quotename(call: _FunctionCall):
     )
 
 
+def _string_escape(call: _FunctionCall):
+    """Escape text as a JSON string fragment, matching STRING_ESCAPE(..., 'json')."""
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError(
+            "STRING_ESCAPE requires text and an escape type."
+        )
+    escape_type = args[1]
+    if (
+        not isinstance(escape_type, exp.Literal)
+        or not escape_type.is_string
+        or str(escape_type.this).casefold() != "json"
+    ):
+        raise FunctionHandlerError(
+            "STRING_ESCAPE supports only the literal 'json' escape type."
+        )
+    serialized = "CAST(TO_JSONB(__text) AS TEXT)"
+    template = (
+        f"CASE WHEN __text IS NULL THEN NULL ELSE SUBSTRING({serialized} "
+        f"FROM 2 FOR CHAR_LENGTH({serialized}) - 2) END"
+    )
+    return _substitute(
+        _parse(template, sqlglot),
+        {"__text": args[0]},
+        exp,
+    )
+
+
+def _xact_state(call: _FunctionCall):
+    """No PostgreSQL transaction state is open inside a PL/pgSQL exception block.
+
+    PostgreSQL has already rolled back the block's subtransaction before entering
+    its handler, and it forbids issuing ROLLBACK from that handler. Returning zero
+    makes the common SQL Server XACT_STATE() cleanup guard skip that rollback.
+    """
+    if call.arguments:
+        raise FunctionHandlerError("XACT_STATE does not accept arguments.")
+    return call.exp.Literal.number(0)
+
+
 def _string_split(call: _FunctionCall):
     args, exp = call.arguments, call.exp
     if len(args) not in {2, 3}:
@@ -1903,6 +1943,38 @@ def _json_path_expression(parts: list[str], exp, sqlglot):
     return exp.Array(expressions=[exp.Literal.string(part) for part in parts])
 
 
+def _dynamic_json_path_expression(path, exp, sqlglot):
+    """Convert a runtime SQL Server JSON path into PostgreSQL text[] components.
+
+    This supports the common SQL/JSON path forms `$`, `$.property`,
+    `$[index]`, and `$.[\"quoted.property\"]` (without the dot between
+    array brackets), including JSON-escaped characters in quoted properties.
+    """
+    template = r"""ARRAY(
+        SELECT COALESCE(
+            path_match.parts[1],
+            CASE
+                WHEN path_match.parts[2] IS NOT NULL
+                    THEN ((CHR(34) || path_match.parts[2] || CHR(34))::JSONB #>> ARRAY[]::TEXT[])
+                ELSE path_match.parts[3]
+            END
+        )
+        FROM REGEXP_MATCHES(
+            SUBSTRING(
+                REGEXP_REPLACE(__path::TEXT, '^(lax|strict)[[:space:]]+', '', 'i')
+                FROM 2
+            ),
+            '(?:\.([A-Za-z_][A-Za-z0-9_]*)|\."((?:[^"\\]|\\.)*)"|\[([0-9]+)\])',
+            'g'
+        ) AS path_match(parts)
+    )::TEXT[]"""
+    return _substitute(
+        _parse(template, sqlglot),
+        {"__path": path.copy()},
+        exp,
+    )
+
+
 def _jsonb_document(expression, exp):
     return exp.Cast(
         this=expression.copy(),
@@ -1923,7 +1995,18 @@ def _json_value(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) != 2:
         raise FunctionHandlerError("JSON_VALUE requires JSON text and a path.")
-    parts, mode, append = _parse_json_path(args[1], exp)
+    if isinstance(args[1], exp.Literal) and args[1].is_string:
+        parts, mode, append = _parse_json_path(args[1], exp)
+        path_text = "{" + ",".join(
+            part.replace("\\", "\\\\").replace('"', '\\"')
+            if re.fullmatch(r"[A-Za-z0-9_]+", part)
+            else '"' + part.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            for part in parts
+        ) + "}"
+        path = exp.Literal.string(path_text)
+    else:
+        mode, append = "lax", False
+        path = _dynamic_json_path_expression(args[1], exp, sqlglot)
     if mode == "strict":
         raise FunctionHandlerError(
             "JSON_VALUE strict paths raise errors for missing or non-scalar values; "
@@ -1931,14 +2014,7 @@ def _json_value(call: _FunctionCall):
         )
     if append:
         raise FunctionHandlerError("JSON_VALUE does not support append paths.")
-    path_text = "{" + ",".join(
-        part.replace("\\", "\\\\").replace('"', '\\"')
-        if re.fullmatch(r"[A-Za-z0-9_]+", part)
-        else '"' + part.replace("\\", "\\\\").replace('"', '\\"') + '"'
-        for part in parts
-    ) + "}"
     template = "__json #>> __path"
-    path = exp.Literal.string(path_text)
     return _substitute(
         _parse(template, sqlglot),
         {
@@ -1961,8 +2037,13 @@ def _json_query(call: _FunctionCall):
         )
     if len(args) == 1:
         parts, mode, append = [], "lax", False
-    else:
+        path = _json_path_expression(parts, exp, sqlglot)
+    elif isinstance(args[1], exp.Literal) and args[1].is_string:
         parts, mode, append = _parse_json_path(args[1], exp)
+        path = _json_path_expression(parts, exp, sqlglot)
+    else:
+        parts, mode, append = None, "lax", False
+        path = _dynamic_json_path_expression(args[1], exp, sqlglot)
     if mode == "strict":
         raise FunctionHandlerError(
             "JSON_QUERY strict paths raise errors for missing or scalar values; "
@@ -1970,7 +2051,6 @@ def _json_query(call: _FunctionCall):
         )
     if append:
         raise FunctionHandlerError("JSON_QUERY does not support append paths.")
-    path = _json_path_expression(parts, exp, sqlglot)
     template = (
         "CASE WHEN JSONB_TYPEOF(__json #> __path) "
         "IN ('object', 'array') "
@@ -1989,25 +2069,25 @@ def _json_modify(call: _FunctionCall):
         raise FunctionHandlerError(
             "JSON_MODIFY requires JSON text, a path, and a new value."
         )
-    parts, mode, append = _parse_json_path(args[1], exp, allow_append=True)
+    if isinstance(args[1], exp.Literal) and args[1].is_string:
+        parts, mode, append = _parse_json_path(args[1], exp, allow_append=True)
+        path = _json_path_expression(parts, exp, sqlglot)
+    else:
+        parts, mode, append = None, "lax", False
+        path = _dynamic_json_path_expression(args[1], exp, sqlglot)
     if mode == "strict":
         raise FunctionHandlerError(
             "JSON_MODIFY strict paths raise when a property is missing; "
             "the current PostgreSQL expression handler supports lax paths only."
         )
-    path = _json_path_expression(parts, exp, sqlglot)
     if append:
-        if not isinstance(args[2], (exp.Literal, exp.Boolean)):
-            raise FunctionHandlerError(
-                "JSON_MODIFY append requires a non-NULL literal value to preserve "
-                "SQL Server NULL semantics."
-            )
         template = (
-            "JSONB_SET(__json, "
+            "CASE WHEN __new_value IS NULL THEN __json "
+            "ELSE JSONB_SET(__json, "
             "__path || ARRAY[JSONB_ARRAY_LENGTH(__json #> __path)::TEXT], "
-            "TO_JSONB(__new_value), TRUE)"
+            "TO_JSONB(__new_value), TRUE) END"
         )
-    elif not parts:
+    elif parts == []:
         raise FunctionHandlerError(
             "JSON_MODIFY does not support replacing the JSON document root."
         )
@@ -2102,6 +2182,8 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "timefromparts_handler": _timefromparts,
     "eomonth_handler": _eomonth,
     "quotename_handler": _quotename,
+    "string_escape_handler": _string_escape,
+    "xact_state_handler": _xact_state,
     "string_split_handler": _string_split,
     "stuff_handler": _stuff,
     "json_value_handler": _json_value,

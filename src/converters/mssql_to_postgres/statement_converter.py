@@ -4,7 +4,14 @@ import re
 from copy import deepcopy
 from typing import Any
 
+import sqlglot
+from sqlglot import exp
+
 from src.converters.mssql_to_postgres.expression_converter import MSSQLExpressionConverter
+from src.converters.mssql_to_postgres.dynamic_sql import (
+    decode_tsql_string_literal,
+    rewrite_temp_table_references_in_literals,
+)
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
     find_mapped_function_calls,
@@ -74,6 +81,7 @@ class MSSQLStatementConverter:
         syntax_metadata: dict[str, dict[str, Any]] | None = None,
         variable_types: dict[str, str] | None = None,
         json_document_variables: dict[str, str] | None = None,
+        dynamic_sql_contexts: dict[str, dict[str, Any]] | None = None,
     ):
         self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
@@ -84,6 +92,10 @@ class MSSQLStatementConverter:
         self.json_document_variables = {
             name.casefold(): cache_name
             for name, cache_name in (json_document_variables or {}).items()
+        }
+        self.dynamic_sql_contexts = {
+            name.casefold(): context
+            for name, context in (dynamic_sql_contexts or {}).items()
         }
         self.function_mappings = {
             key.strip().upper().removesuffix("()"): value
@@ -201,26 +213,44 @@ class MSSQLStatementConverter:
         else:
             mapped_output = self._map_output_statement(node, converted)
             if not mapped_output:
-                mapped_compound_assignment = self._map_compound_assignment(
-                    node, converted
+                is_dynamic_sql = (
+                    node.statement_type == StatementKind.INSERT
+                    and isinstance(node.attributes.get("dynamic_sql_exec"), dict)
+                ) or (
+                    node.statement_type == StatementKind.DYNAMIC_SQL
+                    and (node.attributes.get("dynamic_sql_variable")
+                         or isinstance(node.attributes.get("call"), dict))
                 )
-                if mapped_compound_assignment:
+                if is_dynamic_sql:
                     converted.attributes = deepcopy(node.attributes)
+                    variable = converted.attributes.get("dynamic_sql_variable")
+                    context = self.dynamic_sql_contexts.get(
+                        str(variable).casefold()
+                    ) if variable else None
+                    if context:
+                        converted.attributes["dynamic_sql_context"] = context
                     translated = True
                 else:
-                    mapped_assignment = self._map_variable_assignment(
+                    mapped_compound_assignment = self._map_compound_assignment(
                         node, converted
                     )
-                    if mapped_assignment:
+                    if mapped_compound_assignment:
                         converted.attributes = deepcopy(node.attributes)
                         translated = True
                     else:
-                        mapped_set_option = self._map_set_option(node, converted)
-                        if mapped_set_option:
+                        mapped_assignment = self._map_variable_assignment(
+                            node, converted
+                        )
+                        if mapped_assignment:
                             converted.attributes = deepcopy(node.attributes)
                             translated = True
                         else:
-                            translated = self._translate_embedded_sql(node, converted)
+                            mapped_set_option = self._map_set_option(node, converted)
+                            if mapped_set_option:
+                                converted.attributes = deepcopy(node.attributes)
+                                translated = True
+                            else:
+                                translated = self._translate_embedded_sql(node, converted)
                 if translated:
                     # SQLGlot's complete statement is authoritative on this path.
                     # Keep source attributes for IR structure/intention, but don't
@@ -468,12 +498,150 @@ class MSSQLStatementConverter:
                 "parameter or local variable in the IR."
             )
 
-        value = self.expression_converter.convert(match.group("value"))
+        dynamic_context = self.dynamic_sql_contexts.get(source_variable.casefold())
+        dynamic_sql = self._translate_dynamic_sql_literal(
+            match.group("value"), dynamic_context
+        ) if dynamic_context else None
+        value = (
+            "'" + dynamic_sql.replace("'", "''") + "'"
+            if dynamic_sql is not None
+            else self._translate_expression_with_handlers(
+                rewrite_temp_table_references_in_literals(match.group("value"))
+                if dynamic_context
+                else match.group("value")
+            )
+        )
+        if dynamic_context and dynamic_context.get("source_column_mapping"):
+            value = self._map_dynamic_order_identifiers(
+                value, dynamic_context["source_column_mapping"]
+            )
+        if dynamic_context and dynamic_sql is not None:
+            dynamic_context["query_translated"] = True
         converted.metadata = {
             **converted.metadata,
             "postgres_sql": f"{target_variable} := {value}",
         }
         return True
+
+    def _translate_dynamic_sql_literal(
+        self, value: str, context: dict[str, Any]
+    ) -> str | None:
+        """Translate a literal sp_executesql query and bind its declared parameters."""
+        source_query = decode_tsql_string_literal(value)
+        if source_query is None:
+            return None
+        parameters = context.get("parameters", [])
+        if not parameters:
+            parameters = [
+                {"name": name, "output": False}
+                for name in context.get("parameter_names", [])
+            ]
+        input_parameters = [
+            item for item in parameters if not item.get("output")
+        ]
+        output_parameters = [
+            item for item in parameters if item.get("output")
+        ]
+        if len(output_parameters) == 1:
+            output_name = str(output_parameters[0]["name"])
+            assignment = re.match(
+                rf"(?is)^\s*SELECT\s+@{re.escape(output_name)}\s*=\s*(?P<query>[\s\S]+?)\s*;?\s*$",
+                source_query,
+            )
+            if assignment:
+                source_query = "SELECT " + assignment.group("query").strip().rstrip(";")
+                context["assigned_output_parameter"] = output_name
+        marker_prefix = "__sp_dyn_bind_"
+        while marker_prefix.casefold() in source_query.casefold():
+            marker_prefix += "x"
+        local_names = dict(self.variable_names)
+        markers = {}
+        for index, parameter in enumerate(input_parameters, 1):
+            name = str(parameter["name"])
+            marker = f"{marker_prefix}{index}__"
+            local_names[name.casefold()] = marker
+            markers[marker] = f"${index}"
+        try:
+            source_to_target = {}
+            target_columns = context.get("result_columns", [])
+            if target_columns:
+                source_ast = sqlglot.parse_one(source_query, read="tsql")
+                if isinstance(source_ast, exp.Select) and len(source_ast.expressions) == len(target_columns):
+                    for projection, target_column in zip(source_ast.expressions, target_columns):
+                        source_name = projection.alias_or_name
+                        if source_name:
+                            source_to_target[str(source_name).casefold()] = str(target_column)
+            translated = transpile_tsql_statement_to_postgres(
+                source_query,
+                "select",
+                variable_names=local_names,
+                function_mappings=self.function_mappings,
+                variable_types=self.variable_types,
+                function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
+                json_document_variables=self.json_document_variables,
+                syntax_handlers=self.syntax_handlers,
+                syntax_handler_options=self.syntax_handler_options,
+            )
+            if context.get("result_columns"):
+                parsed = sqlglot.parse_one(translated, read="postgres")
+                columns = context["result_columns"]
+                projections = parsed.expressions if isinstance(parsed, exp.Select) else []
+                if len(projections) != len(columns):
+                    raise ValueError(
+                        "INSERT ... EXEC target column count does not match the dynamic SELECT projection count."
+                    )
+                parsed.set(
+                    "expressions",
+                    [
+                        # The generated record references use unquoted PostgreSQL
+                        # identifiers, which fold to lowercase. Keep aliases
+                        # unquoted for consistent record-field lookup.
+                        exp.alias_(projection.copy(), column, quoted=False)
+                        for projection, column in zip(projections, columns)
+                    ],
+                )
+                translated = parsed.sql(dialect="postgres")
+                if source_to_target:
+                    for other_context in self.dynamic_sql_contexts.values():
+                        other_context.setdefault("source_column_mapping", {}).update(
+                            source_to_target
+                        )
+        except (SQLFragmentTranslationError, sqlglot.errors.ParseError, ValueError) as exc:
+            raise ValueError(f"Could not translate sp_executesql query: {exc}") from exc
+        for marker, placeholder in markers.items():
+            translated = re.sub(rf"\b{re.escape(marker)}\b", placeholder, translated)
+        return translated
+
+    def _map_dynamic_order_identifiers(
+        self, expression: str, column_mapping: dict[str, str]
+    ) -> str:
+        """Map source projection names to their INSERT target names in ORDER BY SQL."""
+        pattern = re.compile(r"(?i)QUOTE_IDENT\(\s*(?P<variable>[A-Za-z_][\w$]*)\s*\)")
+
+        def replace(match: re.Match[str]) -> str:
+            variable = match.group("variable")
+            branches = []
+            for source_name, target_name in column_mapping.items():
+                if source_name != target_name.casefold():
+                    source_literal = source_name.replace("'", "''")
+                    target_literal = target_name.casefold().replace("'", "''")
+                    branches.append(
+                        f"WHEN LOWER({variable}) = '{source_literal}' "
+                        f"THEN QUOTE_IDENT('{target_literal}')"
+                    )
+            if not branches:
+                return match.group(0)
+            return (
+                f"(CASE {' '.join(branches)} "
+                # Temp-table columns are emitted as unquoted identifiers and
+                # PostgreSQL folds them to lowercase. Quote the folded name
+                # so values such as HireDate resolve to hiredate at execution.
+                f"ELSE QUOTE_IDENT(LOWER({variable})) END)"
+            )
+
+        return pattern.sub(replace, expression)
 
     def _map_set_option(self, source: Statement, converted: Statement) -> bool:
         """Use a database rule for SET options, omitting unsupported/unmapped directives."""

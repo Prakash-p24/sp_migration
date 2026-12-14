@@ -4,6 +4,11 @@ import re
 from collections.abc import Iterable
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
+from src.converters.mssql_to_postgres.dynamic_sql import (
+    parse_sp_executesql_parameters,
+    parse_sp_executesql_parameter_names,
+    split_sql_commas,
+)
 from src.converters.mssql_to_postgres.json_handler import OpenJsonRenderer
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
@@ -186,6 +191,17 @@ class PostgreSQLGenerator(BaseGenerator):
         # Temporary tables used by that query must live until transaction end.
         self._has_opened_result_cursor = False
         self._rendered_table_variable_setups: set[str] = set()
+        used_names = {name.casefold() for name in self._variable_names.values()}
+        self._dynamic_sql_row_name = "v_dynamic_sql_row"
+        suffix = 2
+        while self._dynamic_sql_row_name.casefold() in used_names:
+            self._dynamic_sql_row_name = f"v_dynamic_sql_row_{suffix}"
+            suffix += 1
+        self._has_dynamic_insert_exec = any(
+            statement.statement_type == StatementKind.INSERT
+            and isinstance(statement.attributes.get("dynamic_sql_exec"), dict)
+            for statement in self._walk_statements(node.body)
+        )
 
         self._validate_parameter_defaults(node.parameters)
         parameters = [self._render_parameter(item) for item in node.parameters]
@@ -363,6 +379,8 @@ class PostgreSQLGenerator(BaseGenerator):
 
     def _render_declarations(self, node: Procedure, indent: int) -> list[str]:
         declarations = []
+        if self._has_dynamic_insert_exec:
+            declarations.append("    " * indent + f"{self._quote(self._dynamic_sql_row_name)} RECORD;")
         for item in node.declarations:
             if isinstance(item, VariableDeclaration):
                 if item.metadata.get("declaration_kind") == "TABLE_VARIABLE":
@@ -464,6 +482,8 @@ class PostgreSQLGenerator(BaseGenerator):
             sql = self._render_dml(statement, lambda: self._render_delete_from_ir(attrs))
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.INSERT:
+            if isinstance(attrs.get("dynamic_sql_exec"), dict):
+                return self._render_insert_exec_sp_executesql(attrs, pad)
             sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
             sql = self._append_identity_returning(sql, attrs)
             return self._format_sql_statement(sql, pad)
@@ -571,6 +591,51 @@ class PostgreSQLGenerator(BaseGenerator):
             else:
                 rendered_call = self._render_call(str(attrs.get("source_sql", "")))
             return [pad + rendered_call + ";"]
+        if kind == StatementKind.DYNAMIC_SQL:
+            variable = attrs.get("dynamic_sql_variable")
+            if isinstance(variable, str) and variable.strip():
+                execution = self._dynamic_sql_execution(attrs)
+                if execution is not None:
+                    query_variable, input_values, output_values, translated = execution
+                    using = (
+                        " USING " + ", ".join(input_values)
+                        if input_values
+                        else ""
+                    )
+                    if output_values:
+                        if not translated:
+                            raise PostgreSQLGenerationError(
+                                "sp_executesql OUTPUT parameters require a translated dynamic query; "
+                                "the query is assembled from SQL fragments that the converter "
+                                "cannot safely translate yet."
+                            )
+                        return [
+                            pad
+                            + f"EXECUTE {query_variable} INTO {', '.join(output_values)}{using};"
+                        ]
+                try:
+                    cursor_name = next(self._result_cursors)
+                except StopIteration as exc:
+                    raise PostgreSQLGenerationError(
+                        "No result cursor was allocated for dynamic SQL."
+                    ) from exc
+                query_variable = self._target_variable(variable)
+                self._has_opened_result_cursor = True
+                using = (
+                    " USING " + ", ".join(execution[1])
+                    if execution is not None and execution[1]
+                    else ""
+                )
+                return [
+                    pad + f"IF {query_variable} ~* '^[[:space:]]*(SELECT|WITH)([[:space:]]|$)' THEN",
+                    pad + f"    OPEN {self._quote(cursor_name)} FOR EXECUTE {query_variable}{using};",
+                    pad + "ELSE",
+                    pad + f"    EXECUTE {query_variable}{using};",
+                    pad + "END IF;",
+                ]
+            raise PostgreSQLGenerationError(
+                "Dynamic SQL must reference a declared SQL variable or use INSERT ... EXEC sp_executesql."
+            )
         if kind == StatementKind.OUTPUT:
             mapping = statement.metadata.get("output_mapping", {})
             if mapping.get("handler_name", "").casefold() != "print_handler":
@@ -602,7 +667,7 @@ class PostgreSQLGenerator(BaseGenerator):
         if kind == StatementKind.TEMPORARY_OBJECT:
             rendered = self._render_temp_object(str(attrs.get("source_sql", "")))
             return self._format_sql_statement(rendered, pad) if rendered else []
-        if kind in {StatementKind.CURSOR, StatementKind.DYNAMIC_SQL, StatementKind.GOTO, StatementKind.OTHER, StatementKind.HANDLER}:
+        if kind in {StatementKind.CURSOR, StatementKind.GOTO, StatementKind.OTHER, StatementKind.HANDLER}:
             raise PostgreSQLGenerationError(
                 f"PostgreSQL rendering for {kind.value} has not been implemented."
             )
@@ -631,9 +696,28 @@ class PostgreSQLGenerator(BaseGenerator):
                 "SQLGlot could not translate a SELECT feature that is not represented completely in the IR."
             )
         intent = statement.intent or attrs.get("intent")
+        table_references = [attrs.get("from")]
+        table_references.extend(
+            join.get("table")
+            for join in attrs.get("joins", [])
+            if isinstance(join, dict)
+        )
+        has_system_time_as_of = any(
+            isinstance(table, dict) and table.get("system_time_as_of") is not None
+            for table in table_references
+        )
         if attrs.get("json_output"):
             sql = self._render_json_path_select(statement)
+            # _render_json_path_select returns a scalar expression so it can
+            # also be reused by assignments and INSERT sources. A refcursor,
+            # however, must be opened FOR a query, not for a bare expression.
+            if intent == SelectIntent.RESULT_SET.value:
+                sql = f"SELECT {sql}"
         elif intent == SelectIntent.VARIABLE_ASSIGNMENT.value:
+            sql = self._render_select_from_ir(statement, intent)
+        elif has_system_time_as_of:
+            # SQLGlot cannot preserve SQL Server's temporal-table semantics;
+            # render this query from IR so _render_table applies the period filter.
             sql = self._render_select_from_ir(statement, intent)
         else:
             sql = self._render_dml(
@@ -763,14 +847,34 @@ class PostgreSQLGenerator(BaseGenerator):
 
         row_alias = self._quote(str(options["row_alias"]))
         rows_alias = self._quote(str(options["rows_alias"]))
-        inner_select = self._render_select_from_ir(
-            statement,
-            None,
-            projection=f"{row_expression} AS {row_alias}",
-        )
         array_mode = str(options["array_mode"]).casefold()
+        attrs = statement.attributes
+        can_aggregate_directly = array_mode == "array" and not any(
+            attrs.get(key)
+            for key in ("distinct", "group_by", "having", "top_limit")
+        )
+        order_items = statement.attributes.get("order_by", [])
+        order_columns: list[tuple[str, str]] = []
+        projection = f"{row_expression} AS {row_alias}"
+        if array_mode == "array" and not can_aggregate_directly:
+            for index, item in enumerate(order_items):
+                order_sql = str(item).strip()
+                suffix = re.match(
+                    r"(?is)^(.*?)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?$",
+                    order_sql,
+                )
+                if not suffix or not suffix.group(1).strip():
+                    raise PostgreSQLGenerationError(
+                        f"Cannot safely render FOR JSON PATH ordering: {order_sql!r}."
+                    )
+                column_alias = self._quote(f"__json_order_{index}")
+                projection += (
+                    f", {self._fragment(suffix.group(1).strip())} AS {column_alias}"
+                )
+                direction = f" {suffix.group(2)}" if suffix.group(2) else ""
+                nulls = f" NULLS {suffix.group(3)}" if suffix.group(3) else ""
+                order_columns.append((column_alias, direction + nulls))
         if array_mode == "single_object":
-            attrs = statement.attributes
             is_single_expression = not any(
                 attrs.get(key)
                 for key in (
@@ -790,21 +894,71 @@ class PostgreSQLGenerator(BaseGenerator):
                 # expression directly instead of wrapping it in two SELECTs.
                 result = row_expression
             else:
+                inner_select = self._render_select_from_ir(
+                    statement, None, projection=projection
+                )
                 result = (
                     f"(SELECT {rows_alias}.{row_alias} FROM ({inner_select}) AS "
                     f"{rows_alias} {options['single_row_limit']})"
                 )
         elif array_mode == "array":
-            aggregate = (
-                f"{options['array_aggregate']}({rows_alias}.{row_alias})"
-            )
-            array_value = options["array_result_template"].format(
-                aggregate=aggregate,
-                empty_array=options["empty_array_expression"],
-            )
-            result = (
-                f"(SELECT {array_value} FROM ({inner_select}) AS {rows_alias})"
-            )
+            if can_aggregate_directly:
+                aggregate_order = ""
+                if order_items:
+                    direct_order = []
+                    for item in order_items:
+                        order_sql = str(item).strip()
+                        suffix = re.match(
+                            r"(?is)^(.*?)(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRST|LAST))?$",
+                            order_sql,
+                        )
+                        if not suffix or not suffix.group(1).strip():
+                            raise PostgreSQLGenerationError(
+                                f"Cannot safely render FOR JSON PATH ordering: {order_sql!r}."
+                            )
+                        direction = f" {suffix.group(2)}" if suffix.group(2) else ""
+                        nulls = f" NULLS {suffix.group(3)}" if suffix.group(3) else ""
+                        direct_order.append(
+                            f"{self._fragment(suffix.group(1).strip())}{direction}{nulls}"
+                        )
+                    aggregate_order = " ORDER BY " + ", ".join(direct_order)
+                aggregate = (
+                    f"{options['array_aggregate']}({row_expression}"
+                    f"{aggregate_order})"
+                )
+                array_value = options["array_result_template"].format(
+                    aggregate=aggregate,
+                    empty_array=options["empty_array_expression"],
+                )
+                array_query = self._render_select_from_ir(
+                    statement,
+                    None,
+                    projection=array_value,
+                    include_order_by=False,
+                )
+                result = f"({array_query})"
+            else:
+                inner_select = self._render_select_from_ir(
+                    statement, None, projection=projection
+                )
+                aggregate_order = ""
+                if order_columns:
+                    aggregate_items = ", ".join(
+                        f"{rows_alias}.{column}{sort_order}"
+                        for column, sort_order in order_columns
+                    )
+                    aggregate_order = f" ORDER BY {aggregate_items}"
+                aggregate = (
+                    f"{options['array_aggregate']}({rows_alias}.{row_alias}"
+                    f"{aggregate_order})"
+                )
+                array_value = options["array_result_template"].format(
+                    aggregate=aggregate,
+                    empty_array=options["empty_array_expression"],
+                )
+                result = (
+                    f"(SELECT {array_value} FROM ({inner_select}) AS {rows_alias})"
+                )
         else:
             raise PostgreSQLGenerationError(
                 f"Unsupported array_mode in JSON mapping: {array_mode!r}."
@@ -890,6 +1044,7 @@ class PostgreSQLGenerator(BaseGenerator):
         projection: str | None = None,
         *,
         translate_tsql_expressions: bool = False,
+        include_order_by: bool = True,
     ) -> str:
         attrs = statement.attributes
         columns = attrs.get("columns", [])
@@ -924,7 +1079,32 @@ class PostgreSQLGenerator(BaseGenerator):
             )
             sql += f" INTO {targets}"
 
-        if from_clause:
+        # Push the temporal filter into WHERE only for a single base table.
+        # Joined temporal sources keep the derived-table form to preserve join semantics.
+        temporal_from = (
+            from_clause
+            if isinstance(from_clause, dict)
+            and from_clause.get("system_time_as_of") is not None
+            and not attrs.get("joins")
+            else None
+        )
+        temporal_comment = None
+        temporal_predicate = None
+        if temporal_from:
+            source_table = dict(temporal_from)
+            source_table.pop("system_time_as_of", None)
+            sql += "\n    FROM " + self._render_table(source_table)
+            qualifier = (
+                self._quote(str(temporal_from["alias"]))
+                if temporal_from.get("alias")
+                else self._qualified_name(
+                    temporal_from.get("schema"), temporal_from.get("name", "")
+                )
+            )
+            temporal_predicate, temporal_comment = self._render_system_time_filter(
+                temporal_from, qualifier
+            )
+        elif from_clause:
             sql += "\n    FROM " + self._render_table(from_clause)
         for join in attrs.get("joins", []):
             join_type = str(join.get("type", "INNER")).upper()
@@ -944,13 +1124,20 @@ class PostgreSQLGenerator(BaseGenerator):
             if not condition:
                 raise PostgreSQLGenerationError(f"{join_type} JOIN IR has no ON condition.")
             sql += f"\n    {join_type} JOIN {table} ON {self._fragment(str(condition))}"
+        where_clauses = []
+        if temporal_predicate:
+            where_clauses.append(f"({temporal_predicate})")
         if attrs.get("where"):
-            sql += "\n    WHERE " + self._fragment(str(attrs["where"]))
+            where_clauses.append(f"({self._fragment(str(attrs['where']))})")
+        if where_clauses:
+            if temporal_comment:
+                sql += "\n    " + temporal_comment
+            sql += "\n    WHERE " + " AND ".join(where_clauses)
         if attrs.get("group_by"):
             sql += "\n    GROUP BY " + ", ".join(self._fragment(str(item)) for item in attrs["group_by"])
         if attrs.get("having"):
             sql += "\n    HAVING " + self._fragment(str(attrs["having"]))
-        if attrs.get("order_by"):
+        if include_order_by and attrs.get("order_by"):
             sql += "\n    ORDER BY " + ", ".join(self._fragment(str(item)) for item in attrs["order_by"])
         if attrs.get("top_limit") is not None:
             row_limit_keyword = self._syntax_rules.get("TOP") or self._syntax_rules.get("top")
@@ -1359,6 +1546,135 @@ class PostgreSQLGenerator(BaseGenerator):
             insert_prefix + self._fragment(str(values))
         )
 
+    def _render_insert_exec_sp_executesql(self, attrs: dict, pad: str) -> list[str]:
+        """Render parameterized INSERT ... EXEC sp_executesql using a record loop."""
+        call = attrs["dynamic_sql_exec"]
+        arguments = call.get("arguments", [])
+        if not isinstance(arguments, list) or len(arguments) < 2:
+            raise PostgreSQLGenerationError(
+                "INSERT ... EXEC sp_executesql requires a SQL variable and parameter declaration."
+            )
+        query_value = str(arguments[0].get("value", "")).strip()
+        query_match = re.fullmatch(r"@?([A-Za-z_][\w$]*)", query_value)
+        if not query_match:
+            raise PostgreSQLGenerationError(
+                "INSERT ... EXEC sp_executesql requires its query text to be a variable."
+            )
+        query_variable = self._target_variable(query_match.group(1))
+        parameter_names = parse_sp_executesql_parameter_names(
+            str(arguments[1].get("value", ""))
+        )
+        named_values = {
+            str(item.get("name", "")).casefold(): str(item.get("value", ""))
+            for item in arguments[2:]
+            if item.get("name")
+        }
+        if len(named_values) != len(parameter_names):
+            raise PostgreSQLGenerationError(
+                "Every sp_executesql parameter declared in the SQL string must have a supplied value."
+            )
+        using = [
+            self._fragment(named_values[name.casefold()])
+            for name in parameter_names
+        ]
+        table = self._render_table(attrs.get("table"))
+        columns_raw = attrs.get("columns")
+        if not columns_raw:
+            raise PostgreSQLGenerationError(
+                "INSERT ... EXEC sp_executesql requires an explicit target column list."
+            )
+        columns = [
+            item.strip().strip("[]\"`")
+            for item in split_sql_commas(str(columns_raw).strip().strip("()"))
+            if item.strip()
+        ]
+        if not columns:
+            raise PostgreSQLGenerationError("INSERT ... EXEC target column list is empty.")
+        row_values = ", ".join(
+            f"{self._quote(self._dynamic_sql_row_name)}.{self._identifier_path(column)}"
+            for column in columns
+        )
+        execute = f"EXECUTE {query_variable}"
+        if using:
+            execute += " USING " + ", ".join(using)
+        return [
+            pad + f"FOR {self._quote(self._dynamic_sql_row_name)} IN {execute} LOOP",
+            pad + "    " + f"INSERT INTO {table} {self._render_insert_columns(str(columns_raw))} VALUES ({row_values});",
+            pad + "END LOOP;",
+        ]
+
+    def _dynamic_sql_execution(self, attrs: dict):
+        """Resolve sp_executesql input/output bindings without hardcoded names."""
+        call = attrs.get("call")
+        if not isinstance(call, dict):
+            return None
+        if str(call.get("procedure", "")).split(".")[-1].strip("[]").casefold() != "sp_executesql":
+            return None
+        arguments = call.get("arguments", [])
+        if not isinstance(arguments, list) or len(arguments) < 2:
+            raise PostgreSQLGenerationError(
+                "sp_executesql requires a query variable and parameter declaration."
+            )
+        query_match = re.fullmatch(
+            r"@?([A-Za-z_][\w$]*)", str(arguments[0].get("value", "")).strip()
+        )
+        if not query_match:
+            raise PostgreSQLGenerationError(
+                "sp_executesql query text must be stored in a declared variable."
+            )
+        query_variable = self._target_variable(query_match.group(1))
+        parameters = parse_sp_executesql_parameters(
+            str(arguments[1].get("value", ""))
+        )
+        named = {
+            str(item.get("name", "")).casefold(): item
+            for item in arguments[2:]
+            if item.get("name")
+        }
+        positional = [item for item in arguments[2:] if not item.get("name")]
+        positional_index = 0
+        input_values = []
+        output_values = []
+        for parameter in parameters:
+            name = str(parameter["name"])
+            binding = named.get(name.casefold())
+            if binding is None and positional_index < len(positional):
+                binding = positional[positional_index]
+                positional_index += 1
+            if binding is None:
+                raise PostgreSQLGenerationError(
+                    f"No value was supplied for sp_executesql parameter @{name}."
+                )
+            value = str(binding.get("value", "")).strip()
+            if parameter.get("output"):
+                if not binding.get("is_output"):
+                    raise PostgreSQLGenerationError(
+                        f"sp_executesql parameter @{name} is declared OUTPUT but its argument is not marked OUTPUT."
+                    )
+                variable_match = re.fullmatch(r"@?([A-Za-z_][\w$]*)", value)
+                if not variable_match:
+                    raise PostgreSQLGenerationError(
+                        f"sp_executesql OUTPUT argument @{name} must be a variable."
+                    )
+                output_values.append(self._target_variable(variable_match.group(1)))
+            else:
+                input_values.append(self._fragment(value))
+        context = attrs.get("dynamic_sql_context", {})
+        translated = bool(
+            isinstance(context, dict) and context.get("query_translated")
+        )
+        return query_variable, input_values, output_values, translated
+
+    @staticmethod
+    def _walk_statements(statements):
+        for statement in statements:
+            yield statement
+            yield from PostgreSQLGenerator._walk_statements(statement.body)
+            yield from PostgreSQLGenerator._walk_statements(statement.else_body)
+            catch_body = statement.attributes.get("catch_body", [])
+            if isinstance(catch_body, list):
+                yield from PostgreSQLGenerator._walk_statements(catch_body)
+
     def _append_identity_returning(self, sql: str, attrs: dict) -> str:
         captures = attrs.get("identity_returning", [])
         if not captures:
@@ -1409,7 +1725,18 @@ class PostgreSQLGenerator(BaseGenerator):
                 and isinstance(merge_sql, str)
                 and re.search(r"\bRETURNING\b", merge_sql, re.IGNORECASE)
             )
-            if is_result_select or is_merge_output:
+            dynamic_context = statement.attributes.get("dynamic_sql_context")
+            dynamic_parameters = (
+                dynamic_context.get("parameters", [])
+                if isinstance(dynamic_context, dict)
+                else []
+            )
+            is_dynamic_result = (
+                statement.statement_type == StatementKind.DYNAMIC_SQL
+                and isinstance(statement.attributes.get("dynamic_sql_variable"), str)
+                and not any(parameter.get("output") for parameter in dynamic_parameters)
+            )
+            if is_result_select or is_merge_output or is_dynamic_result:
                 name = f"p_migration_result_{index}"
                 while name.lower() in used:
                     name += "_"
@@ -1532,6 +1859,24 @@ class PostgreSQLGenerator(BaseGenerator):
                 return self._openjson_renderer.render_table(table)
             if table.get("kind") == "TABLE":
                 name = self._qualified_name(table.get("schema"), table.get("name", ""))
+                as_of = table.get("system_time_as_of")
+                if as_of is not None:
+                    alias = table.get("alias") or table.get("name", "")
+                    if not alias:
+                        raise PostgreSQLGenerationError(
+                            "FOR SYSTEM_TIME AS OF requires a table name for its generated alias."
+                        )
+                    rendered_alias = self._quote(str(alias))
+                    period_predicate, comment = self._render_system_time_filter(
+                        table, rendered_alias
+                    )
+                    options = self._system_time_mapping_options()
+                    return options["table_template"].format(
+                        table=name,
+                        alias=rendered_alias,
+                        predicate=period_predicate,
+                        comment=comment,
+                    )
                 if table.get("alias"):
                     name += " AS " + self._quote(table["alias"])
                 return name
@@ -1540,6 +1885,43 @@ class PostgreSQLGenerator(BaseGenerator):
         if isinstance(table, str):
             return self._identifier_path(table)
         raise PostgreSQLGenerationError("Table reference is missing or malformed in IR.")
+
+    def _system_time_mapping_options(self) -> dict:
+        mapping = self._syntax_metadata.get("SYSTEM_TIME", {})
+        options = mapping.get("handler_options", {})
+        required_options = {
+            "period_start_column",
+            "period_end_column",
+            "predicate_template",
+            "table_template",
+            "comment_template",
+        }
+        missing_options = sorted(
+            key for key in required_options if not options.get(key)
+        )
+        if missing_options:
+            raise PostgreSQLGenerationError(
+                "SYSTEM_TIME database mapping is missing handler options: "
+                + ", ".join(missing_options)
+            )
+        return options
+
+    def _render_system_time_filter(self, table: dict, alias: str) -> tuple[str, str]:
+        options = self._system_time_mapping_options()
+        timestamp = self._fragment(str(table["system_time_as_of"]))
+        start_column = self._quote(str(options["period_start_column"]))
+        end_column = self._quote(str(options["period_end_column"]))
+        predicate = options["predicate_template"].format(
+            alias=alias,
+            start_column=start_column,
+            end_column=end_column,
+            timestamp=timestamp,
+        )
+        comment = options["comment_template"].format(
+            start_column=start_column,
+            end_column=end_column,
+        )
+        return predicate, comment
 
     def _render_insert_columns(self, columns: str) -> str:
         values = columns.strip()
