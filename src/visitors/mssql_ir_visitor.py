@@ -64,7 +64,9 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         return ProcedureParameter(
             name=ctx.LOCAL_ID().getText().lstrip("@"),
             data_type=ctx.data_type().getText(),
-            mode="OUT" if ctx.OUT() or ctx.OUTPUT() else "IN",
+            # SQL Server OUTPUT parameters can be read and written, so map them
+            # to PostgreSQL INOUT parameters.
+            mode="INOUT" if ctx.OUT() or ctx.OUTPUT() else "IN",
             default_value=self._source_text(ctx.default_val)
             if ctx.default_val
             else None,
@@ -106,9 +108,25 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                         kind = StatementKind.DYNAMIC_SQL
                     if kind == StatementKind.CALL and "SP_EXECUTESQL" in sql.upper():
                         kind = StatementKind.DYNAMIC_SQL
+                    attributes = {"source_sql": sql}
+                    if kind == StatementKind.CALL:
+                        call = self._execute_call_attributes(context)
+                        if call is not None:
+                            attributes["call"] = call
+                    if kind == StatementKind.ASSIGNMENT and context.expression():
+                        nested_query = next(
+                            (
+                                item.select_statement()
+                                for item in self._walk(context.expression())
+                                if isinstance(item, TSqlParser.SubqueryContext)
+                            ),
+                            None,
+                        )
+                        if nested_query and nested_query.for_clause() and nested_query.for_clause().JSON():
+                            attributes["json_subquery"] = self._select(nested_query)
                     return Statement(
                         statement_type=kind,
-                        attributes={"source_sql": sql},
+                        attributes=attributes,
                         location=self._location(context),
                         original_sql=sql,
                         metadata={"source_dialect": "mssql"},
@@ -266,11 +284,69 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 location=self._location(node),
             )
 
+        if isinstance(node, TSqlParser.Throw_statementContext):
+            message_context = node.throw_message()
+            statement = self._unsupported(
+                node,
+                type(node).__name__,
+                kind=StatementKind.EXCEPTION,
+            )
+            statement.attributes.update({
+                "throw_is_rethrow": message_context is None,
+                "throw_message": (
+                    self._source_text(message_context)
+                    if message_context is not None
+                    else None
+                ),
+            })
+            return statement
+
         kind = StatementKind.EXCEPTION if isinstance(
             node,
-            (TSqlParser.Throw_statementContext, TSqlParser.Raiseerror_statementContext),
+            (TSqlParser.Raiseerror_statementContext,),
         ) else StatementKind.OTHER
         return self._unsupported(node, type(node).__name__, kind=kind)
+
+    def _execute_call_attributes(self, execute_context) -> dict | None:
+        """Preserve static EXEC arguments and their OUTPUT markers in the IR."""
+        body = execute_context.execute_body()
+        if (
+            body is None
+            or body.func_proc_name_server_database_schema() is None
+            or getattr(body, "return_status", None) is not None
+        ):
+            return None
+
+        procedure = self._source_text(body.func_proc_name_server_database_schema())
+        args_context = body.execute_statement_arg()
+        arguments = []
+        if args_context is not None:
+            for item in self._walk(args_context):
+                if isinstance(item, TSqlParser.Execute_statement_arg_namedContext):
+                    parameter = item.value
+                    name = item.name.text.lstrip("@") if item.name else None
+                elif isinstance(item, TSqlParser.Execute_statement_arg_unnamedContext):
+                    parameter = item.value
+                    name = None
+                else:
+                    continue
+
+                value = self._source_text(parameter).strip()
+                is_output = bool(parameter.OUTPUT() or parameter.OUT())
+                if is_output:
+                    value = re.sub(
+                        r"\s+(?:OUTPUT|OUT)\s*$",
+                        "",
+                        value,
+                        flags=re.IGNORECASE,
+                    )
+                arguments.append({
+                    "name": name,
+                    "value": value,
+                    "is_output": is_output,
+                })
+
+        return {"procedure": procedure, "arguments": arguments}
 
     def _build_dml(self, node) -> Statement:
         if node.select_statement_standalone():
@@ -288,35 +364,89 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                         assignment_expressions[target.strip()] = self._raw_expression(
                             item.expression()
                         )
+            attributes = {
+                "table": self._source_text(ctx.ddl_object())
+                if ctx.ddl_object()
+                else self._source_text(ctx.rowset_function_limited()),
+                "set": assignments,
+                "set_expressions": assignment_expressions,
+                **({"where": self._source_text(ctx.search_condition())}
+                   if ctx.search_condition() else {}),
+                **({"where_expression": self._raw_expression(ctx.search_condition())}
+                   if ctx.search_condition() else {}),
+            }
+            if ctx.output_clause():
+                output_clause = ctx.output_clause()
+                output_target = (
+                    output_clause.LOCAL_ID().getText()
+                    if output_clause.LOCAL_ID()
+                    else self._source_text(output_clause.table_name())
+                    if output_clause.table_name()
+                    else None
+                )
+                if not output_clause.INTO() or not output_clause.LOCAL_ID():
+                    attributes["unsupported_output_clause"] = self._source_text(
+                        output_clause
+                    )
+                else:
+                    output_columns = (
+                        [
+                            self._source_text(item)
+                            for item in output_clause.column_name_list().id_()
+                        ]
+                        if output_clause.column_name_list()
+                        else None
+                    )
+                    output_expressions = []
+                    for output_element in output_clause.output_dml_list_elem():
+                        expression = output_element.expression()
+                        asterisk = output_element.asterisk()
+                        output_expressions.append(
+                            self._source_text(expression or asterisk)
+                        )
+                    source_sql = self._source_text(ctx)
+                    output_sql = self._source_text(output_clause)
+                    attributes["output_into"] = {
+                        "target": output_target,
+                        "columns": output_columns,
+                        "expressions": output_expressions,
+                        "source_sql_without_output": source_sql.replace(
+                            output_sql, "", 1
+                        ),
+                    }
             return Statement(
                 statement_type=StatementKind.UPDATE,
-                attributes={
-                    "table": self._source_text(ctx.ddl_object())
-                    if ctx.ddl_object()
-                    else self._source_text(ctx.rowset_function_limited()),
-                    "set": assignments,
-                    "set_expressions": assignment_expressions,
-                    **({"where": self._source_text(ctx.search_condition())}
-                       if ctx.search_condition() else {}),
-                    **({"where_expression": self._raw_expression(ctx.search_condition())}
-                       if ctx.search_condition() else {}),
-                },
+                attributes=attributes,
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
             )
         if node.insert_statement():
             ctx = node.insert_statement()
+            insert_value = ctx.insert_statement_value()
+            attributes = {
+                "table": self._source_text(ctx.ddl_object())
+                if ctx.ddl_object()
+                else "",
+                "columns": self._source_text(ctx.insert_column_name_list())
+                if ctx.insert_column_name_list()
+                else None,
+                "values_or_query": self._source_text(insert_value),
+            }
+            derived_table = insert_value.derived_table() if insert_value else None
+            subqueries = derived_table.subquery() if derived_table else []
+            if (
+                len(subqueries) == 1
+                and any(
+                    isinstance(item, TSqlParser.Open_jsonContext)
+                    for item in self._walk(derived_table)
+                )
+            ):
+                attributes["source_query"] = self._select(
+                    subqueries[0].select_statement()
+                )
             return Statement(
                 statement_type=StatementKind.INSERT,
-                attributes={
-                    "table": self._source_text(ctx.ddl_object())
-                    if ctx.ddl_object()
-                    else "",
-                    "columns": self._source_text(ctx.insert_column_name_list())
-                    if ctx.insert_column_name_list()
-                    else None,
-                    "values_or_query": self._source_text(ctx.insert_statement_value()),
-                },
+                attributes=attributes,
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
             )
@@ -346,14 +476,25 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         return self._unsupported(node, "dml_clause")
 
     def _select(self, ctx) -> Statement:
-        query = ctx.select_statement().query_expression().query_specification()
+        select_statement = (
+            ctx.select_statement()
+            if callable(getattr(ctx, "select_statement", None))
+            else ctx
+        )
+        query = select_statement.query_expression().query_specification()
         elements = query.columns.selectElement
         assignment_targets = [element.LOCAL_ID().getText() for element in elements if element.LOCAL_ID()]
         intent = SelectIntentAnalyzer.analyze(
             has_variable_assignment=bool(assignment_targets),
             has_into_table=bool(query.into),
         )
-        select_context = ctx.select_statement()
+        if (
+            intent == SelectIntent.RESULT_SET
+            and not query.from_
+            and len(elements) == 1
+        ):
+            intent = SelectIntent.SCALAR_RESULT
+        select_context = select_statement
         order_by = []
         if select_context.select_order_by_clause():
             order_clause = select_context.select_order_by_clause().order_by_clause()
@@ -372,7 +513,27 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             "having": self._source_text(query.having) if query.having else None,
             "order_by": order_by,
         }
-        if ctx.with_expression():
+        for_clause = select_context.for_clause()
+        if for_clause and for_clause.JSON():
+            root_name = None
+            root_tokens = for_clause.ROOT()
+            string_tokens = for_clause.STRING()
+            if root_tokens and string_tokens:
+                root_name = string_tokens[0].getText().strip("'").replace("''", "'")
+            option_mappings = []
+            if for_clause.INCLUDE_NULL_VALUES():
+                option_mappings.append("FOR JSON INCLUDE_NULL_VALUES")
+            if for_clause.WITHOUT_ARRAY_WRAPPER():
+                option_mappings.append("FOR JSON WITHOUT_ARRAY_WRAPPER")
+            if root_tokens:
+                option_mappings.append("FOR JSON ROOT")
+            attrs["json_output"] = {
+                "mapping_key": "FOR JSON PATH" if for_clause.PATH() else "FOR JSON AUTO",
+                "option_mappings": option_mappings,
+                "root": root_name,
+            }
+        with_expression = getattr(ctx, "with_expression", None)
+        if callable(with_expression) and with_expression():
             attrs["has_cte"] = True
         if query.from_:
             non_ansi = query.from_.non_ansi_join()
@@ -449,6 +610,10 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         return {"kind": "EXPRESSION", "source_text": source, "alias": alias}
 
     def _table_reference(self, ctx) -> dict:
+        open_json = ctx.open_json() if hasattr(ctx, "open_json") else None
+        if open_json:
+            return self._openjson_table_reference(open_json)
+
         source = self._source_text(ctx).strip()
         identifier = r"(?:\[[^\]]+\]|[A-Za-z_][\w$]*)"
         match = re.fullmatch(
@@ -469,6 +634,40 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         if alias:
             alias = alias.strip("[]")
         return {"kind": "TABLE", "name": name, "schema": schema, "alias": alias}
+
+    def _openjson_table_reference(self, ctx) -> dict:
+        """Keep OPENJSON table-source details structured for target rendering."""
+        expressions = ctx.expression()
+        columns = []
+        declaration = ctx.json_declaration()
+        if declaration:
+            for item in declaration.json_col:
+                column = item.column_declaration()
+                path_token = column.STRING()
+                path = path_token.getText() if path_token else None
+                if path:
+                    path = path[1:-1].replace("''", "'")
+                columns.append({
+                    "name": self._source_text(column.id_()).strip().strip("[]"),
+                    "data_type": self._source_text(column.data_type()).strip(),
+                    "path": path,
+                    "as_json": bool(item.JSON()),
+                })
+
+        alias_context = ctx.as_table_alias()
+        alias = None
+        if alias_context:
+            alias = self._source_text(alias_context.table_alias()).strip().strip("[]")
+
+        return {
+            "kind": "OPENJSON",
+            "expression": self._source_text(expressions[0]).strip(),
+            "path": self._source_text(expressions[1]).strip()
+            if len(expressions) > 1
+            else None,
+            "columns": columns,
+            "alias": alias,
+        }
 
     def _table_source_ir(self, ctx) -> tuple[dict, list[dict]]:
         """Represent a table source and its supported ANSI joins in SELECT IR."""

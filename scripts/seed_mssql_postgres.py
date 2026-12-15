@@ -50,6 +50,7 @@ CATEGORIES = [
     ('INDEX', 'Index conversion rules'),
     ('DDL', 'DDL transformation rules'),
     ('PROCEDURE', 'Stored procedure conversion'),
+    ('IDENTITY_COLUMN', 'Source table identity-column metadata'),
     ('CONTROL_FLOW', 'Control flow conversion'),
     ('CURSOR', 'Cursor conversion'),
     ('DYNAMIC_SQL', 'Dynamic SQL conversion'),
@@ -169,21 +170,155 @@ def _format_handler_options():
         "y": "TMMonth YYYY",
 
         # Common custom date formats.
+        "yyyy-MM": "YYYY-MM",
         "yyyy-MM-dd": "YYYY-MM-DD",
         "yyyy-MM-dd HH:mm:ss": "YYYY-MM-DD HH24:MI:SS",
+    }
+
+    # Dynamic .NET custom date/time tokens. The handler combines these tokens
+    # with literal separators, so common combinations need no exact pattern row.
+    date_format_tokens = {
+        "d": "FMDD",
+        "dd": "DD",
+        "ddd": "Dy",
+        "dddd": "FMDay",
+        "M": "FMMM",
+        "MM": "MM",
+        "MMM": "Mon",
+        "MMMM": "FMMonth",
+        "y": "FMYYYY",
+        "yy": "YY",
+        "yyy": "YYYY",
+        "yyyy": "YYYY",
+        "h": "FMHH12",
+        "hh": "HH12",
+        "H": "FMHH24",
+        "HH": "HH24",
+        "m": "FMMI",
+        "mm": "MI",
+        "s": "FMSS",
+        "ss": "SS",
+        "tt": "AM",
+        "fff": "MS",
+        "ffffff": "US",
+        "z": "TZH",
+        "zz": "TZH",
+        "zzz": "TZH:TZM",
+        "K": "OF",
+    }
+
+    western_grouped_pattern = grouped_integer_pattern.replace("G", ",")
+    indian_grouped_pattern = "FM99" + ",99" * 17 + ",999"
+
+    en_us_templates = {key: dict(value) for key, value in templates.items()}
+    en_us_templates["C"].update({
+        "prefix": '"$"',
+        "integer_pattern": western_grouped_pattern,
+        "decimal_token": ".",
+    })
+    en_us_templates["N"].update({
+        "integer_pattern": western_grouped_pattern,
+        "decimal_token": ".",
+    })
+    en_us_templates["P"].update({
+        "integer_pattern": western_grouped_pattern,
+        "decimal_token": ".",
+    })
+    for key in ("C", "N", "P"):
+        en_us_templates[key.lower()] = dict(en_us_templates[key])
+
+    en_in_templates = {key: dict(value) for key, value in templates.items()}
+    for key in ("C", "N", "P"):
+        en_in_templates[key].update({
+            "integer_pattern": indian_grouped_pattern,
+            "decimal_token": ".",
+        })
+    en_in_templates["C"]["prefix"] = '"\u20b9"'
+    for key in ("C", "N", "P"):
+        en_in_templates[key.lower()] = dict(en_in_templates[key])
+
+    de_de_templates = {key: dict(value) for key, value in templates.items()}
+    for key in ("C", "N", "P"):
+        de_de_templates[key].update({
+            "integer_pattern": western_grouped_pattern,
+            "decimal_token": ".",
+            "character_translation": {"from": ".,", "to": ",."},
+        })
+    de_de_templates["C"].update({"prefix": "", "suffix": '" \u20ac"'})
+    for key in ("C", "N", "P"):
+        de_de_templates[key.lower()] = dict(de_de_templates[key])
+
+    en_in_patterns = dict(patterns)
+    en_in_patterns.update({
+        "d": "DD/MM/YYYY",
+        "D": "FMDay, FMDD FMMonth YYYY",
+        "t": "FMHH24:MI",
+        "T": "FMHH24:MI:SS",
+    })
+    de_de_patterns = dict(patterns)
+    de_de_patterns.update({
+        "d": "DD.MM.YYYY",
+        "D": "FMDay, FMDD. FMMonth YYYY",
+        "t": "FMHH24:MI",
+        "T": "FMHH24:MI:SS",
+    })
+
+    custom_number_formats = {
+        "max_integer_digits": 38,
+        "default": {
+            "group_sizes": [3],
+            "group_token": "G",
+            "decimal_token": "D",
+            "percent_symbol": "%",
+            "permille_symbol": "\u2030",
+        },
+        "cultures": {
+            "en-US": {
+                "group_sizes": [3],
+                "group_token": ",",
+                "decimal_token": ".",
+                "percent_symbol": "%",
+                "permille_symbol": "\u2030",
+            },
+            "en-IN": {
+                "group_sizes": [3, 2],
+                "group_token": ",",
+                "decimal_token": ".",
+                "percent_symbol": "%",
+                "permille_symbol": "\u2030",
+            },
+            "de-DE": {
+                "group_sizes": [3],
+                "group_token": ",",
+                "decimal_token": ".",
+                "percent_symbol": "%",
+                "permille_symbol": "\u2030",
+                "character_translation": {"from": ".,", "to": ",."},
+            },
+        },
     }
 
     return {
         "format_function": "TO_CHAR",
         "format_patterns": patterns,
         "format_templates": templates,
+        "date_format_tokens": date_format_tokens,
+        "custom_number_formats": custom_number_formats,
+        "boolean_formats": {
+            "G": {"true": "True", "false": "False"},
+        },
+        "text_format_options": {"passthrough": True},
 
         "culture_patterns": {
             "en-US": dict(patterns),
+            "en-IN": en_in_patterns,
+            "de-DE": de_de_patterns,
         },
 
         "culture_templates": {
-            "en-US": templates,
+            "en-US": en_us_templates,
+            "en-IN": en_in_templates,
+            "de-DE": de_de_templates,
         },
     }
 
@@ -191,15 +326,20 @@ def _format_handler_options():
 # MAPPINGS (Deduplicated, Enhanced, and Optimized)
 # Format:
 # (category, source, target, match_type, handler_name, priority, metadata)
-# Total Unique Rules: 470
+# Total unique rules are reported by the seeder at runtime.
 # =========================================================
 
 MAPPINGS = [
     ('DATA_TYPE', 'INT', 'INTEGER', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'BIGINT', 'BIGINT', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'SMALLINT', 'SMALLINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DATE', 'DATE', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'TIME', 'TIME', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DECIMAL', 'NUMERIC', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'NUMERIC', 'NUMERIC', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TINYINT', 'SMALLINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BIT', 'BOOLEAN', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'CHAR', 'CHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'VARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NVARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NCHAR', 'CHAR', 'PATTERN', None, 100, {}),
@@ -212,11 +352,15 @@ MAPPINGS = [
     ('DATA_TYPE', 'MONEY', 'NUMERIC(19,4)', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'FLOAT', 'DOUBLE PRECISION', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'REAL', 'REAL', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'TEXT', 'TEXT', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'SYSNAME', 'VARCHAR(128)', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BINARY', 'BYTEA', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'VARBINARY', 'BYTEA', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'IMAGE', 'BYTEA', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SQL_VARIANT', 'TEXT', 'EXACT', 'sql_variant_handler', 80, {'note': 'Fallback conversion; verify data type semantics'}),
     ('FUNCTION', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {}),
+    ('FUNCTION', 'LOWER()', 'LOWER()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
     ('FUNCTION', 'TODATETIMEOFFSET()', 'timestamp AT TIME ZONE offset', 'PATTERN', 'todatetimeoffset_handler', 90, {}),
@@ -224,6 +368,30 @@ MAPPINGS = [
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
     ('FUNCTION', 'NEWID()', 'gen_random_uuid()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'SUSER_NAME()', 'CURRENT_USER', 'EXACT', None, 100, {}),
+    ('FUNCTION', 'SYSDATETIME()', 'clock_timestamp()::timestamp', 'EXACT', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'SYSUTCDATETIME()', "timezone('UTC', clock_timestamp())", 'EXACT', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'ISJSON()', 'JSON validity check', 'PATTERN', 'isjson_handler', 90, {
+        'handler_options': {
+            'validation_function': 'pg_input_is_valid',
+            'input_type': 'JSONB',
+            'json_type': 'JSONB',
+            'default_types': ['object', 'array'],
+        },
+    }),
+    ('FUNCTION', 'NCHAR()', 'CHR()', 'PATTERN', 'nchar_handler', 90, {}),
+    ('FUNCTION', 'SPACE()', 'REPEAT()', 'PATTERN', 'space_handler', 90, {}),
+    ('FUNCTION', 'ATN2()', 'ATAN2()', 'PATTERN', 'atn2_handler', 90, {}),
+    ('FUNCTION', 'DATETRUNC()', 'DATE_TRUNC()', 'PATTERN', 'datetrunc_handler', 90, {
+        'handler_options': {
+            'datepart_aliases': {
+                'year': 'year', 'quarter': 'quarter', 'month': 'month',
+                'dayofyear': 'day', 'day': 'day', 'week': 'week',
+                'iso_week': 'week', 'hour': 'hour', 'minute': 'minute',
+                'second': 'second', 'millisecond': 'milliseconds',
+                'microsecond': 'microseconds',
+            },
+        },
+    }),
     ('FUNCTION', 'CHAR()', 'CHR()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'CEILING()', 'CEIL()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'REPLICATE()', 'REPEAT()', 'PATTERN', 'replicate_handler', 90, {'note': 'Negative repeat counts differ between SQL Server and PostgreSQL'}),
@@ -250,11 +418,38 @@ MAPPINGS = [
     ('SYNTAX', 'ALTER VIEW', 'CREATE OR REPLACE VIEW', 'PATTERN', 'alter_view_handler', 90, {}),
     ('SYNTAX', '[identifier]', '"identifier"', 'PATTERN', 'identifier_handler', 90, {}),
     ('SYSTEM_VARIABLE', '@@IDENTITY', 'LASTVAL()', 'EXACT', 'identity_handler', 80, {'note': 'Not always equivalent; prefer INSERT RETURNING'}),
-    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'RETURNING', 'EXACT', 'scope_identity_handler', 90, {
-        'requires_review': True,
-        'unsupported_reason': 'SCOPE_IDENTITY must be attached to the corresponding INSERT ... RETURNING INTO target; a standalone replacement cannot preserve statement scope.',
+    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', None, 90, {
+        'requires_review': False,
+        'handler_options': {
+            'identity_mapping_category': 'IDENTITY_COLUMN',
+            'dynamic_strategy': 'lastval',
+        },
     }),
-    ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', 'rowcount_handler', 90, {}),
+    ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', None, 90, {
+        'requires_handler_actions': True,
+        'handler_options': {
+            'actions': [
+                {
+                    'type': 'declare_variable',
+                    'name': '_rowcount',
+                    'data_type': 'BIGINT',
+                },
+                {
+                    'type': 'replace_source_value',
+                    'target_variable': '_rowcount',
+                },
+                {
+                    'type': 'capture_diagnostics',
+                    'target_variable': '_rowcount',
+                    'diagnostics_item': 'ROW_COUNT',
+                    'timing': 'before_read',
+                    'statement_template': (
+                        'GET DIAGNOSTICS {target_variable} = {diagnostics_item}'
+                    ),
+                },
+            ],
+        },
+    }),
     ('SYSTEM_VARIABLE', '@@VERSION', 'VERSION()', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@SPID', 'pg_backend_pid()', 'EXACT', None, 100, {}),
     ('BATCH', 'GO', '', 'EXACT', 'go_handler', 100, {'note': 'SQL Server batch separator; split batches'}),
@@ -389,6 +584,275 @@ MAPPINGS = [
             'validation_function': 'pg_input_is_valid',
             'validation_input_type': 'TEXT',
             'failure_value': 'NULL',
+            'styles': {
+                # These target-type mappings are usable without source-column
+                # metadata. Hijri calendar styles and XML DTD styles are listed
+                # explicitly so the handler can report their semantic gap.
+                'DATE': {
+                    '0': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '1': 'DATE_FORMAT:MM/DD/YY',
+                    '2': 'DATE_FORMAT:YY.MM.DD',
+                    '3': 'DATE_FORMAT:DD/MM/YY',
+                    '4': 'DATE_FORMAT:DD.MM.YY',
+                    '5': 'DATE_FORMAT:DD-MM-YY',
+                    '6': 'DATE_FORMAT:DD Mon YY',
+                    '7': 'DATE_FORMAT:Mon DD, YY',
+                    '8': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '9': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '10': 'DATE_FORMAT:MM-DD-YY',
+                    '11': 'DATE_FORMAT:YY/MM/DD',
+                    '12': 'DATE_FORMAT:YYMMDD',
+                    '13': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '14': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '20': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '21': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '22': 'TIMESTAMP_FORMAT:MM/DD/YY HH12:MI:SS AM',
+                    '23': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}$',
+                        'validation_type': 'DATE',
+                        'cast_type': 'DATE',
+                    },
+                    '24': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '25': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '100': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '101': 'DATE_FORMAT:MM/DD/YYYY',
+                    '102': 'DATE_FORMAT:YYYY.MM.DD',
+                    '103': 'DATE_FORMAT:DD/MM/YYYY',
+                    '104': 'DATE_FORMAT:DD.MM.YYYY',
+                    '105': 'DATE_FORMAT:DD-MM-YYYY',
+                    '106': 'DATE_FORMAT:DD Mon YYYY',
+                    '107': 'DATE_FORMAT:Mon DD, YYYY',
+                    '108': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '109': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '110': 'DATE_FORMAT:MM-DD-YYYY',
+                    '111': 'DATE_FORMAT:YYYY/MM/DD',
+                    '112': 'DATE_FORMAT:YYYYMMDD',
+                    '113': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '114': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '120': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '121': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '126': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?$',
+                        'validation_type': 'TIMESTAMP',
+                        'cast_type': 'TIMESTAMP',
+                    },
+                    '127': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$',
+                        'validation_type': 'TIMESTAMP WITH TIME ZONE',
+                        'cast_type': 'TIMESTAMP WITH TIME ZONE',
+                        'normalize': {'pattern': 'Z$', 'replacement': '+00:00'},
+                    },
+                    '130': 'UNSUPPORTED_HIJRI_STYLE',
+                    '131': 'UNSUPPORTED_HIJRI_STYLE',
+                },
+                'TIMESTAMP': {
+                    '0': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '1': 'TIMESTAMP_FORMAT:MM/DD/YY',
+                    '2': 'TIMESTAMP_FORMAT:YY.MM.DD',
+                    '3': 'TIMESTAMP_FORMAT:DD/MM/YY',
+                    '4': 'TIMESTAMP_FORMAT:DD.MM.YY',
+                    '5': 'TIMESTAMP_FORMAT:DD-MM-YY',
+                    '6': 'TIMESTAMP_FORMAT:DD Mon YY',
+                    '7': 'TIMESTAMP_FORMAT:Mon DD, YY',
+                    '8': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '9': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '10': 'TIMESTAMP_FORMAT:MM-DD-YY',
+                    '11': 'TIMESTAMP_FORMAT:YY/MM/DD',
+                    '12': 'TIMESTAMP_FORMAT:YYMMDD',
+                    '13': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '14': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '20': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '21': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '22': 'TIMESTAMP_FORMAT:MM/DD/YY HH12:MI:SS AM',
+                    '23': 'TIMESTAMP_FORMAT:YYYY-MM-DD',
+                    '24': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '25': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '100': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI AM',
+                    '101': 'TIMESTAMP_FORMAT:MM/DD/YYYY',
+                    '102': 'TIMESTAMP_FORMAT:YYYY.MM.DD',
+                    '103': 'TIMESTAMP_FORMAT:DD/MM/YYYY',
+                    '104': 'TIMESTAMP_FORMAT:DD.MM.YYYY',
+                    '105': 'TIMESTAMP_FORMAT:DD-MM-YYYY',
+                    '106': 'TIMESTAMP_FORMAT:DD Mon YYYY',
+                    '107': 'TIMESTAMP_FORMAT:Mon DD, YYYY',
+                    '108': 'TIMESTAMP_FORMAT:HH24:MI:SS',
+                    '109': 'TIMESTAMP_FORMAT:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '110': 'TIMESTAMP_FORMAT:MM-DD-YYYY',
+                    '111': 'TIMESTAMP_FORMAT:YYYY/MM/DD',
+                    '112': 'TIMESTAMP_FORMAT:YYYYMMDD',
+                    '113': 'TIMESTAMP_FORMAT:DD Mon YYYY HH24:MI:SS:MS',
+                    '114': 'TIMESTAMP_FORMAT:HH24:MI:SS:MS',
+                    '120': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS',
+                    '121': 'TIMESTAMP_FORMAT:YYYY-MM-DD HH24:MI:SS.MS',
+                    '126': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?$',
+                        'validation_type': 'TIMESTAMP',
+                        'cast_type': 'TIMESTAMP',
+                    },
+                    '127': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$',
+                        'validation_type': 'TIMESTAMP WITH TIME ZONE',
+                        'cast_type': 'TIMESTAMP WITH TIME ZONE',
+                        'normalize': {'pattern': 'Z$', 'replacement': '+00:00'},
+                    },
+                    '130': 'UNSUPPORTED_HIJRI_STYLE',
+                    '131': 'UNSUPPORTED_HIJRI_STYLE',
+                },
+                'TIMESTAMPTZ': {
+                    '127': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$',
+                        'validation_type': 'TIMESTAMP WITH TIME ZONE',
+                        'cast_type': 'TIMESTAMP WITH TIME ZONE',
+                        'normalize': {'pattern': 'Z$', 'replacement': '+00:00'},
+                    },
+                },
+                'TIME': {
+                    '8': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                    },
+                    '14': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}:\d{3}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                        'normalize': {'pattern': r':(\d{3})$', 'replacement': r'.\1'},
+                    },
+                    '24': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                    },
+                    '108': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                    },
+                    '114': {
+                        'translator': 'VALIDATED_CAST',
+                        'input_pattern': r'^\d{2}:\d{2}:\d{2}:\d{3}$',
+                        'validation_type': 'TIME',
+                        'cast_type': 'TIME',
+                        'normalize': {'pattern': r':(\d{3})$', 'replacement': r'.\1'},
+                    },
+                },
+                'XML': {
+                    '0': 'UNSUPPORTED_XML_WHITESPACE_STYLE',
+                    '1': 'XML_DOCUMENT',
+                    '2': 'UNSUPPORTED_XML_DTD_STYLE',
+                    '3': 'UNSUPPORTED_XML_DTD_STYLE',
+                },
+                'BYTEA': {
+                    '0': 'BYTEA_TEXT',
+                    '1': 'BYTEA_HEX_PREFIX',
+                    '2': 'BYTEA_HEX',
+                },
+                # Float/money -> character, date/time -> character, and
+                # binary -> character overlap on target character types. Leave
+                # them in source_styles, where variable type metadata disambiguates.
+            },
+            'source_styles': {
+                'DATE_TIME': {
+                    '0': 'TO_CHAR:Mon DD YYYY HH12:MI AM',
+                    '1': 'TO_CHAR:MM/DD/YY', '2': 'TO_CHAR:YY.MM.DD',
+                    '3': 'TO_CHAR:DD/MM/YY', '4': 'TO_CHAR:DD.MM.YY',
+                    '5': 'TO_CHAR:DD-MM-YY', '6': 'TO_CHAR:DD Mon YY',
+                    '7': 'TO_CHAR:Mon DD, YY', '8': 'TO_CHAR:HH24:MI:SS',
+                    '9': 'TO_CHAR:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '10': 'TO_CHAR:MM-DD-YY', '11': 'TO_CHAR:YY/MM/DD',
+                    '12': 'TO_CHAR:YYMMDD', '13': 'TO_CHAR:DD Mon YYYY HH24:MI:SS:MS',
+                    '14': 'TO_CHAR:HH24:MI:SS:MS', '20': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS',
+                    '21': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS.MS',
+                    '22': 'TO_CHAR:MM/DD/YY HH12:MI:SS AM', '23': 'TO_CHAR:YYYY-MM-DD',
+                    '24': 'TO_CHAR:HH24:MI:SS', '25': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS.MS',
+                    '100': 'TO_CHAR:Mon DD YYYY HH12:MI AM', '101': 'TO_CHAR:MM/DD/YYYY',
+                    '102': 'TO_CHAR:YYYY.MM.DD', '103': 'TO_CHAR:DD/MM/YYYY',
+                    '104': 'TO_CHAR:DD.MM.YYYY', '105': 'TO_CHAR:DD-MM-YYYY',
+                    '106': 'TO_CHAR:DD Mon YYYY', '107': 'TO_CHAR:Mon DD, YYYY',
+                    '108': 'TO_CHAR:HH24:MI:SS',
+                    '109': 'TO_CHAR:Mon DD YYYY HH12:MI:SS:MS AM',
+                    '110': 'TO_CHAR:MM-DD-YYYY', '111': 'TO_CHAR:YYYY/MM/DD',
+                    '112': 'TO_CHAR:YYYYMMDD', '113': 'TO_CHAR:DD Mon YYYY HH24:MI:SS:MS',
+                    '114': 'TO_CHAR:HH24:MI:SS:MS', '120': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS',
+                    '121': 'TO_CHAR:YYYY-MM-DD HH24:MI:SS.MS',
+                    '126': 'TO_CHAR:YYYY-MM-DD"T"HH24:MI:SS.MS',
+                    '127': 'TO_CHAR:YYYY-MM-DD"T"HH24:MI:SS.MSOF',
+                    '130': 'UNSUPPORTED_HIJRI_STYLE', '131': 'UNSUPPORTED_HIJRI_STYLE',
+                },
+                'FLOAT_REAL': {
+                    '0': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                    '1': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 8,
+                        'notation': 'SCIENTIFIC',
+                        'exponent_digits': 3,
+                    },
+                    '2': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 16,
+                        'notation': 'SCIENTIFIC',
+                        'exponent_digits': 3,
+                    },
+                    '3': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 17,
+                        'notation': 'SCIENTIFIC',
+                        'exponent_digits': 3,
+                    },
+                    '126': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                    '128': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                    '129': {
+                        'translator': 'FLOAT_STYLE',
+                        'significant_digits': 6,
+                        'notation': 'AUTO',
+                        'scientific_min_abs': 0.0001,
+                        'scientific_max_abs': 1000000,
+                        'exponent_digits': 3,
+                    },
+                },
+                'MONEY': {
+                    '0': 'TO_CHAR:FM999999999999990.00',
+                    '1': 'TO_CHAR:FM999,999,999,999,990.00',
+                    '2': 'TO_CHAR:FM999999999999990.0000',
+                    '126': 'TO_CHAR:FM999999999999990.0000',
+                },
+                'BINARY': {
+                    '0': 'BYTEA_TO_TEXT',
+                    '1': 'BYTEA_TO_HEX_PREFIX',
+                    '2': 'BYTEA_TO_HEX',
+                },
+            },
         },
     }),
     ('FUNCTION', 'TRY_CAST()', 'safe cast', 'PATTERN', 'try_cast_handler', 90, {
@@ -432,11 +896,6 @@ MAPPINGS = [
     ('FUNCTION', 'JSON_VALUE()', 'JSON extraction', 'PATTERN', 'json_value_handler', 90, {}),
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
-    ('FUNCTION', 'OPENJSON()', 'JSON expansion', 'PATTERN', 'openjson_handler', 90, {
-        'handler_options': {
-            'unsupported_reason': 'OPENJSON is a table-valued function with schema and type-conversion semantics not represented by this expression IR.',
-        },
-    }),
     ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
         'handler_options': {
             'target_function': 'DIGEST',
@@ -470,7 +929,19 @@ MAPPINGS = [
     ('SYNTAX', '#temp_table', 'TEMP TABLE', 'PATTERN', 'temp_table_handler', 90, {}),
     ('SYNTAX', '@table_variable', 'temporary table / equivalent', 'PATTERN', 'table_variable_handler', 80, {}),
     ('SYNTAX', 'FOR XML PATH', 'XML aggregation', 'PATTERN', 'for_xml_handler', 90, {}),
-    ('SYSTEM_VARIABLE', '@@TRANCOUNT', 'transaction state', 'EXACT', 'trancount_handler', 80, {}),
+    ('SYSTEM_VARIABLE', '@@TRANCOUNT', 'transaction state', 'EXACT', 'trancount_handler', 80, {
+        'requires_handler_actions': True,
+        'handler_options': {
+            'actions': [
+                {
+                    'type': 'remove_guarded_statement',
+                    'scope': 'catch_body',
+                    'guard_source': '@@TRANCOUNT',
+                    'statement_keyword': 'ROLLBACK',
+                },
+            ],
+        },
+    }),
     ('SYSTEM_VARIABLE', '@@ERROR', 'exception handling', 'EXACT', 'error_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@LANGUAGE', 'session locale/configuration', 'EXACT', 'language_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@DATEFIRST', 'week configuration', 'EXACT', 'datefirst_handler', 80, {}),
@@ -547,8 +1018,22 @@ MAPPINGS = [
     ('TRANSACTION', 'nested transaction', 'savepoint-based rewrite', 'CONTEXT', 'nested_transaction_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL does not implement SQL Server nested transactions identically.'}),
     ('TRANSACTION', 'distributed transaction', 'distributed transaction review', 'PATTERN', 'distributed_transaction_handler', 70, {}),
     ('TRANSACTION', 'implicit transaction mode', 'transaction mode review', 'PATTERN', 'implicit_transaction_handler', 80, {}),
-    ('ERROR_HANDLING', 'TRY...CATCH', 'BEGIN...EXCEPTION', 'PATTERN', 'try_catch_handler', 100, {}),
-    ('ERROR_HANDLING', 'THROW', 'RAISE', 'CONTEXT', 'throw_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('ERROR_HANDLING', 'TRY...CATCH', 'BEGIN...EXCEPTION', 'PATTERN', 'try_catch_handler', 100, {
+        'handler_options': {
+            'target_handler': 'EXCEPTION WHEN OTHERS',
+        },
+    }),
+    ('ERROR_HANDLING', 'THROW', 'RAISE EXCEPTION USING MESSAGE / RAISE', 'CONTEXT', 'throw_handler', 100, {
+        'handler_options': {
+            'new_error_target': 'RAISE EXCEPTION USING MESSAGE',
+            'rethrow_target': 'RAISE',
+            'message_only': True,
+            'discarded_fields': ['error_number', 'state'],
+        },
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
     ('ERROR_HANDLING', 'RAISERROR', 'RAISE', 'CONTEXT', 'raiserror_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Severity, state, formatting, and NOWAIT behavior are not one-to-one.'}),
     ('ERROR_HANDLING', 'ERROR_MESSAGE()', 'SQLERRM', 'CONTEXT', 'error_message_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_NUMBER()', 'SQLSTATE / exception diagnostics', 'CONTEXT', 'error_number_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -656,17 +1141,54 @@ MAPPINGS = [
     ('XML', 'FOR XML PATH', 'XML aggregation', 'PATTERN', 'for_xml_handler', 90, {}),
     ('XML', 'FOR XML AUTO', 'XML aggregation', 'PATTERN', 'for_xml_auto_handler', 90, {}),
     ('XML', 'FOR XML EXPLICIT', 'XML construction strategy', 'PATTERN', 'for_xml_explicit_handler', 80, {}),
-    ('JSON', 'FOR JSON PATH', 'JSON aggregation', 'PATTERN', 'for_json_handler', 100, {
-        'requires_review': True,
-        'unsupported_reason': 'FOR JSON PATH is not yet lowered to PostgreSQL JSON constructors.',
+    ('JSON', 'OPENJSON', 'jsonb_to_record', 'PATTERN', None, 100, {
+        'handler_options': {
+            'object_function': 'jsonb_to_record',
+            'array_elements_function': 'jsonb_array_elements',
+            'object_constructor': 'jsonb_build_object',
+            'json_type': 'JSONB',
+            'default_table_alias': 'openjson',
+            'rows_alias': '__openjson_rows',
+            'row_value_alias': 'value',
+            'record_alias': '__openjson_record',
+            'input_cast_template': '({expression})::jsonb',
+            'array_input_template': "CASE WHEN jsonb_typeof({input}) = 'array' THEN {input} ELSE jsonb_build_array({input}) END",
+            'path_expression_template': '({input}) #> {path}',
+            'array_mode': 'object_or_array',
+        },
+    }),
+    ('JSON', 'FOR JSON PATH', 'jsonb_build_object / jsonb_agg', 'PATTERN', None, 100, {
+        'handler_options': {
+            'path_separator': '.',
+            'object_constructor': 'jsonb_build_object',
+            'array_aggregate': 'jsonb_agg',
+            'array_mode': 'array',
+            'empty_array_expression': "'[]'::jsonb",
+            'omit_null_function': 'jsonb_strip_nulls',
+            'null_mode': 'omit',
+            'rows_alias': '__json_rows',
+            'row_alias': '__json_value',
+            'single_row_limit': 'LIMIT 1',
+            'array_result_template': 'COALESCE({aggregate}, {empty_array})',
+            'root_result_template': '{object_constructor}({root_literal}, {value})',
+            'text_result_template': '{value}::text',
+        },
     }),
     ('JSON', 'FOR JSON AUTO', 'JSON aggregation', 'PATTERN', 'for_json_auto_handler', 90, {
         'requires_review': True,
         'unsupported_reason': 'FOR JSON AUTO is not yet lowered to PostgreSQL JSON constructors.',
     }),
-    ('JSON', 'FOR JSON ROOT', 'rooted JSON output', 'PATTERN', 'for_json_root_handler', 90, {}),
-    ('JSON', 'FOR JSON INCLUDE_NULL_VALUES', 'include null values', 'PATTERN', 'json_null_handler', 90, {}),
-    ('JSON', 'FOR JSON WITHOUT_ARRAY_WRAPPER', 'single JSON object', 'PATTERN', 'json_wrapper_handler', 90, {}),
+    ('JSON', 'FOR JSON ROOT', 'rooted JSON output', 'PATTERN', None, 90, {
+        'handler_options': {
+            'root_result_template': '{object_constructor}({root_literal}, {value})',
+        },
+    }),
+    ('JSON', 'FOR JSON INCLUDE_NULL_VALUES', 'include null values', 'PATTERN', None, 90, {
+        'handler_options': {'null_mode': 'include'},
+    }),
+    ('JSON', 'FOR JSON WITHOUT_ARRAY_WRAPPER', 'single JSON object', 'PATTERN', None, 90, {
+        'handler_options': {'array_mode': 'single_object'},
+    }),
     ('JSON', 'nested JSON PATH', 'nested jsonb_build_object', 'PATTERN', 'json_nested_handler', 100, {}),
     ('JSON', 'JSON_QUERY nested array', 'jsonb nested extraction', 'PATTERN', 'json_nested_array_handler', 90, {}),
     ('JSON', 'JSON validation', 'json/jsonb validation', 'PATTERN', 'json_validation_handler', 90, {}),
@@ -721,8 +1243,6 @@ MAPPINGS = [
     ('DATA_TYPE_ADVANCED', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', 'money_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': True, 'semantic_difference': 'Verify range and rounding behavior.'}),
     ('DATA_TYPE_ADVANCED', 'XML', 'XML', 'EXACT', 'xml_type_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL XML exists, but SQL Server XML methods, schema collections, and indexing need rewrites.'}),
     ('DATA_TYPE_ADVANCED', 'VARBINARY(MAX)', 'BYTEA', 'EXACT', 'binary_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': False}),
-    ('DATA_TYPE_ADVANCED', 'DATETIMEOFFSET', 'TIMESTAMP WITH TIME ZONE', 'EXACT', 'datetimeoffset_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Verify offset preservation versus PostgreSQL timestamptz normalization.'}),
-    ('DATA_TYPE_ADVANCED', 'DATETIME2', 'TIMESTAMP', 'CONTEXT', 'datetime_precision_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Preserve fractional-second precision.'}),
     ('DATA_TYPE_ADVANCED', 'DATETIME', 'TIMESTAMP', 'CONTEXT', 'datetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server datetime range and rounding differ from PostgreSQL timestamp.'}),
     ('DATA_TYPE_ADVANCED', 'SMALLDATETIME', 'TIMESTAMP(0)', 'CONTEXT', 'smalldatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server rounds to minute; preserve this behavior if required.'}),
     ('AGGREGATE', 'COUNT_BIG', 'COUNT', 'EXACT', 'count_big_conversion', 30, {'level': 4, 'auto_convert': True}),
@@ -1011,8 +1531,9 @@ def seed_mappings(
             )
             .values(is_active=False, updated_at=func.now())
         )
-    # SQLGlot translates SQL Server IIF directly to CASE. Deactivate the old
-    # handler mapping so it cannot produce a false missing-handler warning.
+    # OPENJSON is handled as a structured JSON table source, not as a scalar
+    # FUNCTION handler. Deactivate that legacy row along with the obsolete IIF
+    # handler so stale metadata cannot dispatch the wrong conversion path.
     function_category_id = category_map.get("FUNCTION")
     if function_category_id is not None:
         session.execute(
@@ -1021,7 +1542,7 @@ def seed_mappings(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == function_category_id,
-                func.upper(ConversionMapping.source_value) == "IIF()",
+                func.upper(ConversionMapping.source_value).in_(("IIF()", "OPENJSON()")),
             )
             .values(is_active=False, updated_at=func.now())
         )

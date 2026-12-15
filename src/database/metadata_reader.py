@@ -1,10 +1,11 @@
 """Read conversion metadata required by the migration pipeline."""
 
+from asyncio.log import logger
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy import func, literal, or_, select
 from sqlalchemy.orm import aliased
 
 _EXECUTABLE_MAPPING_CATEGORIES = {
@@ -12,7 +13,12 @@ _EXECUTABLE_MAPPING_CATEGORIES = {
     "JSON",
     "SYSTEM_VARIABLE",
     "FUNCTION",
+    "IDENTITY_COLUMN",
 }
+_PROTECTED_SQL = re.compile(
+    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\[(?:[^\]]|\]\])*\]"
+    r"|--[^\r\n]*|/\*[\s\S]*?\*/"
+)
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,9 @@ class ProcedureMappings:
     )
     compound_assignment_mappings: dict[str, str] = field(default_factory=dict)
     temp_table_rules: dict[str, dict[str, Any]] = field(default_factory=dict)
+    source_mappings: dict[str, dict[str, dict[str, Any]]] = field(
+        default_factory=dict
+    )
 
 
 def _dialect_codes(source_dialect: str, target_dialect: str) -> tuple[set[str], set[str]]:
@@ -47,20 +56,10 @@ def _load_mapping_rows(
     source_dialect: str,
     target_dialect: str,
     source_values: set[str],
-    categories: set[str] | None = None,
-    include_categories: set[str] | None = None,
-    include_symbolic_operators: bool = False,
-    include_all_rows: bool = False,
     source_sql: str = "",
 ):
     """Fetch exact active mapping rows for requested source constructs."""
-    if (
-        not source_values
-        and not include_categories
-        and not include_symbolic_operators
-        and not include_all_rows
-        and not source_sql
-    ):
+    if not source_values and not source_sql:
         return []
 
     from src.database.connection import SessionLocal
@@ -76,30 +75,12 @@ def _load_mapping_rows(
                 {value.strip().upper() for value in source_values}
             )
         )
-    if include_categories:
-        requested_filters.append(
-            func.upper(ConversionCategory.category_name).in_(
-                {category.strip().upper() for category in include_categories}
-            )
-        )
-    if include_symbolic_operators:
-        requested_filters.append(
-            ConversionMapping.source_value.op("~")(
-                r"^[[:space:]]*[!<>=~^&#|+*/%-]+[[:space:]]*$"
-            )
-        )
-    if include_all_rows:
-        requested_filters.append(ConversionMapping.mapping_id.is_not(None))
     if source_sql:
-        # SQLGlot canonicalizes some source type aliases (for example,
-        # UNIQUEIDENTIFIER to UUID). Fetch candidate DATA_TYPE rows by their
-        # occurrence in the original SQL, then boundary-filter them below.
+        # Fetch candidates by occurrence in the supplied procedure, across
+        # categories. Python boundary filtering below removes substring hits.
         requested_filters.append(
-            and_(
-                func.upper(ConversionCategory.category_name) == "DATA_TYPE",
-                func.upper(literal(source_sql)).like(
-                    func.concat("%", func.upper(ConversionMapping.source_value), "%")
-                ),
+            func.upper(literal(source_sql)).like(
+                func.concat("%", func.upper(ConversionMapping.source_value), "%")
             )
         )
 
@@ -126,13 +107,6 @@ def _load_mapping_rows(
         )
         .order_by(ConversionMapping.priority.asc(), ConversionMapping.mapping_id.asc())
     )
-    if categories is not None:
-        statement = statement.where(
-            func.upper(ConversionCategory.category_name).in_(
-                {category.strip().upper() for category in categories}
-            )
-        )
-
     with SessionLocal() as session:
         return session.execute(statement).all()
 
@@ -158,24 +132,12 @@ def _normalize_data_types(
     return lookup_types
 
 
-def _data_type_values_in_sql(sql: str, rows) -> set[str]:
-    """Select only fetched DATA_TYPE source keys present in the original SQL."""
-    protected = re.compile(r"('(?:''|[^'])*'|--[^\r\n]*|/\*[\s\S]*?\*/)")
-    code = " ".join(
+def _sql_code(sql: str) -> str:
+    """Remove literals, quoted identifiers, and comments before source matching."""
+    return " ".join(
         " " if index % 2 else part
-        for index, part in enumerate(protected.split(sql))
+        for index, part in enumerate(_PROTECTED_SQL.split(sql))
     ).upper()
-    found = set()
-    for source_value, _, _, category_name in rows:
-        if category_name.strip().upper() != "DATA_TYPE":
-            continue
-        source = " ".join(source_value.strip().upper().split())
-        if not source:
-            continue
-        phrase = r"\s+".join(re.escape(part) for part in source.split())
-        if re.search(rf"(?<![\w$@#]){phrase}(?![\w$])", code):
-            found.add(source)
-    return found
 
 
 def _normalize_function_values(
@@ -189,20 +151,12 @@ def _normalize_function_values(
     return names | {f"{name}()" for name in names}
 
 
-def _mapped_constructs_in_sql(sql: str, rows) -> set[str]:
-    """Find database-mapped constructs in SQL without maintaining a code list."""
-    protected = re.compile(r"('(?:''|[^'])*'|--[^\r\n]*|/\*[\s\S]*?\*/)")
-    code = " ".join(
-        " " if index % 2 else part
-        for index, part in enumerate(protected.split(sql))
-    ).upper()
+def _source_values_in_sql(sql: str, rows, categories: set[str]) -> set[str]:
+    """Find fetched source keys in SQL, limited to the requested categories."""
+    code = _sql_code(sql)
     found = set()
-    # Only these categories describe executable constructs that the
-    # procedure translator handles here. Type and documentation mappings can
-    # share a source token (for example NVARCHAR or GETDATE) while carrying
-    # review metadata for a different conversion path.
     for source_value, _, _, category_name in rows:
-        if category_name.strip().upper() not in _EXECUTABLE_MAPPING_CATEGORIES:
+        if category_name.strip().upper() not in categories:
             continue
         source = " ".join(source_value.strip().upper().split())
         if not source:
@@ -218,18 +172,31 @@ def _mapped_constructs_in_sql(sql: str, rows) -> set[str]:
     return found
 
 
-def _build_construct_metadata(rows, constructs: set[str]) -> dict[str, dict[str, Any]]:
-    metadata = {}
-    for source_value, _, mapping_metadata, category_name in _matching_rows(rows, constructs):
+def _build_source_mappings(
+    rows, constructs: set[str]
+) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """Build category mappings and first applicable metadata for used constructs."""
+    mappings: dict[str, dict[str, dict[str, Any]]] = {}
+    construct_metadata: dict[str, dict[str, Any]] = {}
+    for source_value, target_value, metadata, category_name in rows:
         source = " ".join(source_value.strip().upper().split())
+        category = category_name.strip().upper()
+        if source not in constructs:
+            continue
+        mappings.setdefault(category, {}).setdefault(
+            source,
+            {
+                "target": target_value.strip() if target_value is not None else None,
+                "metadata": dict(metadata) if isinstance(metadata, dict) else {},
+            },
+        )
         if (
-            source in constructs
-            and category_name.strip().upper() in _EXECUTABLE_MAPPING_CATEGORIES
-            and isinstance(mapping_metadata, dict)
-            and mapping_metadata
+            category in _EXECUTABLE_MAPPING_CATEGORIES
+            and isinstance(metadata, dict)
+            and metadata
         ):
-            metadata.setdefault(source, dict(mapping_metadata))
-    return metadata
+            construct_metadata.setdefault(source, dict(metadata))
+    return mappings, construct_metadata
 
 
 def _matching_rows(rows, requested: set[str], category: str | None = None):
@@ -297,11 +264,6 @@ def _build_syntax_rules(
         if isinstance(mapping_metadata, dict) and mapping_metadata:
             metadata[normalized] = dict(mapping_metadata)
     return mappings, metadata
-
-
-def _build_syntax_mappings(rows, requested: set[str]) -> dict[str, str]:
-    mappings, _ = _build_syntax_rules(rows, requested)
-    return mappings
 
 
 def _build_output_mappings(
@@ -379,14 +341,7 @@ def _build_temp_table_rules(rows) -> dict[str, dict[str, Any]]:
 
 def _operator_values_in_sql(sql: str) -> set[str]:
     """Collect operator tokens used in SQL code, excluding literals/comments."""
-    protected = re.compile(
-        r"('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\[(?:[^\]]|\]\])*]"
-        r"|--[^\r\n]*|/\*[\s\S]*?\*/)"
-    )
-    code = " ".join(
-        " " if index % 2 else part
-        for index, part in enumerate(protected.split(sql))
-    )
+    code = _sql_code(sql)
     return {
         match.group(0).strip().upper()
         for match in re.finditer(r"[!<>=~^&|+*/%-]+", code)
@@ -395,11 +350,7 @@ def _operator_values_in_sql(sql: str) -> set[str]:
 
 def _temp_table_values_in_sql(sql: str) -> set[str]:
     """Return only temp-table mapping keys needed by this procedure's SQL."""
-    protected = re.compile(r"('(?:''|[^'])*'|--[^\r\n]*|/\*[\s\S]*?\*/)")
-    code = " ".join(
-        " " if index % 2 else part
-        for index, part in enumerate(protected.split(sql))
-    )
+    code = _sql_code(sql)
     requested = set()
     if re.search(r"##[A-Za-z_][\w$]*", code):
         requested.add("##GLOBAL_TEMP")
@@ -463,6 +414,7 @@ def load_procedure_mappings(
     syntax_constructs: set[str] | list[str] | tuple[str, ...],
     outputs: set[str] | list[str] | tuple[str, ...],
     functions: set[str] | list[str] | tuple[str, ...],
+    source_constructs: set[str] | list[str] | tuple[str, ...] = (),
     source_sql: str = "",
 ) -> ProcedureMappings:
     """Load all mappings used by a procedure with one database query."""
@@ -470,6 +422,7 @@ def load_procedure_mappings(
     syntax_values = _normalize_constructs(syntax_constructs)
     output_values = _normalize_constructs(outputs)
     function_values = _normalize_function_values(functions)
+    explicit_source_constructs = _normalize_constructs(source_constructs)
     operator_values = _operator_values_in_sql(source_sql)
     temp_table_values = _temp_table_values_in_sql(source_sql)
     requested_values = (
@@ -477,6 +430,7 @@ def load_procedure_mappings(
         | syntax_values
         | output_values
         | function_values
+        | explicit_source_constructs
         | operator_values
         | temp_table_values
     )
@@ -484,12 +438,24 @@ def load_procedure_mappings(
         source_dialect,
         target_dialect,
         requested_values,
-        include_symbolic_operators=False,
-        include_all_rows=False,
         source_sql=source_sql,
     )
-    data_type_values.update(_data_type_values_in_sql(source_sql, rows))
-    source_constructs = _mapped_constructs_in_sql(source_sql, rows)
+
+    logger.info(
+        "Loaded mapping rows  '%s'", rows)
+
+    data_type_values.update(
+        _source_values_in_sql(source_sql, rows, {"DATA_TYPE"})
+    )
+    source_constructs = _source_values_in_sql(
+        source_sql, rows, _EXECUTABLE_MAPPING_CATEGORIES
+    )
+    source_constructs.update(explicit_source_constructs)
+    # Include exact source values found in the procedure across categories;
+    # consumers can use the category-specific target and handler metadata.
+    source_mappings, construct_metadata = _build_source_mappings(
+        rows, source_constructs
+    )
     (
         function_mappings,
         function_handlers,
@@ -501,7 +467,7 @@ def load_procedure_mappings(
         data_types=_build_data_type_mappings(rows, data_type_values),
         syntax=syntax_mappings,
         syntax_metadata=syntax_metadata,
-        construct_metadata=_build_construct_metadata(rows, source_constructs),
+        construct_metadata=construct_metadata,
         outputs=_build_output_mappings(rows, output_values),
         operator_mappings=_build_operator_mappings(rows),
         function_mappings=function_mappings,
@@ -510,4 +476,5 @@ def load_procedure_mappings(
         function_handler_options=function_handler_options,
         compound_assignment_mappings=_build_compound_assignment_mappings(rows),
         temp_table_rules=_build_temp_table_rules(rows),
+        source_mappings=source_mappings,
     )

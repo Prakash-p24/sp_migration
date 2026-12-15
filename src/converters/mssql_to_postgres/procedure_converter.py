@@ -6,6 +6,11 @@ import re
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
 from src.converters.mssql_to_postgres.function_handlers import REGISTERED_HANDLERS
+from src.converters.mssql_to_postgres.statement_handlers import (
+    apply_mapping_actions,
+    apply_scope_identity_mapping,
+    prepare_mapping_actions,
+)
 from src.converters.mssql_to_postgres.statement_converter import (
     MSSQLStatementConverter,
     build_variable_name_map,
@@ -13,9 +18,12 @@ from src.converters.mssql_to_postgres.statement_converter import (
 )
 from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
 from src.database.metadata_reader import load_procedure_mappings
-from src.ir.procedure import Procedure
+from src.ir.procedure import Procedure, VariableDeclaration
 from src.ir.enums import StatementKind
 from src.ir.statements import Statement, UnsupportedStatement
+
+
+_POSTGRES_SHARED_FUNCTIONS = frozenset({"LTRIM", "RTRIM", "COALESCE", "NULLIF"})
 
 
 class MSSQLProcedureConverter:
@@ -30,6 +38,19 @@ class MSSQLProcedureConverter:
         syntax_constructs = {"TOP"} if self._contains_top(node.body) else set()
         syntax_constructs.update(self._collect_query_handler_rules(node.body))
         syntax_constructs.update(self._collect_set_option_rules(node.body))
+        syntax_constructs.update(self._collect_error_handling_constructs(node.body))
+        object_id_cleanup_locations = self._collect_temp_object_id_cleanup_locations(
+            node.body
+        )
+        source_sql_for_cleanup = "\n".join(
+            statement.original_sql or "" for statement in node.body
+        )
+        object_id_occurrences = len(
+            re.findall(r"\bOBJECT_ID\s*\(", source_sql_for_cleanup, re.IGNORECASE)
+        )
+        object_id_cleanup_only = bool(object_id_cleanup_locations) and (
+            object_id_occurrences == len(object_id_cleanup_locations)
+        )
         if any(
             getattr(item, "metadata", {}).get("declaration_kind") == "TABLE_VARIABLE"
             for item in node.declarations
@@ -40,6 +61,8 @@ class MSSQLProcedureConverter:
             for item in node.metadata.get("source_function_calls", [])
             if item.get("name")
         }
+        if object_id_cleanup_only:
+            source_functions.discard("OBJECT_ID")
         loaded_mappings = load_procedure_mappings(
             source_dialect,
             target_dialect,
@@ -51,6 +74,11 @@ class MSSQLProcedureConverter:
             syntax_constructs=syntax_constructs,
             outputs=self._collect_output_constructs(node.body),
             functions=source_functions,
+            source_constructs=(
+                self._collect_json_mapping_constructs(node.body)
+                | self._collect_system_variable_constructs(node.body)
+                | self._collect_insert_table_names(node.body)
+            ),
             # Scan executable procedure statements for mapped constructs.
             # The outer CREATE/ALTER PROCEDURE header is handled separately;
             # matching it against generic database rules causes false review
@@ -71,8 +99,20 @@ class MSSQLProcedureConverter:
         operator_mappings = loaded_mappings.operator_mappings
 
         converted = deepcopy(node)
+        if object_id_cleanup_only:
+            self._remove_temp_object_id_cleanup_guards(converted.body)
+        action_plan = prepare_mapping_actions(
+            loaded_mappings.source_mappings,
+            converted.parameters,
+            converted.declarations,
+        )
+        converted.declarations.extend(action_plan.declarations)
+        json_document_variables = self._prepare_json_document_cache(converted)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         variable_names = build_variable_name_map(converted.parameters, converted.declarations)
+        source_variable_types = build_variable_type_map(
+            converted.parameters, converted.declarations, variable_names
+        )
         statement_converter = MSSQLStatementConverter(
             datatype_mappings,
             variable_names,
@@ -86,11 +126,14 @@ class MSSQLProcedureConverter:
                 loaded_mappings.compound_assignment_mappings
             ),
             syntax_metadata=syntax_metadata,
-            variable_types=build_variable_type_map(
-                converted.parameters, converted.declarations, variable_names
-            ),
+            variable_types=source_variable_types,
+            json_document_variables={
+                variable_names[source_name.casefold()].casefold(): cache_name
+                for source_name, cache_name in json_document_variables.items()
+                if source_name.casefold() in variable_names
+            },
         )
-        warnings: list[dict[str, str]] = []
+        warnings: list[dict[str, str]] = action_plan.warnings
         # for construct, mapping_metadata in loaded_mappings.construct_metadata.items():
         #     handler_options = mapping_metadata.get("handler_options", {})
         #     if not isinstance(handler_options, dict):
@@ -113,11 +156,21 @@ class MSSQLProcedureConverter:
         #             "location": "unknown",
         #         })
         warned_functions: set[str] = set()
+        scope_identity_is_captured = self._has_scope_identity_assignment(node.body)
         for function_call in node.metadata.get("source_function_calls", []):
             function_name = function_call.get("name", "")
             if not function_name or function_name in warned_functions:
                 continue
+            if object_id_cleanup_only and function_name.strip().upper() == "OBJECT_ID":
+                continue
             warned_functions.add(function_name)
+            if (
+                function_name.strip().upper() == "SCOPE_IDENTITY"
+                and scope_identity_is_captured
+            ):
+                # This call is handled by the procedure-level INSERT ...
+                # RETURNING rewrite, not by the scalar function converter.
+                continue
             handler_name = function_handlers.get(function_name)
             if function_name in handler_required:
                 warnings.append({
@@ -134,7 +187,11 @@ class MSSQLProcedureConverter:
                     "message": "The database mapping names a handler that is not registered in the semantic function handler module.",
                     "location": function_call.get("location", "unknown"),
                 })
-            elif function_name not in function_mappings and function_name not in function_handlers:
+            elif (
+                function_name not in function_mappings
+                and function_name not in function_handlers
+                and function_name.strip().upper() not in _POSTGRES_SHARED_FUNCTIONS
+            ):
                 warnings.append({
                     "code": "FUNCTION_MAPPING_NOT_FOUND",
                     "function_name": function_name,
@@ -149,6 +206,8 @@ class MSSQLProcedureConverter:
                 if hasattr(item, "data_type")
                 and getattr(item, "metadata", {}).get("declaration_kind")
                 != "TABLE_VARIABLE"
+                and getattr(item, "metadata", {}).get("generated_by")
+                != "database_mapping_action"
             ),
         ]
         if typed_nodes and not datatype_mappings:
@@ -171,6 +230,10 @@ class MSSQLProcedureConverter:
 
         for declaration in converted.declarations:
             if not hasattr(declaration, "data_type"):
+                continue
+            if declaration.metadata.get("generated_by") == "postgres_generator":
+                continue
+            if declaration.metadata.get("generated_by") == "database_mapping_action":
                 continue
             if (
                 getattr(declaration, "metadata", {}).get("declaration_kind")
@@ -223,9 +286,32 @@ class MSSQLProcedureConverter:
                     declaration.query
                 )
 
-        converted.body = [statement_converter.convert(item) for item in node.body]
+        source_body = apply_mapping_actions(converted.body, action_plan, variable_names)
+        source_exception_handlers = apply_mapping_actions(
+            node.exception_handlers, action_plan, variable_names
+        )
+        if (
+            action_plan.guarded_statement_actions
+            and not action_plan.guarded_statement_rewrite_applied
+        ):
+            warnings.append({
+                "code": "DATABASE_MAPPING_REQUIRES_REVIEW",
+                "construct": "@@TRANCOUNT",
+                "category": "SYSTEM_VARIABLE",
+                "message": (
+                    "No supported @@TRANCOUNT rollback guard was found in a TRY/CATCH handler; "
+                    "manual transaction review is required."
+                ),
+            })
+        converted.body = [statement_converter.convert(item) for item in source_body]
+        converted.body, identity_warnings = apply_scope_identity_mapping(
+            converted.body,
+            loaded_mappings.source_mappings,
+            variable_names,
+        )
+        warnings.extend(identity_warnings)
         converted.exception_handlers = [
-            statement_converter.convert(item) for item in node.exception_handlers
+            statement_converter.convert(item) for item in source_exception_handlers
         ]
         warnings.extend(self._unsupported_warnings(converted.body))
         warnings.extend(self._raw_expression_warnings(converted.body))
@@ -323,6 +409,8 @@ class MSSQLProcedureConverter:
                     "data_types": datatype_mappings,
                     "functions": available_functions,
                     "function_handlers": function_handlers,
+                    "function_handler_options": function_handler_options,
+                    "source_variable_types": source_variable_types,
                     "operators": available_operators,
                     "compound_assignments": (
                         loaded_mappings.compound_assignment_mappings
@@ -330,6 +418,7 @@ class MSSQLProcedureConverter:
                     "syntax_rules": syntax_mappings,
                     "syntax_metadata": syntax_metadata,
                     "temp_tables": loaded_mappings.temp_table_rules,
+                    "source_mappings": loaded_mappings.source_mappings,
                 },
                 "applied": applied_mappings,
             },
@@ -347,6 +436,135 @@ class MSSQLProcedureConverter:
             "unsupported_features": unsupported_features,
         }
         return converted
+
+    @classmethod
+    def _prepare_json_document_cache(cls, procedure: Procedure) -> dict[str, str]:
+        """Cache JSON_VALUE's repeated JSON text input as one JSONB local."""
+        pattern = re.compile(
+            r"\bJSON_VALUE\s*\(\s*@?([A-Za-z_][A-Za-z0-9_$]*)",
+            re.IGNORECASE,
+        )
+        declared = {
+            (item.name[1:] if item.name.startswith("@") else item.name).casefold()
+            for item in [*procedure.parameters, *procedure.declarations]
+        }
+        target_names = {}
+        for item in [*procedure.parameters, *procedure.declarations]:
+            source_name = item.name[1:] if item.name.startswith("@") else item.name
+            if getattr(item, "metadata", {}).get("declaration_kind") == "TABLE_VARIABLE":
+                target_names[source_name.casefold()] = source_name.lower()
+            else:
+                target_names[source_name.casefold()] = f"p_{source_name.lower()}"
+        source_names: list[str] = []
+
+        def visit(item):
+            if isinstance(item, Statement):
+                for text in (item.original_sql, item.attributes.get("source_sql")):
+                    if isinstance(text, str):
+                        for match in pattern.finditer(text):
+                            name = match.group(1)
+                            if name.casefold() in declared and all(
+                                name.casefold() != value.casefold()
+                                for value in source_names
+                            ):
+                                source_names.append(name)
+            if isinstance(item, dict):
+                for child in item.values():
+                    visit(child)
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    visit(child)
+            elif is_dataclass(item):
+                for field_ in fields(item):
+                    if field_.name not in {"original_sql", "metadata"}:
+                        visit(getattr(item, field_.name))
+
+        visit(procedure.body)
+        result: dict[str, str] = {}
+        for index, source_name in enumerate(source_names, start=1):
+            cache_name = "v_json" if index == 1 else f"v_json_{index}"
+            source_target = target_names[source_name.casefold()]
+            procedure.declarations.append(
+                VariableDeclaration(
+                    name=cache_name,
+                    data_type="JSONB",
+                    metadata={"generated_by": "postgres_generator"},
+                )
+            )
+            initializer = Statement(
+                statement_type=StatementKind.ASSIGNMENT,
+                metadata={
+                    "postgres_sql": (
+                        f"{cache_name} := CASE WHEN PG_INPUT_IS_VALID(CAST({source_target} AS TEXT), 'JSONB') "
+                        f"THEN CAST({source_target} AS JSONB) ELSE NULL END"
+                    ),
+                    "generated_by": "postgres_generator",
+                },
+            )
+            if not cls._insert_json_cache_initializer(
+                procedure.body, source_name, initializer
+            ):
+                target_body = (
+                    procedure.body[0].body
+                    if len(procedure.body) == 1
+                    and procedure.body[0].statement_type == StatementKind.BLOCK
+                    else procedure.body
+                )
+                target_body.insert(0, initializer)
+            result[source_name] = cache_name
+        return result
+
+    @classmethod
+    def _insert_json_cache_initializer(
+        cls, statements: list[Statement], source_name: str, initializer: Statement
+    ) -> bool:
+        """Place cache initialization after the JSON variable's defaulting IF."""
+        for index, statement in enumerate(statements):
+            if statement.statement_type == StatementKind.BLOCK:
+                if cls._insert_json_cache_initializer(
+                    statement.body, source_name, initializer
+                ):
+                    return True
+                continue
+            if (
+                statement.statement_type == StatementKind.IF
+                and cls._assigns_variable(statement, source_name)
+            ):
+                statements.insert(index + 1, initializer)
+                return True
+            if statement.body and cls._insert_json_cache_initializer(
+                statement.body, source_name, initializer
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _assigns_variable(cls, item, source_name: str) -> bool:
+        """Find a top-level statement that may assign a JSON input default."""
+        if isinstance(item, Statement):
+            assignment = re.compile(
+                rf"\bSET\s+@?{re.escape(source_name)}\s*=",
+                re.IGNORECASE,
+            )
+            if any(
+                isinstance(text, str) and assignment.search(text)
+                for text in (
+                    item.original_sql,
+                    item.attributes.get("source_sql"),
+                )
+            ):
+                return True
+        if isinstance(item, dict):
+            return any(cls._assigns_variable(child, source_name) for child in item.values())
+        if isinstance(item, (list, tuple)):
+            return any(cls._assigns_variable(child, source_name) for child in item)
+        if is_dataclass(item):
+            return any(
+                cls._assigns_variable(getattr(item, field_.name), source_name)
+                for field_ in fields(item)
+                if field_.name not in {"original_sql", "metadata"}
+            )
+        return False
 
     @classmethod
     def _collect_source_types(cls, value) -> set[str]:
@@ -431,6 +649,116 @@ class MSSQLProcedureConverter:
         return requested
 
     @classmethod
+    def _collect_json_mapping_constructs(
+        cls, value
+    ) -> set[str]:
+        """Collect JSON mapping keys from parsed IR instead of rescanning SQL."""
+        requested: set[str] = set()
+
+        def visit(item):
+            if isinstance(item, dict):
+                if str(item.get("kind", "")).upper() == "OPENJSON":
+                    requested.add("OPENJSON")
+                json_output = item.get("json_output")
+                if isinstance(json_output, dict):
+                    mapping_key = json_output.get("mapping_key")
+                    if mapping_key:
+                        requested.add(str(mapping_key).strip().upper())
+                    requested.update(
+                        str(option).strip().upper()
+                        for option in json_output.get("option_mappings", [])
+                        if option
+                    )
+                for child in item.values():
+                    visit(child)
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    visit(child)
+            elif is_dataclass(item):
+                for field_ in fields(item):
+                    visit(getattr(item, field_.name))
+
+        visit(value)
+        return requested
+
+    @classmethod
+    def _collect_system_variable_constructs(cls, value) -> set[str]:
+        """Collect @@ system-variable mappings directly from parsed procedure IR."""
+        requested: set[str] = set()
+        pattern = re.compile(r"(?<!@)@@[A-Za-z_][\w$]*")
+
+        def visit(item):
+            if isinstance(item, Statement):
+                for source in (
+                    item.original_sql or "",
+                    item.attributes.get("condition", ""),
+                    item.attributes.get("source_sql", ""),
+                ):
+                    requested.update(match.group(0).upper() for match in pattern.finditer(source))
+                visit(item.attributes)
+                visit(item.body)
+                visit(item.else_body)
+            elif isinstance(item, dict):
+                for child in item.values():
+                    visit(child)
+            elif isinstance(item, (list, tuple)):
+                for child in item:
+                    visit(child)
+            elif is_dataclass(item):
+                for field_ in fields(item):
+                    visit(getattr(item, field_.name))
+
+        visit(value)
+        return requested
+
+    @classmethod
+    def _collect_insert_table_names(cls, statements) -> set[str]:
+        """Request table metadata mappings for every INSERT target in the IR."""
+        tables = set()
+
+        def visit(items):
+            for statement in items:
+                if statement.statement_type == StatementKind.INSERT:
+                    table = statement.attributes.get("table")
+                    if isinstance(table, str) and table.strip():
+                        normalized = re.sub(r'[\[\]"]', "", table)
+                        normalized = re.sub(r"\s+", "", normalized).strip(";")
+                        tables.add(normalized)
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return tables
+
+    @classmethod
+    def _has_scope_identity_assignment(cls, statements) -> bool:
+        assignment = re.compile(
+            r"(?is)^\s*SET\s+@?[A-Za-z_][\w$]*\s*=\s*"
+            r"(?:CAST\s*\(\s*)?SCOPE_IDENTITY\s*\("
+        )
+        for statement in statements:
+            source_sql = str(
+                statement.attributes.get("source_sql")
+                or statement.original_sql
+                or ""
+            )
+            if (
+                statement.statement_type == StatementKind.ASSIGNMENT
+                and assignment.search(source_sql)
+            ):
+                return True
+            if cls._has_scope_identity_assignment(statement.body):
+                return True
+            if cls._has_scope_identity_assignment(statement.else_body):
+                return True
+            if cls._has_scope_identity_assignment(
+                statement.attributes.get("catch_body", [])
+            ):
+                return True
+        return False
+
+    @classmethod
     def _collect_set_option_rules(cls, statements: list[Statement]) -> set[str]:
         """Collect database syntax-rule keys used by SET option/directive statements."""
         requested: set[str] = set()
@@ -472,6 +800,72 @@ class MSSQLProcedureConverter:
         return requested
 
     @classmethod
+    def _collect_temp_object_id_cleanup_locations(
+        cls, statements: list[Statement]
+    ) -> list[str]:
+        """Find OBJECT_ID guards whose only purpose is dropping the matching #temp."""
+        locations: list[str] = []
+
+        def is_matching_cleanup(statement: Statement) -> bool:
+            if statement.statement_type != StatementKind.IF:
+                return False
+            condition = str(statement.attributes.get("condition", ""))
+            match = re.search(
+                r"\bOBJECT_ID\s*\(\s*['\"]tempdb\s*\.\s*\.\s*#([\w$]+)['\"]\s*\)\s*IS\s+NOT\s+NULL\b",
+                condition,
+                re.IGNORECASE,
+            )
+            if not match or statement.else_body:
+                return False
+            expected_name = match.group(1).casefold()
+            body = statement.body
+            while len(body) == 1 and body[0].statement_type == StatementKind.BLOCK:
+                body = body[0].body
+            if len(body) != 1 or body[0].statement_type != StatementKind.TEMPORARY_OBJECT:
+                return False
+            source_sql = str(body[0].attributes.get("source_sql", ""))
+            drop = re.fullmatch(
+                r"\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#([\w$]+)\s*;?\s*",
+                source_sql,
+                re.IGNORECASE,
+            )
+            return bool(drop and drop.group(1).casefold() == expected_name)
+
+        def visit(items):
+            for statement in items:
+                if is_matching_cleanup(statement):
+                    locations.append(cls._location_text(statement.location))
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return locations
+
+    @classmethod
+    def _remove_temp_object_id_cleanup_guards(
+        cls, statements: list[Statement]
+    ) -> None:
+        """Remove matching temp cleanup guards handled by PostgreSQL ON COMMIT DROP."""
+        def is_matching_cleanup(statement: Statement) -> bool:
+            return cls._collect_temp_object_id_cleanup_locations([statement]) == [
+                cls._location_text(statement.location)
+            ] and statement.statement_type == StatementKind.IF
+
+        def visit(items):
+            kept = []
+            for statement in items:
+                if is_matching_cleanup(statement):
+                    continue
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+                kept.append(statement)
+            items[:] = kept
+
+        visit(statements)
+
+    @classmethod
     def _collect_output_constructs(cls, statements: list[Statement]) -> set[str]:
         requested: set[str] = set()
 
@@ -481,6 +875,26 @@ class MSSQLProcedureConverter:
                     output_kind = statement.attributes.get("output_kind")
                     if output_kind:
                         requested.add(str(output_kind).strip().upper())
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return requested
+
+    @classmethod
+    def _collect_error_handling_constructs(
+        cls, statements: list[Statement]
+    ) -> set[str]:
+        """Collect database mapping keys for TRY/CATCH and THROW statements."""
+        requested: set[str] = set()
+
+        def visit(items):
+            for statement in items:
+                if statement.attributes.get("handler_type") == "TRY_CATCH":
+                    requested.add("TRY...CATCH")
+                if getattr(statement, "parser_rule", None) == "Throw_statementContext":
+                    requested.add("THROW")
                 visit(statement.body)
                 visit(statement.else_body)
                 visit(statement.attributes.get("catch_body", []))
