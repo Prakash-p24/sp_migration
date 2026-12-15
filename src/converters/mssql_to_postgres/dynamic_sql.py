@@ -17,6 +17,114 @@ def decode_tsql_string_literal(value: str) -> str | None:
     return match.group("body").replace("''", "'")
 
 
+def bind_dynamic_sql_parameters(
+    sql: str, parameters: list[dict[str, object]]
+) -> str:
+    """Replace declared T-SQL bind names with PostgreSQL positional markers.
+
+    Only SQL code is rewritten; occurrences in SQL string literals, identifiers,
+    and comments remain text. Marker order matches the input parameter order used
+    by ``EXECUTE ... USING``.
+    """
+    positions = {
+        str(item["name"]).casefold(): f"${index}"
+        for index, item in enumerate(
+            (item for item in parameters if not item.get("output")), 1
+        )
+    }
+    if not positions:
+        return sql
+
+    result: list[str] = []
+    index = 0
+    state = "code"
+    block_depth = 0
+    while index < len(sql):
+        char = sql[index]
+        next_char = sql[index + 1] if index + 1 < len(sql) else ""
+        if state == "code":
+            if char == "'":
+                state = "single"
+                result.append(char)
+                index += 1
+                continue
+            if char == '"':
+                state = "double"
+                result.append(char)
+                index += 1
+                continue
+            if char == "[":
+                state = "bracket"
+                result.append(char)
+                index += 1
+                continue
+            if char == "-" and next_char == "-":
+                state = "line_comment"
+                result.append("--")
+                index += 2
+                continue
+            if char == "/" and next_char == "*":
+                state = "block_comment"
+                block_depth = 1
+                result.append("/*")
+                index += 2
+                continue
+            if char == "@" and next_char == "@":
+                result.append("@@")
+                index += 2
+                continue
+            if char == "@" and (
+                index == 0 or not (sql[index - 1].isalnum() or sql[index - 1] in "_$@")
+            ):
+                match = re.match(r"@([A-Za-z_][\w$]*)", sql[index:])
+                if match:
+                    replacement = positions.get(match.group(1).casefold())
+                    if replacement:
+                        result.append(replacement)
+                        index += len(match.group(0))
+                        continue
+            result.append(char)
+            index += 1
+            continue
+
+        result.append(char)
+        if state == "single" and char == "'":
+            if next_char == "'":
+                result.append(next_char)
+                index += 2
+                continue
+            state = "code"
+        elif state == "double" and char == '"':
+            if next_char == '"':
+                result.append(next_char)
+                index += 2
+                continue
+            state = "code"
+        elif state == "bracket" and char == "]":
+            if next_char == "]":
+                result.append(next_char)
+                index += 2
+                continue
+            state = "code"
+        elif state == "line_comment" and char in "\r\n":
+            state = "code"
+        elif state == "block_comment":
+            if char == "/" and next_char == "*":
+                block_depth += 1
+                result.append(next_char)
+                index += 2
+                continue
+            if char == "*" and next_char == "/":
+                block_depth -= 1
+                result.append(next_char)
+                index += 2
+                if block_depth == 0:
+                    state = "code"
+                continue
+        index += 1
+    return "".join(result)
+
+
 def rewrite_temp_table_references_in_literals(sql: str) -> str:
     """Remove SQL Server temp-table markers inside dynamic SQL string literals."""
     temp_reference = re.compile(
@@ -66,6 +174,129 @@ def rewrite_temp_table_references_in_literals(sql: str) -> str:
         else:
             result.append(sql[body_start:])
             return "".join(result)
+    return "".join(result)
+
+
+def rewrite_next_value_for(sql: str, config: dict | None) -> str:
+    """Rewrite configured T-SQL sequence references outside literals/comments."""
+    sequence_pattern = re.compile(
+        r"(?i)(?<![\w$@#])NEXT\s+VALUE\s+FOR\s+"
+        r"(?P<sequence>(?:\[(?:[^\]]|\]\])+\]|"
+        r'"(?:""|[^"])+"|[A-Za-z_][\w$]*)'
+        r"(?:\s*\.\s*(?:\[(?:[^\]]|\]\])+\]|"
+        r'"(?:""|[^"])+"|[A-Za-z_][\w$]*))*)'
+    )
+    options = config.get("options", {}) if isinstance(config, dict) else {}
+    mappings = config.get("mappings", {}) if isinstance(config, dict) else {}
+    target_template = options.get("target_template") if isinstance(options, dict) else None
+
+    def replace(match: re.Match[str]) -> str:
+        source_name = re.sub(r'[\[\]"]', "", match.group("sequence"))
+        source_key = re.sub(r"\s+", "", source_name).casefold()
+        mapping = next(
+            (
+                value
+                for name, value in mappings.items()
+                if re.sub(r"\s+", "", re.sub(r'[\[\]"]', "", name)).casefold()
+                == source_key
+            ),
+            None,
+        )
+        target_name = mapping.get("target") if isinstance(mapping, dict) else None
+        if not isinstance(target_name, str) or not re.fullmatch(
+            r"[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*", target_name.strip()
+        ):
+            raise ValueError(
+                f"No valid PostgreSQL sequence mapping is configured for {source_name!r}."
+            )
+        if (
+            not isinstance(target_template, str)
+            or "{sequence_name}" not in target_template
+        ):
+            raise ValueError(
+                "The NEXT VALUE FOR mapping requires a target_template containing "
+                "{sequence_name}."
+            )
+        return target_template.replace("{sequence_name}", target_name.strip())
+
+    result = []
+    index = 0
+    state = "code"
+    block_depth = 0
+    while index < len(sql):
+        char = sql[index]
+        next_char = sql[index + 1] if index + 1 < len(sql) else ""
+        if state == "code":
+            if char == "'":
+                state = "single"
+                result.append(char)
+                index += 1
+                continue
+            if char == '"':
+                state = "double"
+                result.append(char)
+                index += 1
+                continue
+            if char == "[":
+                state = "bracket"
+                result.append(char)
+                index += 1
+                continue
+            if char == "-" and next_char == "-":
+                state = "line_comment"
+                result.append("--")
+                index += 2
+                continue
+            if char == "/" and next_char == "*":
+                state = "block_comment"
+                block_depth = 1
+                result.append("/*")
+                index += 2
+                continue
+            match = sequence_pattern.match(sql, index)
+            if match:
+                result.append(replace(match))
+                index = match.end()
+                continue
+            result.append(char)
+            index += 1
+            continue
+
+        result.append(char)
+        if state == "single" and char == "'":
+            if next_char == "'":
+                result.append(next_char)
+                index += 2
+                continue
+            state = "code"
+        elif state == "double" and char == '"':
+            if next_char == '"':
+                result.append(next_char)
+                index += 2
+                continue
+            state = "code"
+        elif state == "bracket" and char == "]":
+            if next_char == "]":
+                result.append(next_char)
+                index += 2
+                continue
+            state = "code"
+        elif state == "line_comment" and char in "\r\n":
+            state = "code"
+        elif state == "block_comment":
+            if char == "/" and next_char == "*":
+                block_depth += 1
+                result.append(next_char)
+                index += 2
+                continue
+            if char == "*" and next_char == "/":
+                block_depth -= 1
+                result.append(next_char)
+                index += 2
+                if block_depth == 0:
+                    state = "code"
+                continue
+        index += 1
     return "".join(result)
 
 

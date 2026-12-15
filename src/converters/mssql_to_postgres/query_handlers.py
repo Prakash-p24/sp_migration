@@ -228,6 +228,7 @@ def rewrite_mssql_joined_delete(expression, sqlglot):
         _extract_joined_sources(expression, key, exp)
         for key in ("using", "from_", "this")
         if expression.args.get(key) is not None
+        and expression.args.get(key) is not False
     ]
     selected = next(
         (candidate for candidate in candidates if candidate[4]),

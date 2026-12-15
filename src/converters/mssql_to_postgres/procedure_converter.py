@@ -12,7 +12,10 @@ from src.converters.mssql_to_postgres.dynamic_sql import (
 from src.converters.mssql_to_postgres.function_handlers import REGISTERED_HANDLERS
 from src.converters.mssql_to_postgres.statement_handlers import (
     apply_mapping_actions,
-    apply_scope_identity_mapping,
+    apply_identity_mapping,
+    get_identity_mapping_rules,
+    get_sequence_value_config,
+    match_identity_mapping_rule,
     prepare_mapping_actions,
 )
 from src.converters.mssql_to_postgres.statement_converter import (
@@ -28,6 +31,39 @@ from src.ir.statements import Statement, UnsupportedStatement
 
 
 _POSTGRES_SHARED_FUNCTIONS = frozenset({"LTRIM", "RTRIM", "COALESCE", "NULLIF"})
+
+
+def _normalize_default_key(value: str) -> str:
+    return " ".join(value.strip().upper().split())
+
+
+def _map_typed_default(
+    value: str,
+    target_type: str,
+    expression_converter,
+    mappings: dict[str, dict[str, str]],
+) -> str:
+    """Apply configured defaults for the mapped type, then convert expressions."""
+    literal = value.strip()
+    while literal.startswith("(") and literal.endswith(")"):
+        depth = 0
+        wraps_expression = True
+        for index, char in enumerate(literal):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0 and index != len(literal) - 1:
+                    wraps_expression = False
+                    break
+        if not wraps_expression or depth != 0:
+            break
+        literal = literal[1:-1].strip()
+
+    mapped = mappings.get(_normalize_default_key(target_type), {}).get(
+        _normalize_default_key(literal)
+    )
+    return mapped if mapped is not None else expression_converter._map_text(value)
 
 
 class MSSQLProcedureConverter:
@@ -70,11 +106,7 @@ class MSSQLProcedureConverter:
         loaded_mappings = load_procedure_mappings(
             source_dialect,
             target_dialect,
-            source_types=(
-                self._collect_source_types(node)
-                if datatype_mappings is None
-                else set()
-            ),
+            source_types=self._collect_source_types(node),
             syntax_constructs=syntax_constructs,
             outputs=self._collect_output_constructs(node.body),
             functions=source_functions,
@@ -105,6 +137,7 @@ class MSSQLProcedureConverter:
         converted = deepcopy(node)
         if object_id_cleanup_only:
             self._remove_temp_object_id_cleanup_guards(converted.body)
+        rowcount_warnings = self._apply_rowcount_limits(converted.body)
         action_plan = prepare_mapping_actions(
             loaded_mappings.source_mappings,
             converted.parameters,
@@ -118,6 +151,12 @@ class MSSQLProcedureConverter:
             converted.parameters, converted.declarations, variable_names
         )
         dynamic_sql_contexts = self._collect_dynamic_sql_contexts(converted.body)
+        identity_mapping_rules = get_identity_mapping_rules(
+            loaded_mappings.source_mappings
+        )
+        sequence_value_config = get_sequence_value_config(
+            loaded_mappings.source_mappings
+        )
         statement_converter = MSSQLStatementConverter(
             datatype_mappings,
             variable_names,
@@ -138,8 +177,13 @@ class MSSQLProcedureConverter:
                 if source_name.casefold() in variable_names
             },
             dynamic_sql_contexts=dynamic_sql_contexts,
+            identity_mapping_rules=identity_mapping_rules,
+            sequence_value_config=sequence_value_config,
         )
-        warnings: list[dict[str, str]] = action_plan.warnings
+        warnings: list[dict[str, str]] = [
+            *action_plan.warnings,
+            *rowcount_warnings,
+        ]
         # for construct, mapping_metadata in loaded_mappings.construct_metadata.items():
         #     handler_options = mapping_metadata.get("handler_options", {})
         #     if not isinstance(handler_options, dict):
@@ -162,7 +206,14 @@ class MSSQLProcedureConverter:
         #             "location": "unknown",
         #         })
         warned_functions: set[str] = set()
-        scope_identity_is_captured = self._has_scope_identity_assignment(node.body)
+        identity_assignments = self._collect_identity_assignments(
+            node.body, identity_mapping_rules
+        )
+        identity_functions = {
+            source[:-2]
+            for source in identity_mapping_rules
+            if source.endswith("()")
+        }
         for function_call in node.metadata.get("source_function_calls", []):
             function_name = function_call.get("name", "")
             if not function_name or function_name in warned_functions:
@@ -171,8 +222,8 @@ class MSSQLProcedureConverter:
                 continue
             warned_functions.add(function_name)
             if (
-                function_name.strip().upper() == "SCOPE_IDENTITY"
-                and scope_identity_is_captured
+                function_name.strip().upper() in identity_functions
+                and f"{function_name.strip().upper()}()" in identity_assignments
             ):
                 # This call is handled by the procedure-level INSERT ...
                 # RETURNING rewrite, not by the scalar function converter.
@@ -230,8 +281,11 @@ class MSSQLProcedureConverter:
                     "location": self._location_text(parameter.location),
                 })
             if parameter.default_value:
-                parameter.default_value = statement_converter.expression_converter._map_text(
-                    parameter.default_value
+                parameter.default_value = _map_typed_default(
+                    parameter.default_value,
+                    parameter.data_type,
+                    statement_converter.expression_converter,
+                    loaded_mappings.typed_default_mappings,
                 )
 
         for declaration in converted.declarations:
@@ -284,8 +338,11 @@ class MSSQLProcedureConverter:
                     "location": self._location_text(declaration.location),
                 })
             if getattr(declaration, "initial_value", None):
-                declaration.initial_value = statement_converter.expression_converter._map_text(
-                    declaration.initial_value
+                declaration.initial_value = _map_typed_default(
+                    declaration.initial_value,
+                    declaration.data_type,
+                    statement_converter.expression_converter,
+                    loaded_mappings.typed_default_mappings,
                 )
             if getattr(declaration, "query", None):
                 declaration.query = statement_converter.expression_converter._map_text(
@@ -310,10 +367,12 @@ class MSSQLProcedureConverter:
                 ),
             })
         converted.body = [statement_converter.convert(item) for item in source_body]
-        converted.body, identity_warnings = apply_scope_identity_mapping(
+        self._apply_stateful_insert_rewrites(converted.body)
+        converted.body, identity_warnings = apply_identity_mapping(
             converted.body,
             loaded_mappings.source_mappings,
             variable_names,
+            identity_mapping_rules,
         )
         warnings.extend(identity_warnings)
         converted.exception_handlers = [
@@ -842,10 +901,10 @@ class MSSQLProcedureConverter:
         return tables
 
     @classmethod
-    def _has_scope_identity_assignment(cls, statements) -> bool:
+    def _collect_identity_assignments(cls, statements, identity_rules) -> set[str]:
+        found = set()
         assignment = re.compile(
-            r"(?is)^\s*SET\s+@?[A-Za-z_][\w$]*\s*=\s*"
-            r"(?:CAST\s*\(\s*)?SCOPE_IDENTITY\s*\("
+            r"(?is)^\s*SET\s+@?[A-Za-z_][\w$]*\s*=\s*(?P<value>.+?)\s*;?\s*$"
         )
         for statement in statements:
             source_sql = str(
@@ -853,20 +912,27 @@ class MSSQLProcedureConverter:
                 or statement.original_sql
                 or ""
             )
-            if (
+            match = assignment.match(source_sql)
+            identity_match = (
                 statement.statement_type == StatementKind.ASSIGNMENT
-                and assignment.search(source_sql)
-            ):
-                return True
-            if cls._has_scope_identity_assignment(statement.body):
-                return True
-            if cls._has_scope_identity_assignment(statement.else_body):
-                return True
-            if cls._has_scope_identity_assignment(
-                statement.attributes.get("catch_body", [])
-            ):
-                return True
-        return False
+                and match
+                and match_identity_mapping_rule(match.group("value"), identity_rules)
+            )
+            if identity_match:
+                found.add(identity_match[0])
+            found.update(
+                cls._collect_identity_assignments(statement.body, identity_rules)
+            )
+            found.update(
+                cls._collect_identity_assignments(statement.else_body, identity_rules)
+            )
+            found.update(
+                cls._collect_identity_assignments(
+                    statement.attributes.get("catch_body", []) or [],
+                    identity_rules,
+                )
+            )
+        return found
 
     @classmethod
     def _collect_set_option_rules(cls, statements: list[Statement]) -> set[str]:
@@ -908,6 +974,131 @@ class MSSQLProcedureConverter:
 
         visit(statements)
         return requested
+
+    @classmethod
+    def _apply_rowcount_limits(
+        cls, statements: list[Statement]
+    ) -> list[dict[str, str]]:
+        """Carry literal SET ROWCOUNT state to following row-producing DML."""
+        warnings: list[dict[str, str]] = []
+        set_rowcount = re.compile(
+            r"^\s*SET\s+ROWCOUNT\s+(?P<value>\d+)\s*;?\s*$",
+            re.IGNORECASE,
+        )
+
+        def visit(items: list[Statement], current: int | None = None) -> int | None:
+            for statement in items:
+                source_sql = str(
+                    statement.attributes.get("source_sql")
+                    or statement.original_sql
+                    or ""
+                )
+                if statement.statement_type == StatementKind.ASSIGNMENT and re.match(
+                    r"(?is)^\s*SET\s+ROWCOUNT\b", source_sql
+                ):
+                    match = set_rowcount.fullmatch(source_sql)
+                    if match is None:
+                        warnings.append({
+                            "code": "ROWCOUNT_REQUIRES_REVIEW",
+                            "message": (
+                                "Only a literal non-negative SET ROWCOUNT value "
+                                "can be safely applied to PostgreSQL statements."
+                            ),
+                            "location": cls._location_text(statement.location),
+                        })
+                    else:
+                        value = int(match.group("value"))
+                        statement.metadata["rowcount_control"] = value
+                        statement.metadata["skip_generation"] = True
+                        current = value or None
+                    continue
+
+                if current is not None and statement.statement_type in {
+                    StatementKind.SELECT,
+                    StatementKind.INSERT,
+                    StatementKind.UPDATE,
+                    StatementKind.DELETE,
+                }:
+                    statement.metadata["rowcount_limit"] = current
+
+                if statement.statement_type == StatementKind.BLOCK:
+                    current = visit(statement.body, current)
+                elif statement.statement_type in {
+                    StatementKind.IF,
+                    StatementKind.LOOP,
+                }:
+                    # A SET ROWCOUNT inside conditional control flow may or may
+                    # not affect statements after the control, so only apply
+                    # the incoming state inside those branches.
+                    visit(statement.body, current)
+                    visit(statement.else_body, current)
+                    visit(statement.attributes.get("catch_body", []), current)
+            return current
+
+        visit(statements)
+        return warnings
+
+    @classmethod
+    def _apply_stateful_insert_rewrites(cls, statements: list[Statement]) -> None:
+        """Apply configured table-scoped state rules to later DML statements."""
+        def scope_key(value) -> str:
+            if isinstance(value, dict):
+                name = value.get("name", "")
+                schema = value.get("schema")
+                value = f"{schema}.{name}" if schema else name
+            if not isinstance(value, str):
+                return ""
+            return re.sub(r'[\[\]"`\s]', "", value).casefold()
+
+        def visit(items: list[Statement], active: dict) -> dict:
+            for statement in items:
+                rule = statement.metadata.get("stateful_rewrite")
+                if isinstance(rule, dict):
+                    name = str(rule.get("name", "")).strip()
+                    scope = scope_key(rule.get("scope_value"))
+                    scope_kind = str(rule.get("scope", "")).casefold()
+                    state = str(rule.get("state", "")).upper()
+                    key = (name, scope)
+                    if name and scope_kind == "table" and scope:
+                        if state == "ON":
+                            active[key] = rule
+                        elif state == "OFF":
+                            active.pop(key, None)
+                    continue
+
+                if statement.statement_type == StatementKind.INSERT:
+                    target = scope_key(statement.attributes.get("table"))
+                    for (_, scope), rule in active.items():
+                        if (
+                            target
+                            and target == scope
+                            and str(rule.get("target_statement", "")).upper()
+                            == statement.statement_type.value
+                        ):
+                            clause = rule.get("target_clause")
+                            if isinstance(clause, str) and clause.strip():
+                                statement.attributes["insert_clause"] = clause.strip()
+
+                if statement.statement_type == StatementKind.BLOCK:
+                    active = visit(statement.body, active)
+                elif statement.statement_type == StatementKind.IF:
+                    then_state = visit(statement.body, active.copy())
+                    else_state = visit(statement.else_body, active.copy())
+                    active = {
+                        key: value
+                        for key, value in then_state.items()
+                        if else_state.get(key) == value
+                    }
+                elif statement.statement_type == StatementKind.LOOP:
+                    visit(statement.body, active.copy())
+                    visit(statement.else_body, active.copy())
+                else:
+                    catch_body = statement.attributes.get("catch_body", [])
+                    if catch_body:
+                        visit(catch_body, active.copy())
+            return active
+
+        visit(statements, {})
 
     @classmethod
     def _collect_temp_object_id_cleanup_locations(

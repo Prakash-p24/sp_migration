@@ -3,6 +3,9 @@
 import re
 from collections.abc import Iterable
 
+import sqlglot
+from sqlglot import exp
+
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
 from src.converters.mssql_to_postgres.dynamic_sql import (
     parse_sp_executesql_parameters,
@@ -120,6 +123,15 @@ class PostgreSQLGenerator(BaseGenerator):
             for parameter in node.parameters
             if parameter.metadata.get("generated_by") != "postgres_generator"
         ]
+        # Scalar result type inference translates the source expression. Build
+        # the maps for the source declarations first; generated result
+        # parameters are added below and included in the final rebuild.
+        self._variable_names = build_variable_name_map(
+            node.parameters, node.declarations
+        )
+        self._variable_types = build_variable_type_map(
+            node.parameters, node.declarations, self._variable_names
+        )
         result_cursors = self._allocate_result_cursors(node)
         scalar_results = self._allocate_scalar_results(node)
         self.generated_result_cursors = result_cursors
@@ -136,13 +148,13 @@ class PostgreSQLGenerator(BaseGenerator):
                     },
                 )
             )
-        for name in scalar_results:
+        for name, data_type in scalar_results:
             node.parameters.append(
                 ProcedureParameter(
                     name=name,
-                    data_type="text",
+                    data_type=data_type,
                     mode="INOUT",
-                    default_value="NULL::text",
+                    default_value=f"NULL::{data_type}",
                     metadata={
                         "generated_by": "postgres_generator",
                         "reason": "return a scalar source SQL result",
@@ -186,7 +198,7 @@ class PostgreSQLGenerator(BaseGenerator):
             item.name.casefold(): item for item in table_variables
         }
         self._result_cursors = iter(result_cursors)
-        self._scalar_results = iter(scalar_results)
+        self._scalar_results = iter(name for name, _ in scalar_results)
         # A result cursor remains open after CALL so the caller can fetch it.
         # Temporary tables used by that query must live until transaction end.
         self._has_opened_result_cursor = False
@@ -471,21 +483,53 @@ class PostgreSQLGenerator(BaseGenerator):
             return rendered
         if kind == StatementKind.SELECT:
             sql = self._render_select(statement)
+            if statement.metadata.get("rowcount_limit") is not None:
+                sql = self._apply_rowcount_limit(
+                    sql,
+                    statement.statement_type,
+                    statement.metadata["rowcount_limit"],
+                )
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.UPDATE:
             if isinstance(attrs.get("output_into"), dict):
                 sql = self._render_update_output_into(statement)
             else:
                 sql = self._render_dml(statement, lambda: self._render_update_from_ir(attrs))
+                if attrs.get("dml_output"):
+                    sql = self._render_update_output_for_older_postgres(statement, sql)
+                    sql = self._open_query_result_cursor(sql)
+            if statement.metadata.get("rowcount_limit") is not None:
+                sql = self._apply_rowcount_limit(
+                    sql,
+                    statement.statement_type,
+                    statement.metadata["rowcount_limit"],
+                )
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.DELETE:
             sql = self._render_dml(statement, lambda: self._render_delete_from_ir(attrs))
+            if attrs.get("dml_output"):
+                sql = self._open_dml_result_cursor(sql)
+            if statement.metadata.get("rowcount_limit") is not None:
+                sql = self._apply_rowcount_limit(
+                    sql,
+                    statement.statement_type,
+                    statement.metadata["rowcount_limit"],
+                )
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.INSERT:
             if isinstance(attrs.get("dynamic_sql_exec"), dict):
                 return self._render_insert_exec_sp_executesql(attrs, pad)
             sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
-            sql = self._append_identity_returning(sql, attrs)
+            if attrs.get("dml_output"):
+                sql = self._open_dml_result_cursor(sql)
+            if statement.metadata.get("rowcount_limit") is not None:
+                sql = self._apply_rowcount_limit(
+                    sql,
+                    statement.statement_type,
+                    statement.metadata["rowcount_limit"],
+                )
+            if not attrs.get("dml_output"):
+                sql = self._append_identity_returning(sql, attrs)
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.MERGE:
             postgres_sql = statement.metadata.get("postgres_sql")
@@ -613,19 +657,29 @@ class PostgreSQLGenerator(BaseGenerator):
                             pad
                             + f"EXECUTE {query_variable} INTO {', '.join(output_values)}{using};"
                         ]
+                else:
+                    query_variable = self._target_variable(variable)
+                    using = ""
+                dynamic_context = attrs.get("dynamic_sql_context", {})
+                query_returns_rows = self._dynamic_query_returns_rows(
+                    dynamic_context
+                )
+                if query_returns_rows is False:
+                    return [pad + f"EXECUTE {query_variable}{using};"]
                 try:
                     cursor_name = next(self._result_cursors)
                 except StopIteration as exc:
                     raise PostgreSQLGenerationError(
                         "No result cursor was allocated for dynamic SQL."
                     ) from exc
-                query_variable = self._target_variable(variable)
                 self._has_opened_result_cursor = True
-                using = (
-                    " USING " + ", ".join(execution[1])
-                    if execution is not None and execution[1]
-                    else ""
-                )
+                if execution is not None and execution[1]:
+                    using = " USING " + ", ".join(execution[1])
+                if query_returns_rows is True:
+                    return [
+                        pad
+                        + f"OPEN {self._quote(cursor_name)} FOR EXECUTE {query_variable}{using};"
+                    ]
                 return [
                     pad + f"IF {query_variable} ~* '^[[:space:]]*(SELECT|WITH)([[:space:]]|$)' THEN",
                     pad + f"    OPEN {self._quote(cursor_name)} FOR EXECUTE {query_variable}{using};",
@@ -1166,19 +1220,300 @@ class PostgreSQLGenerator(BaseGenerator):
         """Use the converted SQL fragment when present, otherwise render the IR."""
         postgres_sql = statement.metadata.get("postgres_sql")
         if postgres_sql is not None:
-            if statement.statement_type == StatementKind.UPDATE:
+            if (
+                statement.statement_type == StatementKind.UPDATE
+                and not statement.attributes.get("dml_output")
+            ):
                 postgres_sql = self._unqualify_update_targets(postgres_sql)
-            return postgres_sql
-        self._ensure_ir_fallback_safe(statement)
-        return fallback()
+            sql = postgres_sql
+        else:
+            self._ensure_ir_fallback_safe(statement)
+            sql = fallback()
+        insert_clause = statement.attributes.get("insert_clause")
+        if statement.statement_type == StatementKind.INSERT and insert_clause:
+            sql = self._inject_insert_clause(sql, str(insert_clause))
+        return sql
+
+    @staticmethod
+    def _inject_insert_clause(sql: str, clause: str) -> str:
+        """Insert a configured clause between an INSERT target and its source."""
+        clause = clause.strip()
+        if not re.fullmatch(r"[A-Za-z_][\w$]*(?:\s+[A-Za-z_][\w$]*)*", clause):
+            raise PostgreSQLGenerationError(
+                f"Invalid configured INSERT clause: {clause!r}."
+            )
+        if re.search(rf"(?i)\b{re.escape(clause).replace(r'\ ', r'\s+')}\b", sql):
+            return sql
+        match = re.search(
+            r"(?is)^(?P<head>\s*INSERT\s+INTO\b[\s\S]*?)"
+            r"(?P<source>\s+(?:VALUES|SELECT|WITH|DEFAULT)\b)",
+            sql,
+        )
+        if match is None:
+            raise PostgreSQLGenerationError(
+                "Could not place the configured clause in the PostgreSQL INSERT."
+            )
+        return (
+            match.group("head").rstrip()
+            + " "
+            + clause
+            + match.group("source")
+            + sql[match.end():]
+        )
+
+    def _open_dml_result_cursor(self, sql: str) -> str:
+        """Expose DML RETURNING rows through a refcursor using one shared wrapper."""
+        cursor_name = self._next_result_cursor()
+        cte_name = self._unique_internal_name(f"{cursor_name}_output_rows", sql)
+        quoted_cte = self._quote(cte_name)
+        query = (
+            f"WITH {quoted_cte} AS (\n"
+            f"    {sql}\n"
+            f")\n"
+            f"SELECT * FROM {quoted_cte}"
+        )
+        return self._open_query_result_cursor(query, cursor_name)
+
+    def _open_query_result_cursor(self, query: str, cursor_name: str | None = None) -> str:
+        cursor_name = cursor_name or self._next_result_cursor()
+        self._has_opened_result_cursor = True
+        return f"OPEN {self._quote(cursor_name)} FOR\n    {query}"
+
+    def _next_result_cursor(self) -> str:
+        try:
+            return next(self._result_cursors)
+        except StopIteration as exc:
+            raise PostgreSQLGenerationError(
+                "No result cursor was allocated for DML OUTPUT."
+            ) from exc
+
+    @staticmethod
+    def _dynamic_query_returns_rows(context: object) -> bool | None:
+        if not isinstance(context, dict):
+            return None
+        known = context.get("query_returns_rows")
+        if isinstance(known, bool):
+            return known
+        translated_query = context.get("translated_query")
+        if not isinstance(translated_query, str) or not translated_query.strip():
+            return None
+        try:
+            parsed = sqlglot.parse_one(translated_query, read="postgres")
+        except sqlglot.errors.ParseError:
+            return None
+        return isinstance(parsed, exp.Select) or bool(parsed.args.get("returning"))
+
+    def _render_update_output_for_older_postgres(
+        self, statement: Statement, postgres_sql: str
+    ) -> str:
+        """Capture UPDATE old/new values without PostgreSQL 18 RETURNING aliases."""
+        output_items = statement.metadata.get("dml_output_returning")
+        if not isinstance(output_items, list) or not output_items:
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT is missing translated RETURNING expressions."
+            )
+        try:
+            update = sqlglot.parse_one(postgres_sql, read="postgres")
+        except Exception as exc:
+            raise PostgreSQLGenerationError(
+                "Could not parse UPDATE OUTPUT for PostgreSQL 17 row capture."
+            ) from exc
+        if not isinstance(update, exp.Update):
+            raise PostgreSQLGenerationError(
+                "UPDATE OUTPUT did not translate to an UPDATE statement."
+            )
+        target = update.this
+        if not isinstance(target, exp.Table) or target.args.get("joins"):
+            raise PostgreSQLGenerationError(
+                "PostgreSQL 17 UPDATE OUTPUT currently requires a simple table target."
+            )
+        if update.args.get("from_"):
+            raise PostgreSQLGenerationError(
+                "PostgreSQL 17 UPDATE OUTPUT with a source FROM clause is not supported yet."
+            )
+
+        old_columns = []
+        old_column_keys = set()
+        for item in output_items:
+            for column in re.findall(r"(?i)\bold_row\.([A-Za-z_][\w$]*)", str(item)):
+                if column.casefold() not in old_column_keys:
+                    old_columns.append(column)
+                    old_column_keys.add(column.casefold())
+            if re.search(r"(?i)\bold_row\s*\.\s*\*", str(item)):
+                raise PostgreSQLGenerationError(
+                    "PostgreSQL 17 UPDATE OUTPUT with DELETED.* requires explicit columns."
+                )
+
+        if not old_columns:
+            target_alias_sql = self._quote(target.alias or target.name)
+            returning = [
+                re.sub(r"(?i)\bnew_row\.", f"{target_alias_sql}.", str(item))
+                for item in output_items
+            ]
+            existing_with = update.args.get("with_")
+            if existing_with is not None:
+                existing_ctes = [
+                    item.sql(dialect="postgres")
+                    for item in existing_with.expressions
+                ]
+                recursive = " RECURSIVE" if existing_with.args.get("recursive") else ""
+                update.set("with_", None)
+            else:
+                existing_ctes = []
+                recursive = ""
+            updated_rows_name = self._unique_internal_name(
+                "__mssql_updated_rows", postgres_sql + " " + " ".join(output_items)
+            )
+            updated_rows_cte = (
+                f"{self._quote(updated_rows_name)} AS (\n"
+                f"        {update.sql(dialect='postgres').rstrip().rstrip(';')}\n"
+                f"        RETURNING {', '.join(returning)}\n"
+                "    )"
+            )
+            return (
+                f"WITH{recursive} "
+                + ",\n    ".join([*existing_ctes, updated_rows_cte])
+                + f"\nSELECT * FROM {self._quote(updated_rows_name)}"
+            )
+
+        used_sql = postgres_sql + " " + " ".join(map(str, output_items))
+        target_alias = target.alias or target.name
+        target_alias_sql = self._quote(target_alias)
+        snapshot_name = self._unique_internal_name("__mssql_old_rows", used_sql)
+        used_sql += " " + snapshot_name
+        snapshot_alias = self._unique_internal_name("__mssql_old", used_sql)
+        used_sql += " " + snapshot_alias
+        tableoid_name = self._unique_internal_name("__mssql_tableoid", used_sql)
+        used_sql += " " + tableoid_name
+        ctid_name = self._unique_internal_name("__mssql_ctid", used_sql)
+        used_sql += " " + ctid_name
+
+        old_column_aliases = {}
+        old_projections = [
+            f"{target_alias_sql}.tableoid AS {self._quote(tableoid_name)}",
+            f"{target_alias_sql}.ctid AS {self._quote(ctid_name)}",
+        ]
+        for column in old_columns:
+            alias = self._unique_internal_name(f"__old_{column}", used_sql)
+            used_sql += " " + alias
+            old_column_aliases[column.casefold()] = alias
+            old_projections.append(
+                f"{target_alias_sql}.{self._identifier_path(column)} AS {self._quote(alias)}"
+            )
+
+        where = update.args.get("where")
+        where_sql = f" {where.sql(dialect='postgres')}" if where is not None else ""
+        target_source = target.copy()
+        target_source.set("alias", None)
+        old_rows_cte = (
+            f"{self._quote(snapshot_name)} AS (\n"
+            f"        SELECT {', '.join(old_projections)}\n"
+            f"        FROM {target_source.sql(dialect='postgres')} AS {target_alias_sql}"
+            f"{where_sql}\n        FOR UPDATE\n    )"
+        )
+
+        snapshot_table = exp.Table(
+            this=exp.Identifier(this=snapshot_name, quoted=True),
+            alias=exp.TableAlias(this=exp.Identifier(this=snapshot_alias, quoted=True)),
+        )
+        update.set("from_", exp.From(this=snapshot_table))
+        identity = exp.And(
+            this=exp.EQ(
+                this=exp.Column(this=exp.Identifier(this="tableoid"), table=exp.Identifier(this=target_alias)),
+                expression=exp.Column(this=exp.Identifier(this=tableoid_name, quoted=True), table=exp.Identifier(this=snapshot_alias, quoted=True)),
+            ),
+            expression=exp.EQ(
+                this=exp.Column(this=exp.Identifier(this="ctid"), table=exp.Identifier(this=target_alias)),
+                expression=exp.Column(this=exp.Identifier(this=ctid_name, quoted=True), table=exp.Identifier(this=snapshot_alias, quoted=True)),
+            ),
+        )
+        update.set(
+            "where",
+            exp.Where(this=identity),
+        )
+
+        returning = []
+        for item in output_items:
+            expression = str(item)
+            for column, alias in old_column_aliases.items():
+                expression = re.sub(
+                    rf"(?i)\bold_row\.{re.escape(column)}\b",
+                    f"{self._quote(snapshot_alias)}.{self._quote(alias)}",
+                    expression,
+                )
+            expression = re.sub(
+                r"(?i)\bnew_row\.", f"{target_alias_sql}.", expression
+            )
+            returning.append(expression)
+        existing_with = update.args.get("with_")
+        if existing_with is not None:
+            existing_ctes = [item.sql(dialect="postgres") for item in existing_with.expressions]
+            recursive = " RECURSIVE" if existing_with.args.get("recursive") else ""
+            update.set("with_", None)
+        else:
+            existing_ctes = []
+            recursive = ""
+        updated_rows_name = self._unique_internal_name(
+            "__mssql_updated_rows", used_sql + " " + snapshot_name
+        )
+        update_sql = update.sql(dialect="postgres").rstrip().rstrip(";")
+        updated_rows_cte = (
+            f"{self._quote(updated_rows_name)} AS (\n"
+            f"        {update_sql}\n"
+            f"        RETURNING {', '.join(returning)}\n"
+            "    )"
+        )
+        all_ctes = [*existing_ctes, old_rows_cte, updated_rows_cte]
+        return (
+            f"WITH{recursive} "
+            + ",\n    ".join(all_ctes)
+            + f"\nSELECT * FROM {self._quote(updated_rows_name)}"
+        )
+
+    @staticmethod
+    def _apply_rowcount_limit(sql: str, statement_kind: StatementKind, limit: int) -> str:
+        """Apply SQL Server SET ROWCOUNT to a translated SELECT or INSERT SELECT."""
+        if statement_kind not in {StatementKind.SELECT, StatementKind.INSERT}:
+            raise PostgreSQLGenerationError(
+                "SET ROWCOUNT on UPDATE or DELETE needs a row-target rewrite, "
+                "which is not available for this statement shape."
+            )
+        try:
+            parsed = sqlglot.parse_one(sql, read="postgres")
+        except Exception as exc:
+            raise PostgreSQLGenerationError(
+                "Could not apply SET ROWCOUNT to the translated SQL statement."
+            ) from exc
+
+        query = parsed if isinstance(parsed, exp.Select) else (
+            parsed.args.get("expression")
+            if isinstance(parsed, exp.Insert)
+            else None
+        )
+        if not isinstance(query, exp.Select):
+            raise PostgreSQLGenerationError(
+                "SET ROWCOUNT can only be applied to SELECT or INSERT ... SELECT."
+            )
+
+        limit_expression = exp.Literal.number(limit)
+        existing = query.args.get("limit")
+        if existing is not None:
+            current_limit = existing.expression
+            if isinstance(current_limit, exp.Literal) and not current_limit.is_string:
+                limit_expression = exp.Literal.number(
+                    min(limit, int(current_limit.this))
+                )
+            else:
+                limit_expression = exp.Least(
+                    expressions=[current_limit.copy(), limit_expression]
+                )
+        query.set("limit", exp.Limit(expression=limit_expression))
+        return parsed.sql(dialect="postgres")
 
     @staticmethod
     def _unqualify_update_targets(sql: str) -> str:
         """Remove relation qualifiers from PostgreSQL UPDATE assignment targets."""
         try:
-            import sqlglot
-            from sqlglot import exp
-
             expression = sqlglot.parse_one(sql, read="postgres")
             if not isinstance(expression, exp.Update):
                 return sql
@@ -1232,11 +1567,22 @@ class PostgreSQLGenerator(BaseGenerator):
             sql += f" WHERE {self._fragment(str(attrs['where']))}"
         return sql
 
+    @staticmethod
+    def _unique_internal_name(base: str, source_sql: str) -> str:
+        """Choose an internal SQL identifier absent from the supplied SQL."""
+        used_names = {
+            name.casefold()
+            for name in re.findall(r"[A-Za-z_][A-Za-z0-9_$]*", source_sql)
+        }
+        candidate = base
+        suffix = 2
+        while candidate.casefold() in used_names:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        return candidate
+
     def _render_update_output_into(self, statement: Statement) -> str:
         """Capture UPDATE OUTPUT INTO using PostgreSQL 18+ OLD/NEW RETURNING."""
-        import sqlglot
-        from sqlglot import exp
-
         output = statement.attributes.get("output_into")
         postgres_sql = statement.metadata.get("postgres_sql")
         if not isinstance(output, dict) or not isinstance(postgres_sql, str):
@@ -1294,27 +1640,14 @@ class PostgreSQLGenerator(BaseGenerator):
                 "UPDATE OUTPUT INTO requires a named UPDATE target table."
             )
 
-        used_names = {
-            item.casefold()
-            for item in re.findall(
-                r"[A-Za-z_][A-Za-z0-9_$]*",
-                postgres_sql + " " + " ".join(map(str, expressions)),
-            )
-        }
-
-        def unique_internal_name(base: str) -> str:
-            candidate = base
-            suffix = 2
-            while candidate.casefold() in used_names:
-                candidate = f"{base}_{suffix}"
-                suffix += 1
-            used_names.add(candidate.casefold())
-            return candidate
-
         readable_target = re.sub(r"[^A-Za-z0-9_$]", "_", target_key).lower()
         if not readable_target or not re.match(r"[A-Za-z_]", readable_target):
             readable_target = "table_variable_" + readable_target
-        updated_cte_name = unique_internal_name(f"{readable_target}_updated_rows")
+        used_names_sql = postgres_sql + " " + " ".join(map(str, expressions))
+        updated_cte_name = self._unique_internal_name(
+            f"{readable_target}_updated_rows", used_names_sql
+        )
+        used_names_sql += " " + updated_cte_name
         target_alias_node = target.args.get("alias")
         if target_alias_node is not None and target_alias_node.this is not None:
             target_alias = target_alias_node.this.copy()
@@ -1389,14 +1722,23 @@ class PostgreSQLGenerator(BaseGenerator):
 
         native_old_new = old_source_alias is None
         old_cte = None
-        old_values_alias = unique_internal_name(
-            "old_values" if native_old_new else "old_row"
+        old_values_alias = self._unique_internal_name(
+            "old_values" if native_old_new else "old_row", used_names_sql
         )
-        new_values_alias = unique_internal_name("new_values") if native_old_new else None
+        used_names_sql += " " + old_values_alias
+        new_values_alias = None
+        if native_old_new:
+            new_values_alias = self._unique_internal_name("new_values", used_names_sql)
+            used_names_sql += " " + new_values_alias
         if old_source_alias is None and not native_old_new:
-            old_cte_name = unique_internal_name(f"{readable_target}_old_rows")
-            old_tableoid_name = unique_internal_name("old_tableoid")
-            old_ctid_name = unique_internal_name("old_ctid")
+            old_cte_name = self._unique_internal_name(
+                f"{readable_target}_old_rows", used_names_sql
+            )
+            used_names_sql += " " + old_cte_name
+            old_tableoid_name = self._unique_internal_name("old_tableoid", used_names_sql)
+            used_names_sql += " " + old_tableoid_name
+            old_ctid_name = self._unique_internal_name("old_ctid", used_names_sql)
+            used_names_sql += " " + old_ctid_name
             old_projection = [
                 f"{target_alias_sql}.tableoid AS {old_tableoid_name}",
                 f"{target_alias_sql}.ctid AS {old_ctid_name}",
@@ -1665,7 +2007,14 @@ class PostgreSQLGenerator(BaseGenerator):
                 input_values.append(self._fragment(value))
         context = attrs.get("dynamic_sql_context", {})
         translated = bool(
-            isinstance(context, dict) and context.get("query_translated")
+            isinstance(context, dict)
+            and (
+                context.get("query_translated")
+                or (
+                    isinstance(context.get("translated_query"), str)
+                    and context["translated_query"].strip()
+                )
+            )
         )
         return query_variable, input_values, output_values, translated
 
@@ -1719,6 +2068,7 @@ class PostgreSQLGenerator(BaseGenerator):
             if hasattr(item, "name") and item.name
         )
         result = []
+        known_dynamic_results = self._known_dynamic_query_results(node.body)
         for index, statement in enumerate(self._walk_statements(node.body), start=1):
             is_result_select = statement.statement_type == StatementKind.SELECT and (
                 statement.intent or statement.attributes.get("intent")
@@ -1729,18 +2079,36 @@ class PostgreSQLGenerator(BaseGenerator):
                 and isinstance(merge_sql, str)
                 and re.search(r"\bRETURNING\b", merge_sql, re.IGNORECASE)
             )
+            is_dml_output = bool(statement.attributes.get("dml_output"))
             dynamic_context = statement.attributes.get("dynamic_sql_context")
             dynamic_parameters = (
                 dynamic_context.get("parameters", [])
                 if isinstance(dynamic_context, dict)
                 else []
             )
+            dynamic_query_returns_rows = self._dynamic_query_returns_rows(
+                dynamic_context
+            )
+            dynamic_variable = statement.attributes.get("dynamic_sql_variable")
+            if dynamic_query_returns_rows is None and isinstance(dynamic_variable, str):
+                try:
+                    target_variable = self._target_variable(dynamic_variable)
+                except PostgreSQLGenerationError:
+                    target_variable = dynamic_variable
+                dynamic_query_returns_rows = known_dynamic_results.get(
+                    target_variable.casefold()
+                )
+                if dynamic_query_returns_rows is not None:
+                    dynamic_context = dict(dynamic_context or {})
+                    dynamic_context["query_returns_rows"] = dynamic_query_returns_rows
+                    statement.attributes["dynamic_sql_context"] = dynamic_context
             is_dynamic_result = (
                 statement.statement_type == StatementKind.DYNAMIC_SQL
                 and isinstance(statement.attributes.get("dynamic_sql_variable"), str)
                 and not any(parameter.get("output") for parameter in dynamic_parameters)
+                and dynamic_query_returns_rows is not False
             )
-            if is_result_select or is_merge_output or is_dynamic_result:
+            if is_result_select or is_merge_output or is_dml_output or is_dynamic_result:
                 name = f"p_migration_result_{index}"
                 while name.lower() in used:
                     name += "_"
@@ -1748,7 +2116,39 @@ class PostgreSQLGenerator(BaseGenerator):
                 result.append(name)
         return result
 
-    def _allocate_scalar_results(self, node: Procedure) -> list[str]:
+    def _known_dynamic_query_results(
+        self, statements: list[Statement]
+    ) -> dict[str, bool]:
+        """Infer result shape from literal SQL assigned to dynamic query variables."""
+        assignment_pattern = re.compile(
+            r"(?is)^\s*(?P<variable>[A-Za-z_][\w$]*)\s*:=\s*"
+            r"'(?P<query>(?:''|[^'])*)'\s*;?\s*$"
+        )
+        candidates: dict[str, set[bool]] = {}
+        for statement in self._walk_statements(statements):
+            if statement.statement_type != StatementKind.ASSIGNMENT:
+                continue
+            assignment = statement.metadata.get("postgres_sql")
+            if not isinstance(assignment, str):
+                continue
+            match = assignment_pattern.fullmatch(assignment)
+            if not match:
+                continue
+            query = match.group("query").replace("''", "'")
+            result_shape = self._dynamic_query_returns_rows(
+                {"translated_query": query}
+            )
+            if result_shape is not None:
+                candidates.setdefault(match.group("variable").casefold(), set()).add(
+                    result_shape
+                )
+        return {
+            variable: next(iter(shapes))
+            for variable, shapes in candidates.items()
+            if len(shapes) == 1
+        }
+
+    def _allocate_scalar_results(self, node: Procedure) -> list[tuple[str, str]]:
         used = {parameter.name.lower() for parameter in node.parameters}
         used.update(
             item.name.lower()
@@ -1770,8 +2170,33 @@ class PostgreSQLGenerator(BaseGenerator):
             while name.lower() in used:
                 name += "_"
             used.add(name.lower())
-            result.append(name)
+            data_type = (
+                self._scalar_result_data_type(columns[0])
+                if len(columns) == 1
+                else "text"
+            )
+            result.append((name, data_type))
         return result
+
+    def _scalar_result_data_type(self, column: dict) -> str:
+        """Use an explicit scalar CAST type for its generated output parameter."""
+        if column.get("kind") != "EXPRESSION":
+            return "text"
+        source_expression = column.get("source_text")
+        if not isinstance(source_expression, str) or not source_expression.strip():
+            return "text"
+        translated = self._translate_tsql_expression(source_expression)
+        try:
+            parsed = sqlglot.parse_one(translated, read="postgres")
+        except sqlglot.errors.ParseError:
+            return "text"
+        cast = parsed if isinstance(parsed, exp.Cast) else parsed.find(exp.Cast)
+        if cast is None or cast.args.get("to") is None:
+            return "text"
+        data_type = cast.args["to"].sql(dialect="postgres")
+        # The expression has already gone through database-backed type mapping;
+        # use the resulting PostgreSQL declaration as the OUT parameter type.
+        return data_type or "text"
 
     def _walk_statements(self, statements):
         for statement in statements:

@@ -25,6 +25,15 @@ class SQLFragmentTranslationError(ValueError):
 
 
 _IDENTIFIER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_SIMPLE_DELETE_TOP = re.compile(
+    r"(?is)(?P<prefix>\bDELETE\s+)TOP\s*\(\s*(?P<count>[^()]+?)\s*\)"
+    r"\s+(?P<percent>PERCENT\s+)?FROM\s+"
+    r"(?P<table>(?:\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*)"
+    r"(?:\s*\.\s*(?:\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*))*)"
+    r"(?:\s+(?:AS\s+)?(?P<alias>(?!WHERE\b)(?:\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*)))?"
+    r"(?P<where>\s+WHERE\s+[\s\S]*?)?(?P<semicolon>\s*;?)\s*$"
+)
+_SIMPLE_DELETE_TOP_COUNT = re.compile(r"(?:\d+|@[A-Za-z_][\w$]*)\Z")
 
 
 def strip_tsql_national_string_prefixes(sql: str) -> str:
@@ -155,6 +164,7 @@ def transpile_tsql_statement_to_postgres(
         ) from exc
 
     sql = strip_tsql_national_string_prefixes(sql)
+    sql = _rewrite_simple_delete_top(sql)
     if statement_kind is None:
         _ensure_generic_statement_is_dml(sql)
 
@@ -345,6 +355,36 @@ def transpile_tsql_statement_to_postgres(
     return postgres_sql
 
 
+def _rewrite_simple_delete_top(sql: str) -> str:
+    """Rewrite simple DELETE TOP before SQLGlot can misparse TOP as a table alias."""
+    match = _SIMPLE_DELETE_TOP.search(sql)
+    if not match:
+        return sql
+
+    count = match.group("count").strip()
+    if match.group("percent"):
+        raise SQLFragmentTranslationError("DELETE TOP PERCENT cannot be translated safely.")
+    if not _SIMPLE_DELETE_TOP_COUNT.fullmatch(count):
+        # Let SQLGlot handle other TOP expressions rather than guessing their
+        # meaning in a textual rewrite.
+        return sql
+
+    target = match.group("table").strip()
+    alias = match.group("alias")
+    source_target = target + (f" AS {alias}" if alias else "")
+    where = match.group("where") or ""
+    predicate = where.strip()[5:].strip() if where else ""
+    limited = f"SELECT ctid FROM {source_target}"
+    if predicate:
+        limited += f" WHERE {predicate}"
+    limited += f" LIMIT {count}"
+    replacement = (
+        f"{match.group('prefix')}FROM {target}"
+        f" WHERE ctid IN ({limited}){match.group('semicolon')}"
+    )
+    return sql[:match.start()] + replacement
+
+
 _FOR_XML_PATH_STUFF_AGGREGATION = re.compile(
     r"""
     \bSTUFF\s*\(\s*
@@ -493,7 +533,7 @@ def transpile_tsql_expression_to_postgres(
         ) from exc
 
     translated = transpile_tsql_statement_to_postgres(
-        f"SELECT ({expression}) AS __codex_expression",
+        f"SELECT {expression} AS __codex_expression",
         statement_kind="select",
         variable_names=variable_names,
         function_handlers=function_handlers,
@@ -515,6 +555,8 @@ def transpile_tsql_expression_to_postgres(
         )
     projection = select.expressions[0]
     if isinstance(projection, exp.Alias):
+        projection = projection.this
+    while isinstance(projection, exp.Paren):
         projection = projection.this
     return projection.sql(dialect="postgres")
 
@@ -1007,7 +1049,7 @@ def _apply_data_type_mapping(node, datatype_converter, sqlglot):
     target_type, found = datatype_converter.convert_with_status(source_type)
     if not found:
         return node
-    return sqlglot.exp.DataType.build(target_type)
+    return sqlglot.exp.DataType.build(target_type, dialect="postgres")
 
 
 def _apply_function_handler(

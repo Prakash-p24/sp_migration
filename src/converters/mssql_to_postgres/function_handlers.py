@@ -15,6 +15,18 @@ class FunctionHandlerError(ValueError):
     """A mapped function cannot be safely represented for this call shape."""
 
 
+def identifier_quoting_function(options: dict[str, Any] | None) -> str:
+    """Return the configured target function used to quote SQL identifiers."""
+    target = (options or {}).get("identifier_quoting_function")
+    if not isinstance(target, str) or not re.fullmatch(
+        r"[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*", target.strip()
+    ):
+        raise FunctionHandlerError(
+            "identifier_quoting_function must be configured as a function name."
+        )
+    return target.strip()
+
+
 class _FunctionCall(NamedTuple):
     source_name: str
     arguments: list[Any]
@@ -1653,7 +1665,7 @@ def _quotename(call: _FunctionCall):
         raise FunctionHandlerError("QUOTENAME max_length must be a positive integer.")
     template = (
         f"CASE WHEN CHAR_LENGTH(__identifier) > {max_length} THEN NULL "
-        "ELSE QUOTE_IDENT(__identifier) END"
+        f"ELSE {identifier_quoting_function(call.options)}(__identifier) END"
     )
     return _substitute(
         _parse(template, sqlglot),

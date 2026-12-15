@@ -13,6 +13,7 @@ _EXECUTABLE_MAPPING_CATEGORIES = {
     "JSON",
     "SYSTEM_VARIABLE",
     "FUNCTION",
+    "SEQUENCE",
     "IDENTITY_COLUMN",
 }
 _PROTECTED_SQL = re.compile(
@@ -24,6 +25,7 @@ _PROTECTED_SQL = re.compile(
 @dataclass(frozen=True)
 class ProcedureMappings:
     data_types: dict[str, str] = field(default_factory=dict)
+    typed_default_mappings: dict[str, dict[str, str]] = field(default_factory=dict)
     syntax: dict[str, str] = field(default_factory=dict)
     syntax_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     construct_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -233,6 +235,31 @@ def _build_data_type_mappings(rows, requested: set[str]) -> dict[str, str]:
         if target_value is not None:
             normalized = " ".join(source_value.strip().upper().split())
             mappings.setdefault(normalized, target_value.strip())
+    return mappings
+
+
+def _build_typed_default_mappings(
+    rows, requested: set[str]
+) -> dict[str, dict[str, str]]:
+    """Load default literal rewrites attached to applicable data type rules."""
+    mappings: dict[str, dict[str, str]] = {}
+    for _, target_value, metadata, _ in _matching_rows(
+        rows, requested, "DATA_TYPE"
+    ):
+        configured = (
+            metadata.get("default_value_mappings", {})
+            if isinstance(metadata, dict)
+            else {}
+        )
+        if not target_value or not isinstance(configured, dict):
+            continue
+        target_type = " ".join(target_value.strip().upper().split())
+        target_mappings = mappings.setdefault(target_type, {})
+        for source_default, target_default in configured.items():
+            target_mappings.setdefault(
+                " ".join(str(source_default).strip().upper().split()),
+                str(target_default).strip(),
+            )
     return mappings
 
 
@@ -465,6 +492,7 @@ def load_procedure_mappings(
     syntax_mappings, syntax_metadata = _build_syntax_rules(rows, syntax_values)
     return ProcedureMappings(
         data_types=_build_data_type_mappings(rows, data_type_values),
+        typed_default_mappings=_build_typed_default_mappings(rows, data_type_values),
         syntax=syntax_mappings,
         syntax_metadata=syntax_metadata,
         construct_metadata=construct_metadata,

@@ -19,6 +19,9 @@ _OPEN_STATEMENT = re.compile(
     r"(?is)(?P<indent>[ \t]*)OPEN\s+"
     r"(?:[A-Za-z_][A-Za-z0-9_$]*|\"(?:\"\"|[^\"])+\")\s+FOR\b"
 )
+_INSERT_OVERRIDING = re.compile(
+    r"(?i)\bOVERRIDING\s+(?P<mode>SYSTEM|USER)\s+VALUE\b"
+)
 _DML_KEYWORDS = {"DELETE", "INSERT", "MERGE", "SELECT", "UPDATE", "WITH"}
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|)\$")
 _BODY_START = "AS $sp_migration$\n"
@@ -361,6 +364,12 @@ class PostgreSQLFormatter(BaseOutputFormatter):
         allow_plpgsql_select_into: bool = False,
         allow_plpgsql_returning_into: bool = False,
     ) -> str:
+        overriding_clause = None
+        if re.match(r"(?is)^\s*INSERT\b", statement):
+            overriding_match = _INSERT_OVERRIDING.search(statement)
+            if overriding_match:
+                overriding_clause = overriding_match.group(0)
+                statement = _INSERT_OVERRIDING.sub("", statement, count=1)
         parseable_statement, old_new_returning_restores = (
             self._protect_old_new_returning(statement)
         )
@@ -457,7 +466,36 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                     "Could not safely restore PostgreSQL OLD/NEW RETURNING aliases."
                 )
             formatted = marker_pattern.sub(lambda _: clause, formatted)
+        if overriding_clause is not None:
+            formatted = self._restore_insert_overriding(
+                formatted, overriding_clause
+            )
         return formatted
+
+    @classmethod
+    def _restore_insert_overriding(cls, statement: str, clause: str) -> str:
+        """Restore INSERT's OVERRIDING clause before its VALUES or query source."""
+        keywords = cls._top_level_keyword_positions(statement)
+        source = next(
+            (
+                (start, end)
+                for word, start, end in keywords
+                if word in {"VALUES", "SELECT", "DEFAULT"}
+            ),
+            None,
+        )
+        if source is None:
+            raise OutputFormattingError(
+                "Could not restore INSERT OVERRIDING before its source clause."
+            )
+        start, _ = source
+        return (
+            statement[:start].rstrip()
+            + "\n"
+            + clause
+            + "\n"
+            + statement[start:].lstrip()
+        )
 
     @staticmethod
     def _protect_old_new_returning(

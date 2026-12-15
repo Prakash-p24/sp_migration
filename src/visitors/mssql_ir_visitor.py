@@ -106,6 +106,11 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                         ("EXECUTE IMMEDIATE", "PREPARE", "DEALLOCATE")
                     ):
                         kind = StatementKind.DYNAMIC_SQL
+                    if kind == StatementKind.CALL and re.match(
+                        r"(?is)^\s*EXEC(?:UTE)?\s*\(\s*@?[A-Za-z_][\w$]*\s*\)",
+                        sql,
+                    ):
+                        kind = StatementKind.DYNAMIC_SQL
                     if kind == StatementKind.CALL and "SP_EXECUTESQL" in sql.upper():
                         kind = StatementKind.DYNAMIC_SQL
                     attributes = {"source_sql": sql}
@@ -115,8 +120,8 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                             attributes["call"] = call
                     if kind == StatementKind.DYNAMIC_SQL:
                         dynamic_variable = re.search(
-                            r"(?is)^\s*EXEC(?:UTE)?\s+(?:sp_executesql\s+)?"
-                            r"@(?P<name>[A-Za-z_][\w$]*)\b",
+                            r"(?is)^\s*EXEC(?:UTE)?\s*\(?\s*"
+                            r"(?:sp_executesql\s+)?@(?P<name>[A-Za-z_][\w$]*)\s*\)?",
                             sql,
                         )
                         if dynamic_variable:
@@ -207,6 +212,15 @@ class MSSQLIRVisitor(TSqlParserVisitor):
         seen = set()
         for node in cls._walk(procedure_context):
             if not isinstance(node, TSqlParser.Function_callContext):
+                continue
+            if (
+                isinstance(node, TSqlParser.BUILT_IN_FUNCContext)
+                and isinstance(
+                    node.built_in_functions(), TSqlParser.NEXT_VALUE_FORContext
+                )
+            ):
+                # NEXT VALUE FOR is a sequence expression, not a scalar
+                # function name to resolve through function mappings.
                 continue
             if isinstance(node, TSqlParser.SCALAR_FUNCTIONContext):
                 name_context = node.scalar_function_name()
@@ -409,43 +423,45 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             }
             if ctx.output_clause():
                 output_clause = ctx.output_clause()
-                output_target = (
-                    output_clause.LOCAL_ID().getText()
-                    if output_clause.LOCAL_ID()
-                    else self._source_text(output_clause.table_name())
-                    if output_clause.table_name()
-                    else None
-                )
-                if not output_clause.INTO() or not output_clause.LOCAL_ID():
-                    attributes["unsupported_output_clause"] = self._source_text(
-                        output_clause
-                    )
+                if not output_clause.INTO():
+                    self._capture_dml_output(ctx, output_clause, attributes)
                 else:
-                    output_columns = (
-                        [
-                            self._source_text(item)
-                            for item in output_clause.column_name_list().id_()
-                        ]
-                        if output_clause.column_name_list()
+                    output_target = (
+                        output_clause.LOCAL_ID().getText()
+                        if output_clause.LOCAL_ID()
+                        else self._source_text(output_clause.table_name())
+                        if output_clause.table_name()
                         else None
                     )
-                    output_expressions = []
-                    for output_element in output_clause.output_dml_list_elem():
-                        expression = output_element.expression()
-                        asterisk = output_element.asterisk()
-                        output_expressions.append(
-                            self._source_text(expression or asterisk)
+                    if not output_clause.LOCAL_ID():
+                        attributes["unsupported_output_clause"] = self._source_text(
+                            output_clause
                         )
-                    source_sql = self._source_text(ctx)
-                    output_sql = self._source_text(output_clause)
-                    attributes["output_into"] = {
-                        "target": output_target,
-                        "columns": output_columns,
-                        "expressions": output_expressions,
-                        "source_sql_without_output": source_sql.replace(
-                            output_sql, "", 1
-                        ),
-                    }
+                    else:
+                        output_columns = (
+                            [
+                                self._source_text(item)
+                                for item in output_clause.column_name_list().id_()
+                            ]
+                            if output_clause.column_name_list()
+                            else None
+                        )
+                        output_expressions = [
+                            self._source_text(
+                                item.expression() or item.asterisk()
+                            )
+                            for item in output_clause.output_dml_list_elem()
+                        ]
+                        source_sql = self._source_text(ctx)
+                        output_sql = self._source_text(output_clause)
+                        attributes["output_into"] = {
+                            "target": output_target,
+                            "columns": output_columns,
+                            "expressions": output_expressions,
+                            "source_sql_without_output": source_sql.replace(
+                                output_sql, "", 1
+                            ),
+                        }
             return Statement(
                 statement_type=StatementKind.UPDATE,
                 attributes=attributes,
@@ -464,6 +480,14 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 else None,
                 "values_or_query": self._source_text(insert_value),
             }
+            output_clause = ctx.output_clause()
+            if output_clause:
+                if output_clause.INTO():
+                    attributes["unsupported_output_clause"] = self._source_text(
+                        output_clause
+                    )
+                else:
+                    self._capture_dml_output(ctx, output_clause, attributes)
             execute_context = (
                 insert_value.execute_statement()
                 if insert_value and insert_value.execute_statement()
@@ -497,13 +521,27 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             )
         if node.delete_statement():
             ctx = node.delete_statement()
+            # The grammar attaches the CTE to Delete_statementContext, not
+            # Dml_clauseContext. Preserve that entire context so translation
+            # sees the CTE and its DELETE as one statement.
+            with_expression = getattr(ctx, "with_expression", None)
+            has_cte = callable(with_expression) and bool(with_expression())
+            attributes = {
+                "table": self._source_text(ctx.delete_statement_from()),
+                **({"where": self._source_text(ctx.search_condition())}
+                   if ctx.search_condition() else {}),
+                **({"has_cte": True} if has_cte else {}),
+            }
+            output_clause = ctx.output_clause()
+            if output_clause:
+                output_sql = self._source_text(output_clause)
+                if output_clause.INTO():
+                    attributes["unsupported_output_clause"] = output_sql
+                else:
+                    self._capture_dml_output(ctx, output_clause, attributes)
             return Statement(
                 statement_type=StatementKind.DELETE,
-                attributes={
-                    "table": self._source_text(ctx.delete_statement_from()),
-                    **({"where": self._source_text(ctx.search_condition())}
-                       if ctx.search_condition() else {}),
-                },
+                attributes=attributes,
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
             )
@@ -519,6 +557,22 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 original_sql=self._source_text(ctx),
             )
         return self._unsupported(node, "dml_clause")
+
+    def _capture_dml_output(self, statement_ctx, output_clause, attributes) -> None:
+        """Keep no-INTO OUTPUT expressions and source SQL together for translation."""
+        output_sql = self._source_text(output_clause)
+        attributes["dml_output"] = [
+            {
+                "expression": self._source_text(item.expression() or item.asterisk()),
+                "alias": self._source_text(item.as_column_alias())
+                if item.as_column_alias()
+                else None,
+            }
+            for item in output_clause.output_dml_list_elem()
+        ]
+        attributes["source_sql_without_output"] = self._source_text(
+            statement_ctx
+        ).replace(output_sql, "", 1)
 
     def _select(self, ctx) -> Statement:
         select_statement = (
