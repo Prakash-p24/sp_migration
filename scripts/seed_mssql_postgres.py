@@ -338,7 +338,9 @@ MAPPINGS = [
     ('DATA_TYPE', 'DECIMAL', 'NUMERIC', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'NUMERIC', 'NUMERIC', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TINYINT', 'SMALLINT', 'EXACT', None, 100, {}),
-    ('DATA_TYPE', 'BIT', 'BOOLEAN', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'BIT', 'BOOLEAN', 'EXACT', None, 100, {
+        'default_value_mappings': {'0': 'FALSE', '1': 'TRUE'},
+    }),
     ('DATA_TYPE', 'CHAR', 'CHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'VARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'NVARCHAR', 'VARCHAR', 'PATTERN', None, 100, {}),
@@ -408,6 +410,28 @@ MAPPINGS = [
         },
     }),
     ('SYNTAX', 'TOP', 'LIMIT', 'PATTERN', 'top_handler', 90, {'note': 'Structural query transformation'}),
+    ('SYNTAX', 'SYSTEM_TIME', 'PERIOD_FILTER', 'PATTERN', None, 90, {
+        'handler_options': {
+            'period_start_column': 'valid_from',
+            'period_end_column': 'valid_to',
+            'predicate_template': (
+                '{alias}.{start_column} <= {timestamp} AND '
+                '{alias}.{end_column} > {timestamp}'
+            ),
+            'table_template': (
+                '{comment}\n'
+                '(SELECT * FROM {table} AS {alias} WHERE {predicate}) AS {alias}'
+            ),
+            'comment_template': (
+                '/*\n'
+                ' * PostgreSQL has no built-in FOR SYSTEM_TIME AS OF clause.\n'
+                ' * This period-column filter selects the row version valid at\n'
+                ' * the requested timestamp. Historical versions must be\n'
+                ' * available in this table.\n'
+                ' */'
+            ),
+        },
+    }),
     ('SYNTAX', 'OUTPUT INSERTED', 'RETURNING', 'PATTERN', 'output_inserted_handler', 90, {}),
     ('SYNTAX', 'OUTPUT DELETED', 'RETURNING', 'PATTERN', 'output_deleted_handler', 90, {}),
     ('SYNTAX', 'WITH (NOLOCK)', '', 'PATTERN', 'nolock_handler', 90, {'note': 'Remove SQL Server locking hint'}),
@@ -417,14 +441,26 @@ MAPPINGS = [
     ('SYNTAX', 'OUTER APPLY', 'LEFT JOIN LATERAL', 'EXACT', None, 100, {}),
     ('SYNTAX', 'ALTER VIEW', 'CREATE OR REPLACE VIEW', 'PATTERN', 'alter_view_handler', 90, {}),
     ('SYNTAX', '[identifier]', '"identifier"', 'PATTERN', 'identifier_handler', 90, {}),
-    ('SYSTEM_VARIABLE', '@@IDENTITY', 'LASTVAL()', 'EXACT', 'identity_handler', 80, {'note': 'Not always equivalent; prefer INSERT RETURNING'}),
-    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', None, 90, {
-        'requires_review': False,
+    ('SYSTEM_VARIABLE', '@@IDENTITY', 'LASTVAL()', 'EXACT', 'identity_handler', 80, {
+        'note': 'Not always equivalent; prefer INSERT RETURNING',
         'handler_options': {
+            'identity_assignment': True,
             'identity_mapping_category': 'IDENTITY_COLUMN',
             'dynamic_strategy': 'lastval',
         },
     }),
+    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', None, 90, {
+        'requires_review': False,
+        'handler_options': {
+            'identity_assignment': True,
+            'identity_mapping_category': 'IDENTITY_COLUMN',
+            'dynamic_strategy': 'lastval',
+        },
+    }),
+    ('IDENTITY_COLUMN', 'dbo.IdentityItems', 'ItemID', 'EXACT', None, 100, {
+        'sequence_name': 'identityitems_itemid_seq',
+    }),
+    ('SEQUENCE', 'dbo.SeqTagID', 'dbo.seqtagid', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', None, 90, {
         'requires_handler_actions': True,
         'handler_options': {
@@ -874,6 +910,7 @@ MAPPINGS = [
         'handler_options': {
             'allowed_delimiters': ['"', '[', ']'],
             'max_length': 128,
+            'identifier_quoting_function': 'QUOTE_IDENT',
         },
     }),
     ('FUNCTION', 'PATINDEX()', 'regex matching', 'PATTERN', 'patindex_handler', 90, {
@@ -896,6 +933,8 @@ MAPPINGS = [
     ('FUNCTION', 'JSON_VALUE()', 'JSON extraction', 'PATTERN', 'json_value_handler', 90, {}),
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
+    ('FUNCTION', 'STRING_ESCAPE()', 'JSON string escaping', 'PATTERN', 'string_escape_handler', 90, {}),
+    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {}),
     ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
         'handler_options': {
             'target_function': 'DIGEST',
@@ -1103,8 +1142,22 @@ MAPPINGS = [
     ('SECURITY', 'ownership chaining', 'explicit grants / security-definer review', 'CONTEXT', 'ownership_chain_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('SECURITY', 'application role', 'role strategy', 'PATTERN', 'application_role_handler', 80, {}),
     ('SEQUENCE', 'CREATE SEQUENCE', 'CREATE SEQUENCE', 'PATTERN', 'sequence_handler', 100, {}),
-    ('SEQUENCE', 'NEXT VALUE FOR', 'nextval()', 'PATTERN', 'next_value_handler', 100, {}),
-    ('SEQUENCE', 'IDENT_CURRENT()', 'sequence lookup strategy', 'PATTERN', 'ident_current_handler', 90, {}),
+    ('SEQUENCE', 'NEXT VALUE FOR', 'nextval()', 'PATTERN', 'next_value_handler', 100, {
+        'handler_options': {
+            'sequence_value': True,
+            'sequence_mapping_category': 'SEQUENCE',
+            'target_template': "nextval('{sequence_name}')",
+        },
+    }),
+    ('SEQUENCE', 'IDENT_CURRENT()', 'sequence lookup strategy', 'PATTERN', 'ident_current_handler', 90, {
+        'handler_options': {
+            'identity_assignment': True,
+            'identity_lookup': 'sequence_last_value',
+            'identity_mapping_category': 'IDENTITY_COLUMN',
+            'sequence_metadata_field': 'sequence_name',
+            'target_template': 'SELECT last_value INTO {variable} FROM {sequence_name}',
+        },
+    }),
     ('SEQUENCE', 'sp_sequence_get_range', 'sequence range strategy', 'PATTERN', 'sequence_range_handler', 80, {}),
     ('SEQUENCE', 'ALTER SEQUENCE', 'ALTER SEQUENCE', 'PATTERN', 'alter_sequence_handler', 90, {}),
     ('LOCKING', 'TABLOCK', 'table locking strategy', 'PATTERN', 'tablock_handler', 80, {}),
@@ -1217,7 +1270,24 @@ MAPPINGS = [
     ('DDL_ADVANCED', 'WITH CHECK OPTION', 'WITH CHECK OPTION', 'PATTERN', 'view_check_option_handler', 90, {}),
     ('DDL_ADVANCED', 'schema-bound view', 'view dependency strategy', 'PATTERN', 'schemabinding_handler', 80, {}),
     ('DDL_ADVANCED', 'DROP IF EXISTS', 'DROP IF EXISTS', 'PATTERN', 'drop_if_exists_handler', 100, {}),
-    ('SPECIAL', 'IDENTITY_INSERT ON', 'identity override strategy', 'PATTERN', 'identity_insert_handler', 90, {'skip_generation': True}),
+    ('SPECIAL', 'IDENTITY_INSERT ON', 'identity override strategy', 'PATTERN', 'identity_insert_handler', 90, {
+        'skip_generation': True,
+        'stateful_rewrite': {
+            'name': 'explicit_identity_values',
+            'scope': 'table',
+            'target_statement': 'INSERT',
+            'target_clause': 'OVERRIDING SYSTEM VALUE',
+        },
+    }),
+    ('SPECIAL', 'IDENTITY_INSERT OFF', 'identity override strategy', 'PATTERN', 'identity_insert_handler', 90, {
+        'skip_generation': True,
+        'stateful_rewrite': {
+            'name': 'explicit_identity_values',
+            'scope': 'table',
+            'target_statement': 'INSERT',
+            'target_clause': 'OVERRIDING SYSTEM VALUE',
+        },
+    }),
     ('SPECIAL', 'SET NOCOUNT ON', 'remove/review', 'PATTERN', 'nocount_handler', 100, {'skip_generation': True}),
     ('SPECIAL', 'SET ANSI_NULLS', 'standard NULL semantics', 'PATTERN', 'ansi_nulls_handler', 90, {'skip_generation': True}),
     ('SPECIAL', 'SET QUOTED_IDENTIFIER', 'identifier quoting strategy', 'PATTERN', 'quoted_identifier_handler', 90, {'skip_generation': True}),
@@ -1284,7 +1354,6 @@ MAPPINGS = [
     ('DATE_TIME', 'TIMEFROMPARTS', 'make_time', 'CONTEXT', 'timefromparts_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATEFROMPARTS', 'make_date', 'CONTEXT', 'datefromparts_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATETIMEFROMPARTS', 'make_timestamp', 'CONTEXT', 'datetimefromparts_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('IDENTIFIER', 'QUOTENAME', 'quote_ident', 'CONTEXT', 'quotename_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Dynamic identifier quoting must be performed safely and not confused with value parameterization.'}),
     ('IDENTIFIER', 'OBJECT_ID', 'catalog lookup', 'CONTEXT', 'object_id_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('IDENTIFIER', 'OBJECT_NAME', 'catalog lookup', 'CONTEXT', 'object_name_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('IDENTIFIER', 'SCHEMA_NAME', 'schema lookup', 'CONTEXT', 'schema_name_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1543,6 +1612,21 @@ def seed_mappings(
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == function_category_id,
                 func.upper(ConversionMapping.source_value).in_(("IIF()", "OPENJSON()")),
+            )
+            .values(is_active=False, updated_at=func.now())
+        )
+    # QUOTENAME is handled by its active FUNCTION handler. The older
+    # IDENTIFIER-category advisory row duplicated that source rule and has no
+    # runtime consumer, so deactivate it for databases seeded previously.
+    identifier_category_id = category_map.get("IDENTIFIER")
+    if identifier_category_id is not None:
+        session.execute(
+            update(ConversionMapping)
+            .where(
+                ConversionMapping.source_dialect_id == source_dialect_id,
+                ConversionMapping.target_dialect_id == target_dialect_id,
+                ConversionMapping.category_id == identifier_category_id,
+                func.upper(ConversionMapping.source_value) == "QUOTENAME",
             )
             .values(is_active=False, updated_at=func.now())
         )

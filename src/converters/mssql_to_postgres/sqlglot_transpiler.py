@@ -25,6 +25,15 @@ class SQLFragmentTranslationError(ValueError):
 
 
 _IDENTIFIER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_SIMPLE_DELETE_TOP = re.compile(
+    r"(?is)(?P<prefix>\bDELETE\s+)TOP\s*\(\s*(?P<count>[^()]+?)\s*\)"
+    r"\s+(?P<percent>PERCENT\s+)?FROM\s+"
+    r"(?P<table>(?:\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*)"
+    r"(?:\s*\.\s*(?:\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*))*)"
+    r"(?:\s+(?:AS\s+)?(?P<alias>(?!WHERE\b)(?:\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*)))?"
+    r"(?P<where>\s+WHERE\s+[\s\S]*?)?(?P<semicolon>\s*;?)\s*$"
+)
+_SIMPLE_DELETE_TOP_COUNT = re.compile(r"(?:\d+|@[A-Za-z_][\w$]*)\Z")
 
 
 def strip_tsql_national_string_prefixes(sql: str) -> str:
@@ -155,6 +164,7 @@ def transpile_tsql_statement_to_postgres(
         ) from exc
 
     sql = strip_tsql_national_string_prefixes(sql)
+    sql = _rewrite_simple_delete_top(sql)
     if statement_kind is None:
         _ensure_generic_statement_is_dml(sql)
 
@@ -170,6 +180,8 @@ def transpile_tsql_statement_to_postgres(
     if maxrecursion:
         recursion_limit = int(maxrecursion.group(1))
         sql = sql[:maxrecursion.start()].rstrip().rstrip(";")
+
+    sql = _rewrite_for_xml_path_stuff_aggregation(sql)
 
     handlers = {
         name.strip().upper().removesuffix("()"): value
@@ -309,6 +321,10 @@ def transpile_tsql_statement_to_postgres(
             )
             for expression in expressions
         ]
+        expressions = [
+            _restore_string_split_value_column(expression, sqlglot.exp)
+            for expression in expressions
+        ]
         requested_handlers = set(function_aliases.values()) & set(handlers)
         missed_handlers = requested_handlers - matched_handlers
         if missed_handlers:
@@ -337,6 +353,118 @@ def transpile_tsql_statement_to_postgres(
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _rewrite_simple_delete_top(sql: str) -> str:
+    """Rewrite simple DELETE TOP before SQLGlot can misparse TOP as a table alias."""
+    match = _SIMPLE_DELETE_TOP.search(sql)
+    if not match:
+        return sql
+
+    count = match.group("count").strip()
+    if match.group("percent"):
+        raise SQLFragmentTranslationError("DELETE TOP PERCENT cannot be translated safely.")
+    if not _SIMPLE_DELETE_TOP_COUNT.fullmatch(count):
+        # Let SQLGlot handle other TOP expressions rather than guessing their
+        # meaning in a textual rewrite.
+        return sql
+
+    target = match.group("table").strip()
+    alias = match.group("alias")
+    source_target = target + (f" AS {alias}" if alias else "")
+    where = match.group("where") or ""
+    predicate = where.strip()[5:].strip() if where else ""
+    limited = f"SELECT ctid FROM {source_target}"
+    if predicate:
+        limited += f" WHERE {predicate}"
+    limited += f" LIMIT {count}"
+    replacement = (
+        f"{match.group('prefix')}FROM {target}"
+        f" WHERE ctid IN ({limited}){match.group('semicolon')}"
+    )
+    return sql[:match.start()] + replacement
+
+
+_FOR_XML_PATH_STUFF_AGGREGATION = re.compile(
+    r"""
+    \bSTUFF\s*\(\s*
+      \(\s*SELECT\s+
+      (?P<separator>N?'(?:''|[^'])*')\s*\+\s*
+      (?P<value>[\s\S]+?)\s+FROM\s+
+      (?P<query>[\s\S]+?)\s+FOR\s+XML\s+PATH\s*
+      \(\s*''\s*\)\s*,\s*TYPE\s*\)
+      \s*\.\s*value\s*\(\s*'\.'\s*,\s*'N?VARCHAR\s*\(\s*MAX\s*\)'\s*\)
+      \s*,\s*(?P<start>\d+)\s*,\s*(?P<length>\d+)\s*,\s*''\s*\)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _rewrite_for_xml_path_stuff_aggregation(sql: str) -> str:
+    """Lower SQL Server's STUFF/FOR XML PATH string-aggregation idiom."""
+    replacements = []
+    for match in _FOR_XML_PATH_STUFF_AGGREGATION.finditer(sql):
+        if not _is_sql_code_position(sql, match.start()):
+            continue
+
+        separator_literal = match.group("separator")
+        literal_body = separator_literal[1:] if separator_literal[:1].upper() == "N" else separator_literal
+        delimiter = literal_body[1:-1].replace("''", "'")
+        start = int(match.group("start"))
+        length = int(match.group("length"))
+        # STUFF removes the prefixed delimiter only when it begins at position
+        # 1 and its deletion length matches that delimiter.
+        if start != 1 or length != len(delimiter):
+            continue
+
+        source_and_filters = match.group("query").strip()
+        order_by = re.search(
+            r"\bORDER\s+BY\b([\s\S]*)$",
+            source_and_filters,
+            re.IGNORECASE,
+        )
+        order_clause = ""
+        if order_by:
+            order_clause = " ORDER BY " + order_by.group(1).strip()
+            source_and_filters = source_and_filters[:order_by.start()].rstrip()
+
+        value_expression = match.group("value").strip()
+        aggregate = (
+            f"(SELECT STRING_AGG({value_expression}, {separator_literal}"
+            f"{order_clause}) FROM {source_and_filters})"
+        )
+        replacements.append((match.start(), match.end(), aggregate))
+
+    for start, end, replacement in reversed(replacements):
+        sql = sql[:start] + replacement + sql[end:]
+    return sql
+
+
+def _is_sql_code_position(sql: str, position: int) -> bool:
+    """Check that a match starts outside SQL strings, identifiers, and comments."""
+    index = 0
+    while index < position:
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index + 2)
+            index = position if newline < 0 else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            index = _block_comment_end(sql, index)
+            continue
+        if sql[index] in {"'", '"', "["}:
+            closing = "]" if sql[index] == "[" else sql[index]
+            index = _quoted_end(sql, index, closing)
+            continue
+        if sql[index] == "$":
+            delimiter_match = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|)\$", sql[index:])
+            if delimiter_match:
+                delimiter = delimiter_match.group(0)
+                closing = sql.find(delimiter, index + len(delimiter))
+                if closing >= 0:
+                    index = closing + len(delimiter)
+                    continue
+        index += 1
+    return index == position
 
 
 def _rewrite_isjson_predicates(expression, sqlglot):
@@ -405,7 +533,7 @@ def transpile_tsql_expression_to_postgres(
         ) from exc
 
     translated = transpile_tsql_statement_to_postgres(
-        f"SELECT ({expression}) AS __codex_expression",
+        f"SELECT {expression} AS __codex_expression",
         statement_kind="select",
         variable_names=variable_names,
         function_handlers=function_handlers,
@@ -427,6 +555,8 @@ def transpile_tsql_expression_to_postgres(
         )
     projection = select.expressions[0]
     if isinstance(projection, exp.Alias):
+        projection = projection.this
+    while isinstance(projection, exp.Paren):
         projection = projection.this
     return projection.sql(dialect="postgres")
 
@@ -872,6 +1002,23 @@ def _apply_direct_function_mappings(expression, aliases, mappings, sqlglot):
     return expression.transform(replace)
 
 
+def _restore_string_split_value_column(expression, exp):
+    """Preserve STRING_SPLIT's `value` column after mapping it to STRING_TO_TABLE."""
+    relations = [*expression.find_all(exp.Lateral), *expression.find_all(exp.Table)]
+    for relation in relations:
+        source = relation.this
+        alias = relation.args.get("alias")
+        if (
+            not isinstance(source, exp.Anonymous)
+            or str(source.this).casefold() != "string_to_table"
+            or not isinstance(alias, exp.TableAlias)
+            or alias.args.get("columns")
+        ):
+            continue
+        alias.set("columns", [exp.to_identifier("value")])
+    return expression
+
+
 def extract_tsql_data_types(sql: str) -> set[str]:
     """Find source type nodes in a T-SQL statement for metadata lookup."""
     try:
@@ -902,7 +1049,7 @@ def _apply_data_type_mapping(node, datatype_converter, sqlglot):
     target_type, found = datatype_converter.convert_with_status(source_type)
     if not found:
         return node
-    return sqlglot.exp.DataType.build(target_type)
+    return sqlglot.exp.DataType.build(target_type, dialect="postgres")
 
 
 def _apply_function_handler(

@@ -185,29 +185,76 @@ def apply_mapping_actions(statements, plan: MappingActionPlan, variable_names):
     return statements
 
 
-def apply_scope_identity_mapping(statements, source_mappings, variable_names):
-    """Resolve SCOPE_IDENTITY assignments dynamically (LASTVAL) or via table metadata."""
-    system_mappings = source_mappings.get("SYSTEM_VARIABLE", {})
-    identity_rule = system_mappings.get("SCOPE_IDENTITY()", {})
-    rule_metadata = identity_rule.get("metadata", {})
-    options = rule_metadata.get("handler_options", {})
-    if not isinstance(options, dict):
-        options = {}
-    identity_category = str(
-        options.get("identity_mapping_category") or "IDENTITY_COLUMN"
-    ).strip().upper()
-    dynamic_strategy = str(
-        options.get("dynamic_strategy") or "lastval"
-    ).strip().casefold()
-    table_mappings = source_mappings.get(identity_category, {})
-    lookup = {
-        _normalize_table_name(source): mapping
-        for source, mapping in table_mappings.items()
+def get_identity_mapping_rules(source_mappings):
+    """Return identity expressions explicitly enabled by mapping metadata."""
+    rules = {}
+    for category in ("SYSTEM_VARIABLE", "SEQUENCE"):
+        for source, mapping in source_mappings.get(category, {}).items():
+            metadata = mapping.get("metadata", {}) if isinstance(mapping, dict) else {}
+            options = (
+                metadata.get("handler_options", {})
+                if isinstance(metadata, dict)
+                else {}
+            )
+            if not isinstance(options, dict) or not options.get("identity_assignment"):
+                continue
+            normalized_source = " ".join(source.strip().upper().split())
+            if normalized_source.endswith("()"):
+                function_name = re.escape(normalized_source[:-2])
+                argument_pattern = (
+                    r"(?P<argument>'(?:''|[^'])*')"
+                    if options.get("identity_lookup") == "sequence_last_value"
+                    else ""
+                )
+                expression = (
+                    function_name
+                    + r"\s*\(\s*"
+                    + argument_pattern
+                    + r"\s*\)"
+                )
+            else:
+                expression = re.escape(normalized_source)
+            rules[normalized_source] = {
+                "expression_pattern": expression,
+                "options": options,
+                "target": mapping.get("target"),
+            }
+    return rules
+
+
+def match_identity_mapping_rule(expression, identity_rules):
+    """Find the configured identity rule matching a source expression."""
+    value = expression.strip()
+    for name, rule in identity_rules.items():
+        match = re.fullmatch(rule["expression_pattern"], value, re.IGNORECASE)
+        if match:
+            return name, rule, match
+    return None
+
+
+def get_sequence_value_config(source_mappings):
+    """Load the NEXT VALUE FOR rule and its source-to-target sequence mappings."""
+    rule = source_mappings.get("SEQUENCE", {}).get("NEXT VALUE FOR", {})
+    metadata = rule.get("metadata", {}) if isinstance(rule, dict) else {}
+    options = metadata.get("handler_options", {}) if isinstance(metadata, dict) else {}
+    if not isinstance(options, dict) or not options.get("sequence_value"):
+        return None
+    category = str(options.get("sequence_mapping_category", "")).strip().upper()
+    return {
+        "options": options,
+        "mappings": source_mappings.get(category, {}),
     }
+
+
+def apply_identity_mapping(
+    statements, source_mappings, variable_names, identity_rules=None
+):
+    """Resolve configured identity assignments or capture mapped identity columns."""
+    identity_rules = identity_rules or get_identity_mapping_rules(source_mappings)
     warnings = []
-    scope_assignment = re.compile(
+    assignment_pattern = re.compile(
         r"(?is)^\s*SET\s+@?(?P<variable>[A-Za-z_][\w$]*)\s*=\s*"
-        r"(?:CAST\s*\(\s*)?SCOPE_IDENTITY\s*\(\s*\)"
+        r"(?P<value>.+?)\s*;?\s*$"
     )
 
     def rewrite(items):
@@ -232,8 +279,27 @@ def apply_scope_identity_mapping(statements, source_mappings, variable_names):
                     or statement.attributes.get("source_sql")
                     or ""
                 )
-                match = scope_assignment.match(source_sql)
+                match = assignment_pattern.match(source_sql)
                 if match:
+                    identity_match = match_identity_mapping_rule(
+                        match.group("value"), identity_rules
+                    )
+                    if identity_match is None:
+                        rewritten.append(statement)
+                        continue
+                    identity_name, identity_rule, expression_match = identity_match
+                    options = identity_rule["options"]
+                    identity_category = str(
+                        options.get("identity_mapping_category") or "IDENTITY_COLUMN"
+                    ).strip().upper()
+                    dynamic_strategy = str(
+                        options.get("dynamic_strategy") or "lastval"
+                    ).strip().casefold()
+                    table_mappings = source_mappings.get(identity_category, {})
+                    lookup = {
+                        _normalize_table_name(source): mapping
+                        for source, mapping in table_mappings.items()
+                    }
                     variable_source = match.group("variable").casefold()
                     variable = variable_names.get(variable_source)
                     table = (
@@ -242,6 +308,15 @@ def apply_scope_identity_mapping(statements, source_mappings, variable_names):
                         else None
                     )
                     table_key = _normalize_table_name(str(table or ""))
+                    if options.get("identity_lookup") == "sequence_last_value":
+                        table_literal = expression_match.groupdict().get("argument") or ""
+                        table_name = (
+                            table_literal[1:-1].replace("''", "'")
+                            if len(table_literal) >= 2
+                            else ""
+                        )
+                        table_key = _normalize_table_name(table_name)
+                        table = table_name
                     mapping = lookup.get(table_key) if table_key else None
                     if mapping is None and "." in table_key:
                         # Permit an unqualified metadata key only when it is
@@ -263,11 +338,49 @@ def apply_scope_identity_mapping(statements, source_mappings, variable_names):
                             else None
                         ) or mapping.get("target")
 
-                    if variable and dynamic_strategy == "lastval":
+                    target_expression = identity_rule.get("target")
+                    if options.get("identity_lookup") == "sequence_last_value":
+                        field_name = options.get("sequence_metadata_field")
+                        sequence_name = None
+                        if isinstance(mapping, dict) and isinstance(field_name, str):
+                            identity_metadata = mapping.get("metadata", {})
+                            if isinstance(identity_metadata, dict):
+                                sequence_name = identity_metadata.get(field_name)
+                        target_template = options.get("target_template")
+                        if (
+                            variable
+                            and isinstance(sequence_name, str)
+                            and isinstance(target_template, str)
+                            and "{variable}" in target_template
+                            and "{sequence_name}" in target_template
+                            and re.fullmatch(
+                                r"[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*",
+                                sequence_name.strip(),
+                            )
+                        ):
+                            statement.metadata = {
+                                **statement.metadata,
+                                "conversion_status": "mapped_identity_sequence_lookup",
+                                "postgres_sql": (
+                                    target_template.replace("{variable}", variable)
+                                    .replace("{sequence_name}", sequence_name.strip())
+                                ),
+                            }
+                            rewritten.append(statement)
+                            continue
+                    if (
+                        variable
+                        and dynamic_strategy == "lastval"
+                        and options.get("identity_lookup") is None
+                        and isinstance(target_expression, str)
+                        and target_expression.strip()
+                    ):
                         statement.metadata = {
                             **statement.metadata,
-                            "conversion_status": "mapped_scope_identity_lastval",
-                            "postgres_sql": f"{variable} := LASTVAL()",
+                            "conversion_status": "mapped_identity_value",
+                            "postgres_sql": (
+                                f"{variable} := {target_expression.strip()}"
+                            ),
                         }
                         rewritten.append(statement)
                         continue
@@ -290,15 +403,21 @@ def apply_scope_identity_mapping(statements, source_mappings, variable_names):
                         # The identity is now captured by INSERT ... RETURNING.
                         continue
 
-                    warnings.append({
-                        "code": "IDENTITY_COLUMN_MAPPING_NOT_FOUND",
-                        "table": str(table or "unknown"),
-                        "source_variable": match.group("variable"),
-                        "message": (
-                            "Could not associate SCOPE_IDENTITY() with a preceding "
+                    message = (
+                        f"Could not resolve configured sequence metadata for {table!r}."
+                        if options.get("identity_lookup") == "sequence_last_value"
+                        else (
+                            f"Could not associate {identity_name} with a preceding "
                             "INSERT and resolve that table's identity column from "
                             "IDENTITY_COLUMN metadata."
-                        ),
+                        )
+                    )
+                    warnings.append({
+                        "code": "IDENTITY_COLUMN_MAPPING_NOT_FOUND",
+                        "identity_function": identity_name,
+                        "table": str(table or "unknown"),
+                        "source_variable": match.group("variable"),
+                        "message": message,
                         "location": (
                             str(statement.location)
                             if statement.location is not None

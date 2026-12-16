@@ -9,9 +9,18 @@ from src.formatters.base import BaseOutputFormatter, OutputFormattingError
 
 
 _DML_START = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_SCALAR_SUBQUERY_ASSIGNMENT_START = re.compile(
+    r"(?is)[A-Za-z_][A-Za-z0-9_$]*\s*:=\s*\(\s*SELECT\b"
+)
+_VARIABLE_ASSIGNMENT_START = re.compile(
+    r"(?is)(?P<indent>[ \t]*)(?P<target>[A-Za-z_][A-Za-z0-9_$]*)\s*:=\s*"
+)
 _OPEN_STATEMENT = re.compile(
     r"(?is)(?P<indent>[ \t]*)OPEN\s+"
     r"(?:[A-Za-z_][A-Za-z0-9_$]*|\"(?:\"\"|[^\"])+\")\s+FOR\b"
+)
+_INSERT_OVERRIDING = re.compile(
+    r"(?i)\bOVERRIDING\s+(?P<mode>SYSTEM|USER)\s+VALUE\b"
 )
 _DML_KEYWORDS = {"DELETE", "INSERT", "MERGE", "SELECT", "UPDATE", "WITH"}
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|)\$")
@@ -53,6 +62,7 @@ class PostgreSQLFormatter(BaseOutputFormatter):
         body = strip_tsql_national_string_prefixes(
             generated_sql[body_start:body_end_match.start()]
         )
+        body = self._remove_escaped_sql_punctuation(body)
         formatted_body = self._format_body(body, sqlglot, exp, SqlglotError)
         formatted_sql = (
             generated_sql[:body_start]
@@ -60,6 +70,60 @@ class PostgreSQLFormatter(BaseOutputFormatter):
             + generated_sql[body_end_match.start():]
         )
         return formatted_sql
+
+    @staticmethod
+    def _remove_escaped_sql_punctuation(sql: str) -> str:
+        """Remove display-escape backslashes before SQL punctuation outside literals."""
+        result = []
+        index = 0
+        while index < len(sql):
+            if sql.startswith("--", index):
+                end = sql.find("\n", index + 2)
+                end = len(sql) if end < 0 else end
+                result.append(sql[index:end])
+                index = end
+                continue
+            if sql.startswith("/*", index):
+                end = PostgreSQLFormatter._block_comment_end(sql, index)
+                result.append(sql[index:end])
+                index = end
+                continue
+            if sql[index] in "'\"":
+                quote = sql[index]
+                start = index
+                escaped_string = (
+                    quote == "'"
+                    and start > 0
+                    and sql[start - 1] in "eE"
+                    and (start < 2 or not (sql[start - 2].isalnum() or sql[start - 2] in "_$"))
+                )
+                index += 1
+                while index < len(sql):
+                    if escaped_string and sql[index] == "\\":
+                        index += 2
+                        continue
+                    if sql[index] == quote:
+                        if index + 1 < len(sql) and sql[index + 1] == quote:
+                            index += 2
+                            continue
+                        index += 1
+                        break
+                    index += 1
+                result.append(sql[start:index])
+                continue
+            if sql.startswith("\\--", index):
+                end = sql.find("\n", index + 3)
+                end = len(sql) if end < 0 else end
+                result.append("--" + sql[index + 3:end])
+                index = end
+                continue
+            if sql.startswith("\\.", index):
+                result.append(".")
+                index += 2
+                continue
+            result.append(sql[index])
+            index += 1
+        return "".join(result)
 
     def _format_body(self, body: str, sqlglot, exp, sqlglot_error) -> str:
         replacements = []
@@ -113,6 +177,29 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 + query_indent
                 + pretty_query.replace("\n", "\n" + query_indent)
             )
+        elif kind == "ASSIGNMENT":
+            assignment_match = re.match(
+                r"(?is)(?P<indent>[ \t]*)(?P<target>[A-Za-z_][A-Za-z0-9_$]*)"
+                r"\s*:=\s*\(\s*(?P<query>SELECT\b[\s\S]*)\)\s*;?\s*$",
+                source,
+            )
+            if assignment_match is None:
+                return source.rstrip()
+            indent = assignment_match.group("indent")
+            target = assignment_match.group("target")
+            query = assignment_match.group("query").strip()
+            pretty_query = self._render_dml(query, sqlglot, exp)
+            query_indent = indent + "    "
+            formatted = (
+                f"{indent}{target} := (\n"
+                + query_indent
+                + pretty_query.replace("\n", "\n" + query_indent)
+                + f"\n{indent})"
+            )
+        elif kind == "DYNAMIC_ASSIGNMENT":
+            formatted = self._format_dynamic_sql_assignment(
+                statement, indent, sqlglot
+            )
         else:
             with_statement_kind = (
                 self._with_statement_kind(statement)
@@ -137,6 +224,129 @@ class PostgreSQLFormatter(BaseOutputFormatter):
             )
         return formatted + (";" if semicolon else "")
 
+    def _format_dynamic_sql_assignment(self, source: str, indent: str, sqlglot) -> str:
+        """Format SQL query text and concatenation inside a PL/pgSQL assignment."""
+        match = _VARIABLE_ASSIGNMENT_START.match(source)
+        if match is None:
+            return source.rstrip()
+        target = match.group("target")
+        rhs = source[match.end():].strip().rstrip(";").strip()
+        rhs = self._strip_outer_parentheses(rhs)
+        parts = self._split_top_level_concat(rhs)
+        formatted_parts = []
+        found_sql_text = False
+        for part in parts:
+            stripped = part.strip()
+            literal = self._decode_sql_literal(stripped)
+            if literal is not None and re.match(
+                r"(?is)^\s*(SELECT|WITH|INSERT|UPDATE|DELETE)\b", literal
+            ):
+                pretty_literal = self._pretty_dynamic_sql_literal(literal, sqlglot)
+                if pretty_literal is not None:
+                    formatted_parts.append("'" + pretty_literal.replace("'", "''") + "'")
+                    found_sql_text = True
+                    continue
+            try:
+                expression = sqlglot.parse_one(stripped, read="postgres")
+                formatted_parts.append(
+                    expression.sql(
+                        dialect="postgres", pretty=True, indent=4, max_text_width=100
+                    )
+                )
+            except Exception:
+                formatted_parts.append(stripped)
+
+        if not found_sql_text:
+            return source.rstrip()
+        continuation = indent + "    "
+        if len(formatted_parts) == 1:
+            return f"{indent}{target} := {formatted_parts[0]}"
+        lines = [f"{indent}{target} := {formatted_parts[0]}"]
+        for part in formatted_parts[1:]:
+            aligned = part.replace("\n", "\n" + continuation)
+            lines.append(continuation + "|| " + aligned)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _decode_sql_literal(value: str) -> str | None:
+        match = re.fullmatch(r"'(?P<body>(?:''|[^'])*)'", value, re.DOTALL)
+        return match.group("body").replace("''", "'") if match else None
+
+    @staticmethod
+    def _strip_outer_parentheses(value: str) -> str:
+        value = value.strip()
+        while value.startswith("(") and value.endswith(")"):
+            depth = 0
+            quote = False
+            closes_at_end = True
+            index = 0
+            while index < len(value):
+                char = value[index]
+                if char == "'":
+                    if quote and index + 1 < len(value) and value[index + 1] == "'":
+                        index += 2
+                        continue
+                    quote = not quote
+                elif not quote and char == "(":
+                    depth += 1
+                elif not quote and char == ")":
+                    depth -= 1
+                    if depth == 0 and index != len(value) - 1:
+                        closes_at_end = False
+                        break
+                index += 1
+            if not closes_at_end or depth != 0:
+                break
+            value = value[1:-1].strip()
+        return value
+
+    @staticmethod
+    def _split_top_level_concat(value: str) -> list[str]:
+        parts = []
+        start = 0
+        depth = 0
+        quote = False
+        index = 0
+        while index < len(value):
+            if value[index] == "'":
+                if quote and index + 1 < len(value) and value[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = not quote
+            elif not quote and value[index] == "(":
+                depth += 1
+            elif not quote and value[index] == ")":
+                depth = max(0, depth - 1)
+            elif not quote and depth == 0 and value.startswith("||", index):
+                parts.append(value[start:index].strip())
+                start = index + 2
+                index += 2
+                continue
+            index += 1
+        parts.append(value[start:].strip())
+        return [part for part in parts if part]
+
+    @staticmethod
+    def _pretty_dynamic_sql_literal(value: str, sqlglot) -> str | None:
+        query = value.strip()
+        marker = "__sp_migration_order_expression__"
+        partial_order = re.search(r"(?is)\bORDER\s+BY\s*$", query) is not None
+        candidate = query + " " + marker if partial_order else query
+        try:
+            expression = sqlglot.parse_one(candidate, read="postgres")
+        except Exception:
+            return None
+        pretty = expression.sql(
+            dialect="postgres", pretty=True, indent=4, max_text_width=100
+        )
+        if partial_order:
+            pretty = re.sub(
+                rf"(?is)(ORDER\s+BY)\s+{re.escape(marker)}\s*$",
+                r"\1 ",
+                pretty,
+            )
+        return pretty
+
     @classmethod
     def _with_statement_kind(cls, statement: str) -> str | None:
         """Return the top-level DML keyword following a WITH clause."""
@@ -154,6 +364,12 @@ class PostgreSQLFormatter(BaseOutputFormatter):
         allow_plpgsql_select_into: bool = False,
         allow_plpgsql_returning_into: bool = False,
     ) -> str:
+        overriding_clause = None
+        if re.match(r"(?is)^\s*INSERT\b", statement):
+            overriding_match = _INSERT_OVERRIDING.search(statement)
+            if overriding_match:
+                overriding_clause = overriding_match.group(0)
+                statement = _INSERT_OVERRIDING.sub("", statement, count=1)
         parseable_statement, old_new_returning_restores = (
             self._protect_old_new_returning(statement)
         )
@@ -250,7 +466,36 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                     "Could not safely restore PostgreSQL OLD/NEW RETURNING aliases."
                 )
             formatted = marker_pattern.sub(lambda _: clause, formatted)
+        if overriding_clause is not None:
+            formatted = self._restore_insert_overriding(
+                formatted, overriding_clause
+            )
         return formatted
+
+    @classmethod
+    def _restore_insert_overriding(cls, statement: str, clause: str) -> str:
+        """Restore INSERT's OVERRIDING clause before its VALUES or query source."""
+        keywords = cls._top_level_keyword_positions(statement)
+        source = next(
+            (
+                (start, end)
+                for word, start, end in keywords
+                if word in {"VALUES", "SELECT", "DEFAULT"}
+            ),
+            None,
+        )
+        if source is None:
+            raise OutputFormattingError(
+                "Could not restore INSERT OVERRIDING before its source clause."
+            )
+        start, _ = source
+        return (
+            statement[:start].rstrip()
+            + "\n"
+            + clause
+            + "\n"
+            + statement[start:].lstrip()
+        )
 
     @staticmethod
     def _protect_old_new_returning(
@@ -633,9 +878,20 @@ class PostgreSQLFormatter(BaseOutputFormatter):
                 if keyword_match:
                     keyword = keyword_match.group(0).upper()
                     if keyword == "OPEN":
-                        if _OPEN_STATEMENT.match(body, token_start):
+                        open_match = _OPEN_STATEMENT.match(body, token_start)
+                        if open_match and not re.match(
+                            r"(?is)\s+EXECUTE\b", body[open_match.end():]
+                        ):
                             end = self._statement_end(body, token_start)
                             return line_start, end, "OPEN"
+                    elif _SCALAR_SUBQUERY_ASSIGNMENT_START.match(
+                        body[token_start:]
+                    ):
+                        end = self._statement_end(body, token_start)
+                        return line_start, end, "ASSIGNMENT"
+                    elif _VARIABLE_ASSIGNMENT_START.match(body[token_start:]):
+                        end = self._statement_end(body, token_start)
+                        return line_start, end, "DYNAMIC_ASSIGNMENT"
                     elif keyword in _DML_KEYWORDS:
                         end = self._statement_end(body, token_start)
                         return line_start, end, keyword
