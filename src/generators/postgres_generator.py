@@ -1,5 +1,6 @@
 """Generate PostgreSQL procedure SQL from PostgreSQL-target procedure IR."""
 
+from copy import deepcopy
 import re
 from collections.abc import Iterable
 
@@ -506,7 +507,10 @@ class PostgreSQLGenerator(BaseGenerator):
                 )
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.DELETE:
-            sql = self._render_dml(statement, lambda: self._render_delete_from_ir(attrs))
+            if isinstance(attrs.get("output_into"), dict):
+                sql = self._render_output_into(statement)
+            else:
+                sql = self._render_dml(statement, lambda: self._render_delete_from_ir(attrs))
             if attrs.get("dml_output"):
                 sql = self._open_dml_result_cursor(sql)
             if statement.metadata.get("rowcount_limit") is not None:
@@ -519,7 +523,10 @@ class PostgreSQLGenerator(BaseGenerator):
         if kind == StatementKind.INSERT:
             if isinstance(attrs.get("dynamic_sql_exec"), dict):
                 return self._render_insert_exec_sp_executesql(attrs, pad)
-            sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
+            if isinstance(attrs.get("output_into"), dict):
+                sql = self._render_output_into(statement)
+            else:
+                sql = self._render_dml(statement, lambda: self._render_insert_from_ir(attrs))
             if attrs.get("dml_output"):
                 sql = self._open_dml_result_cursor(sql)
             if statement.metadata.get("rowcount_limit") is not None:
@@ -528,7 +535,7 @@ class PostgreSQLGenerator(BaseGenerator):
                     statement.statement_type,
                     statement.metadata["rowcount_limit"],
                 )
-            if not attrs.get("dml_output"):
+            if not attrs.get("dml_output") and not attrs.get("output_into"):
                 sql = self._append_identity_returning(sql, attrs)
             return self._format_sql_statement(sql, pad)
         if kind == StatementKind.MERGE:
@@ -602,6 +609,22 @@ class PostgreSQLGenerator(BaseGenerator):
                 or ["    " * (indent + 1) + "NULL;"]
             )
             result.append(pad + "EXCEPTION WHEN OTHERS THEN")
+            context_variable = next(
+                (
+                    options.get("context_variable")
+                    for key in ("ERROR_LINE", "ERROR_PROCEDURE")
+                    if isinstance(
+                        (options := self._function_handler_options.get(key)), dict
+                    )
+                    and isinstance(options.get("context_variable"), str)
+                ),
+                None,
+            )
+            if context_variable:
+                result.append(
+                    "    " * (indent + 1)
+                    + f"GET STACKED DIAGNOSTICS {self._quote(context_variable)} = PG_EXCEPTION_CONTEXT;"
+                )
             catch_body = attrs.get("catch_body", [])
             result.extend(
                 self._render_statements(catch_body, indent + 1, True)
@@ -1580,6 +1603,166 @@ class PostgreSQLGenerator(BaseGenerator):
             candidate = f"{base}_{suffix}"
             suffix += 1
         return candidate
+
+    def _render_output_into(self, statement: Statement) -> str:
+        """Route INSERT/DELETE OUTPUT INTO through a data-modifying CTE."""
+        output = statement.attributes.get("output_into")
+        postgres_sql = statement.metadata.get("postgres_sql")
+        if not isinstance(output, dict):
+            raise PostgreSQLGenerationError(
+                "DML OUTPUT INTO requires structured output metadata."
+            )
+        source_kind = statement.statement_type
+        expected_type = exp.Insert if source_kind == StatementKind.INSERT else exp.Delete
+        image_name = "INSERTED" if source_kind == StatementKind.INSERT else "DELETED"
+        operation = source_kind.value
+        if not isinstance(postgres_sql, str):
+            if (
+                source_kind == StatementKind.DELETE
+                and statement.attributes.get("has_cte")
+            ):
+                raise PostgreSQLGenerationError(
+                    "Could not translate DELETE OUTPUT INTO with a CTE; refusing to omit the CTE."
+                )
+            fallback_statement = deepcopy(statement)
+            fallback_statement.original_sql = str(
+                output.get("source_sql_without_output")
+                or statement.original_sql
+                or ""
+            )
+            fallback = (
+                (lambda: self._render_insert_from_ir(fallback_statement.attributes))
+                if source_kind == StatementKind.INSERT
+                else (lambda: self._render_delete_from_ir(fallback_statement.attributes))
+            )
+            postgres_sql = self._render_dml(fallback_statement, fallback)
+        target_source = str(output.get("target", "")).strip()
+        if not target_source:
+            raise PostgreSQLGenerationError("INSERT OUTPUT INTO has no destination target.")
+
+        target_variable = target_source.startswith("@")
+        declaration = None
+        if target_variable:
+            target_key = target_source.lstrip("@").casefold()
+            declaration = getattr(self, "_table_variable_declarations", {}).get(target_key)
+            if declaration is None:
+                raise PostgreSQLGenerationError(
+                    f"INSERT OUTPUT INTO target {target_source} is not a declared table variable."
+                )
+        declared_columns = (
+            declaration.metadata.get("columns", []) if declaration is not None else []
+        )
+        raw_columns = output.get("columns")
+        if raw_columns is not None:
+            if not isinstance(raw_columns, list):
+                raise PostgreSQLGenerationError(
+                    "INSERT OUTPUT INTO destination columns must be a list."
+                )
+            destination_columns = [str(column).strip() for column in raw_columns]
+        elif declared_columns:
+            destination_columns = [
+                str(column.get("name", "")).strip() for column in declared_columns
+            ]
+        else:
+            destination_columns = []
+
+        expressions = output.get("expressions")
+        if not isinstance(expressions, list) or not expressions:
+            raise PostgreSQLGenerationError(
+                f"{operation} OUTPUT INTO requires at least one output expression."
+            )
+        star_pattern = rf"\s*(?:{image_name}\s*\.\s*)?\*\s*"
+        star_expressions = [
+            bool(re.fullmatch(star_pattern, str(item), re.IGNORECASE))
+            for item in expressions
+        ]
+        if any(star_expressions) and not all(star_expressions):
+            raise PostgreSQLGenerationError(
+                f"{image_name}.* cannot be mixed with other OUTPUT expressions."
+            )
+        if destination_columns and not all(star_expressions) and len(destination_columns) != len(expressions):
+            raise PostgreSQLGenerationError(
+                f"{operation} OUTPUT expression count must match the destination column count."
+            )
+
+        try:
+            insert = sqlglot.parse_one(postgres_sql, read="postgres")
+        except Exception as exc:
+            raise PostgreSQLGenerationError(
+                f"Could not parse translated {operation} for OUTPUT INTO capture."
+            ) from exc
+        if not isinstance(insert, expected_type):
+            raise PostgreSQLGenerationError(
+                f"{operation} OUTPUT INTO did not translate to a PostgreSQL {operation}."
+            )
+        if insert.args.get("returning"):
+            raise PostgreSQLGenerationError(
+                f"{operation} OUTPUT INTO cannot be combined with another RETURNING clause."
+            )
+
+        target_sql = self._fragment(target_source)
+        if destination_columns:
+            if declaration is not None:
+                rendered_columns = []
+                for name in destination_columns:
+                    normalized = name.strip().strip("[]\"").casefold()
+                    declaration_column = next(
+                        (
+                            column
+                            for column in declared_columns
+                            if str(column.get("name", ""))
+                            .strip()
+                            .strip("[]\"")
+                            .casefold()
+                            == normalized
+                        ),
+                        None,
+                    )
+                    if declaration_column is None:
+                        raise PostgreSQLGenerationError(
+                            f"OUTPUT INTO column {name!r} is not declared on table variable {target_source}."
+                        )
+                    rendered_columns.append(
+                        self._table_variable_column_name(declaration_column)
+                    )
+            else:
+                rendered_columns = [self._identifier_path(name) for name in destination_columns]
+            target_sql += " (" + ", ".join(rendered_columns) + ")"
+
+        used_sql = postgres_sql + " " + target_source + " " + " ".join(map(str, expressions))
+        cte_name = self._unique_internal_name("inserted_output_rows", used_sql)
+        if all(star_expressions):
+            returning_sql = "*"
+            select_sql = "*"
+        else:
+            projected = []
+            selected = []
+            for index, source_expression in enumerate(expressions, start=1):
+                expression = re.sub(
+                    rf"(?i)\b{image_name}\s*\.\s*", "", str(source_expression).strip()
+                )
+                invalid_image = "DELETED" if image_name == "INSERTED" else "INSERTED"
+                if re.search(rf"(?i)\b{invalid_image}\s*\.", expression):
+                    raise PostgreSQLGenerationError(
+                        f"{operation} OUTPUT INTO cannot reference {invalid_image} rows."
+                    )
+                translated = self._translate_tsql_expression(expression)
+                alias = self._unique_internal_name(f"output_value_{index}", used_sql)
+                used_sql += " " + alias
+                projected.append(f"{translated} AS {self._quote(alias)}")
+                selected.append(self._quote(alias))
+            returning_sql = ", ".join(projected)
+            select_sql = ", ".join(selected)
+
+        insert_sql = insert.sql(dialect="postgres").rstrip().rstrip(";")
+        insert_sql += "\nRETURNING " + returning_sql
+        return (
+            f"WITH {self._quote(cte_name)} AS (\n"
+            f"    {insert_sql}\n"
+            f")\n"
+            f"INSERT INTO {target_sql}\n"
+            f"SELECT {select_sql} FROM {self._quote(cte_name)}"
+        )
 
     def _render_update_output_into(self, statement: Statement) -> str:
         """Capture UPDATE OUTPUT INTO using PostgreSQL 18+ OLD/NEW RETURNING."""
