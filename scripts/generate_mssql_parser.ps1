@@ -1,39 +1,40 @@
 $ErrorActionPreference = "Stop"
+
 $Root = Split-Path -Parent $PSScriptRoot
 $Jar = Join-Path $Root "src\antlr-4.13.2-complete.jar"
 $Grammar = Join-Path $Root "src\grammar\mssql"
 $Output = Join-Path $Root "src\generated\mssql"
+
+$Java = (Get-Command java -ErrorAction SilentlyContinue).Source
+if (-not $Java) {
+    # Support standard Windows Adoptium installs when Java is not on PATH.
+    $Java = Get-ChildItem -Path "C:\Program Files\Eclipse Adoptium" `
+        -Filter java.exe -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.DirectoryName -match "\\bin$" } |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $Java) {
+    throw "Java was not found on PATH or under C:\Program Files\Eclipse Adoptium. Install a JDK or add java.exe to PATH."
+}
+if (-not (Test-Path -LiteralPath $Jar)) {
+    throw "ANTLR JAR not found: $Jar"
+}
+foreach ($file in @("TSqlLexer.g4", "TSqlParser.g4")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Grammar $file))) {
+        throw "Grammar file not found: $(Join-Path $Grammar $file)"
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 Push-Location $Grammar
 try {
-    java -jar $Jar -Dlanguage=Python3 -visitor -no-listener -o $Output TSqlLexer.g4
-    java -jar $Jar -Dlanguage=Python3 -visitor -no-listener -lib $Output -o $Output TSqlParser.g4
+    & $Java -jar $Jar -Dlanguage=Python3 -visitor -no-listener -o $Output TSqlLexer.g4
+    if ($LASTEXITCODE -ne 0) { throw "ANTLR lexer generation failed (exit $LASTEXITCODE)." }
+
+    & $Java -jar $Jar -Dlanguage=Python3 -visitor -no-listener -lib $Output -o $Output TSqlParser.g4
+    if ($LASTEXITCODE -ne 0) { throw "ANTLR parser generation failed (exit $LASTEXITCODE)." }
 }
-finally { Pop-Location }
-
-
-# Install Java
-https://adoptium.net/?utm_source=chatgpt.com
-
-# Download ANTLR JAR
-https://www.antlr.org/download/antlr-4.13.2-complete.jar?utm_source=chatgpt.com
-
-# Install Dependency
-poetry add antlr4-python3-runtime==4.13.2
-
-# Generate Lexer
-& "C:\Program Files\Eclipse Adoptium\jdk-25.0.5.10002-hotspot\bin\java.exe" `
-    -jar ..\antlr-4.13.2-complete.jar `
-    -Dlanguage=Python3 `
-    -o ..\generated `
-    TSqlLexer.g4
-
-# Generate Parser
-& "C:\Program Files\Eclipse Adoptium\jdk-25.0.5.10002-hotspot\bin\java.exe" `
-    -jar ..\antlr-4.13.2-complete.jar `
-    -Dlanguage=Python3 `
-    -visitor `
-    -no-listener `
-    -lib ..\generated `
-    -o ..\generated `
-    TSqlParser.g4
+finally {
+    Pop-Location
+}
