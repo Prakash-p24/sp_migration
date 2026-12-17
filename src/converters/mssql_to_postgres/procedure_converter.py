@@ -25,6 +25,7 @@ from src.converters.mssql_to_postgres.statement_converter import (
 )
 from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
 from src.database.metadata_reader import load_procedure_mappings
+from src.ir.expressions import RawExpression
 from src.ir.procedure import Procedure, VariableDeclaration
 from src.ir.enums import StatementKind
 from src.ir.statements import Statement, UnsupportedStatement
@@ -123,6 +124,7 @@ class MSSQLProcedureConverter:
                 statement.original_sql or "" for statement in node.body
             ),
         )
+        self._inline_error_number_variables(node)
         if datatype_mappings is None:
             datatype_mappings = loaded_mappings.data_types
         syntax_mappings = loaded_mappings.syntax
@@ -132,9 +134,34 @@ class MSSQLProcedureConverter:
         function_handlers = loaded_mappings.function_handlers
         handler_required = loaded_mappings.handler_required
         function_handler_options = loaded_mappings.function_handler_options
+        context_functions = {"ERROR_LINE", "ERROR_PROCEDURE"} & {
+            name.strip().upper().removesuffix("()") for name in source_functions
+        }
+        context_declaration = None
+        if context_functions:
+            existing = {
+                str(item.name).removeprefix("@").casefold()
+                for item in [*node.parameters, *node.declarations]
+            }
+            context_name = "v_error_context"
+            suffix = 2
+            while context_name.casefold() in existing:
+                context_name = f"v_error_context_{suffix}"
+                suffix += 1
+            context_declaration = VariableDeclaration(
+                name=context_name,
+                data_type="TEXT",
+                metadata={"generated_by": "mssql_error_diagnostics"},
+            )
+            for function_name in context_functions:
+                function_handler_options.setdefault(function_name, {})[
+                    "context_variable"
+                ] = context_name
         operator_mappings = loaded_mappings.operator_mappings
 
         converted = deepcopy(node)
+        if context_declaration is not None:
+            converted.declarations.append(context_declaration)
         if object_id_cleanup_only:
             self._remove_temp_object_id_cleanup_guards(converted.body)
         rowcount_warnings = self._apply_rowcount_limits(converted.body)
@@ -501,6 +528,108 @@ class MSSQLProcedureConverter:
             "unsupported_features": unsupported_features,
         }
         return converted
+
+    @staticmethod
+    def _inline_error_number_variables(procedure: Procedure) -> None:
+        """Inline catch-local variables initialized from ERROR_NUMBER().
+
+        Keeping ERROR_NUMBER in a procedure-level DECLARE initializer is
+        incorrect: SQLSTATE is only meaningful while PostgreSQL is executing
+        an EXCEPTION handler. Rewriting the uses in the catch body lets the
+        expression converter apply configured SQLSTATE mappings at the point
+        where the caught error is available.
+        """
+        error_number_variables: set[str] = set()
+
+        def collect_catch_declarations(statements):
+            for statement in statements:
+                if statement.attributes.get("handler_type") == "TRY_CATCH":
+                    collect_declarations(statement.attributes.get("catch_body", []))
+                collect_catch_declarations(statement.body)
+                collect_catch_declarations(statement.else_body)
+
+        def collect_declarations(statements):
+            for statement in statements:
+                if statement.statement_type == StatementKind.DECLARE:
+                    for declaration in statement.attributes.get("declarations", []):
+                        if not isinstance(declaration, VariableDeclaration):
+                            continue
+                        initial_value = str(
+                            declaration.initial_value or ""
+                        ).strip().rstrip(";")
+                        if re.fullmatch(
+                            r"ERROR_NUMBER\s*\(\s*\)",
+                            initial_value,
+                            re.IGNORECASE,
+                        ):
+                            error_number_variables.add(
+                                str(declaration.name).removeprefix("@").casefold()
+                            )
+                collect_declarations(statement.body)
+                collect_declarations(statement.else_body)
+                collect_declarations(statement.attributes.get("catch_body", []))
+
+        collect_catch_declarations(procedure.body)
+        if not error_number_variables:
+            return
+
+        def rewrite_values(value):
+            if isinstance(value, Statement):
+                rewritten = deepcopy(value)
+                rewritten.attributes = rewrite_values(value.attributes)
+                rewritten.body = rewrite_values(value.body)
+                rewritten.else_body = rewrite_values(value.else_body)
+                if value.original_sql:
+                    rewritten.original_sql = rewrite_values(value.original_sql)
+                rewritten.metadata = rewrite_values(value.metadata)
+                return rewritten
+            if isinstance(value, RawExpression):
+                rewritten = deepcopy(value)
+                rewritten.source_text = rewrite_values(value.source_text)
+                if value.original_sql:
+                    rewritten.original_sql = rewrite_values(value.original_sql)
+                return rewritten
+            if isinstance(value, str):
+                protected = re.split(
+                    r"('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\r\n]*|/\*[\s\S]*?\*/)",
+                    value,
+                )
+                for index in range(0, len(protected), 2):
+                    for name in error_number_variables:
+                        protected[index] = re.sub(
+                            rf"(?<![A-Za-z0-9_$])@?{re.escape(name)}(?![A-Za-z0-9_$])",
+                            "ERROR_NUMBER()",
+                            protected[index],
+                            flags=re.IGNORECASE,
+                        )
+                return "".join(protected)
+            if isinstance(value, list):
+                return [rewrite_values(item) for item in value]
+            if isinstance(value, dict):
+                return {key: rewrite_values(item) for key, item in value.items()}
+            return value
+
+        def visit(statements):
+            for statement in statements:
+                if statement.attributes.get("handler_type") == "TRY_CATCH":
+                    statement.attributes["catch_body"] = rewrite_values(
+                        statement.attributes.get("catch_body", [])
+                    )
+                visit(statement.body)
+                visit(statement.else_body)
+                if statement.attributes.get("handler_type") != "TRY_CATCH":
+                    visit(statement.attributes.get("catch_body", []))
+
+        visit(procedure.body)
+        procedure.declarations = [
+            declaration
+            for declaration in procedure.declarations
+            if not (
+                isinstance(declaration, VariableDeclaration)
+                and str(declaration.name).removeprefix("@").casefold()
+                in error_number_variables
+            )
+        ]
 
     @classmethod
     def _prepare_json_document_cache(cls, procedure: Procedure) -> dict[str, str]:

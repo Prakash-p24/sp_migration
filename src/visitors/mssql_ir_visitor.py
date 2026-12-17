@@ -483,9 +483,41 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             output_clause = ctx.output_clause()
             if output_clause:
                 if output_clause.INTO():
-                    attributes["unsupported_output_clause"] = self._source_text(
-                        output_clause
+                    output_target = (
+                        output_clause.LOCAL_ID().getText()
+                        if output_clause.LOCAL_ID()
+                        else self._source_text(output_clause.table_name())
+                        if output_clause.table_name()
+                        else None
                     )
+                    if not output_target:
+                        attributes["unsupported_output_clause"] = self._source_text(
+                            output_clause
+                        )
+                    else:
+                        output_columns = (
+                            [
+                                self._source_text(item)
+                                for item in output_clause.column_name_list().id_()
+                            ]
+                            if output_clause.column_name_list()
+                            else None
+                        )
+                        output_sql = self._source_text(output_clause)
+                        source_sql = self._source_text(ctx)
+                        attributes["output_into"] = {
+                            "target": output_target,
+                            "columns": output_columns,
+                            "expressions": [
+                                self._source_text(
+                                    item.expression() or item.asterisk()
+                                )
+                                for item in output_clause.output_dml_list_elem()
+                            ],
+                            "source_sql_without_output": source_sql.replace(
+                                output_sql, "", 1
+                            ),
+                        }
                 else:
                     self._capture_dml_output(ctx, output_clause, attributes)
             execute_context = (
@@ -536,7 +568,38 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             if output_clause:
                 output_sql = self._source_text(output_clause)
                 if output_clause.INTO():
-                    attributes["unsupported_output_clause"] = output_sql
+                    output_target = (
+                        output_clause.LOCAL_ID().getText()
+                        if output_clause.LOCAL_ID()
+                        else self._source_text(output_clause.table_name())
+                        if output_clause.table_name()
+                        else None
+                    )
+                    if not output_target:
+                        attributes["unsupported_output_clause"] = output_sql
+                    else:
+                        output_columns = (
+                            [
+                                self._source_text(item)
+                                for item in output_clause.column_name_list().id_()
+                            ]
+                            if output_clause.column_name_list()
+                            else None
+                        )
+                        source_sql = self._source_text(ctx)
+                        attributes["output_into"] = {
+                            "target": output_target,
+                            "columns": output_columns,
+                            "expressions": [
+                                self._source_text(
+                                    item.expression() or item.asterisk()
+                                )
+                                for item in output_clause.output_dml_list_elem()
+                            ],
+                            "source_sql_without_output": source_sql.replace(
+                                output_sql, "", 1
+                            ),
+                        }
                 else:
                     self._capture_dml_output(ctx, output_clause, attributes)
             return Statement(
