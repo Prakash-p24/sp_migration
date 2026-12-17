@@ -228,6 +228,7 @@ def rewrite_mssql_joined_delete(expression, sqlglot):
         _extract_joined_sources(expression, key, exp)
         for key in ("using", "from_", "this")
         if expression.args.get(key) is not None
+        and expression.args.get(key) is not False
     ]
     selected = next(
         (candidate for candidate in candidates if candidate[4]),
@@ -640,6 +641,43 @@ def apply_mssql_query_handlers(
     )
     options = handler_options or {}
 
+    def normalize_pivot_projection(node):
+        if not isinstance(node, exp.Select):
+            return node
+        pivot_output_names = set()
+        from_clause = node.args.get("from_")
+        if from_clause is not None and isinstance(from_clause.this, exp.Expression):
+            pivot_output_names.update(
+                from_clause.this.meta.get("mssql_pivot_output_names", [])
+            )
+        for join in node.args.get("joins") or []:
+            relation = join.this
+            if isinstance(relation, exp.Expression):
+                pivot_output_names.update(
+                    relation.meta.get("mssql_pivot_output_names", [])
+                )
+        if not pivot_output_names:
+            return node
+
+        normalized_projections = []
+        for projection in node.expressions:
+            source = projection.this if isinstance(projection, exp.Alias) else projection
+            if (
+                isinstance(source, exp.Column)
+                and source.name.casefold() in pivot_output_names
+            ):
+                output_name = source.name.casefold()
+                if isinstance(projection, exp.Alias):
+                    projection = projection.copy()
+                    projection.set("alias", exp.to_identifier(output_name))
+                else:
+                    projection = exp.alias_(
+                        projection.copy(), output_name, quoted=False
+                    )
+            normalized_projections.append(projection)
+        node.set("expressions", normalized_projections)
+        return node
+
     def rewrite(node):
         if isinstance(node, exp.Table) and node.args.get("sample") is not None:
             handler_name = handlers.get("TABLESAMPLE")
@@ -675,7 +713,7 @@ def apply_mssql_query_handlers(
             relation = handler(relation, pivot, exp)
         return relation
 
-    return expression.transform(rewrite)
+    return expression.transform(rewrite).transform(normalize_pivot_projection)
 
 
 def _pivot_handler(source_relation, pivot, exp):
@@ -722,6 +760,7 @@ def _pivot_handler(source_relation, pivot, exp):
 
     group_refs = []
     select_items = []
+    pivot_output_names = []
     for _, output_identifier in group_outputs:
         source_column = exp.Column(
             this=output_identifier.copy(),
@@ -773,6 +812,7 @@ def _pivot_handler(source_relation, pivot, exp):
                 alias=exp.to_identifier(label, quoted=quote_label),
             )
         )
+        pivot_output_names.append(label.casefold())
 
     select = exp.Select(expressions=select_items).from_(source_relation.copy())
     if group_refs:
@@ -780,7 +820,9 @@ def _pivot_handler(source_relation, pivot, exp):
     result_alias = pivot.args.get("alias") or source_relation.args.get("alias")
     if result_alias is None:
         _fail("the PIVOT result must have an alias for outer references.")
-    return exp.Subquery(this=select, alias=result_alias.copy())
+    result = exp.Subquery(this=select, alias=result_alias.copy())
+    result.meta["mssql_pivot_output_names"] = pivot_output_names
+    return result
 
 
 def _unpivot_handler(source_relation, pivot, exp):
