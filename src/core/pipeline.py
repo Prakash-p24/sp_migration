@@ -1,9 +1,11 @@
-"""Coordinates parser, IR visitor, converter, generator and validators."""
+"""Coordinates the registered parser-to-generator path for a dialect pair."""
 
 import logging
 
 from src.core.migration_engine import MigrationNotImplementedError
+from src.core.registry import ComponentRegistry
 from src.converters.mssql_to_postgres.procedure_converter import MSSQLProcedureConverter
+from src.converters.postgres_to_mssql.procedure_converter import PostgreSQLProcedureConverter
 from src.database.migration_history import (
     create_migration_history,
     finish_migration_history,
@@ -11,10 +13,58 @@ from src.database.migration_history import (
 from src.formatters.base import OutputFormattingError
 from src.formatters.registry import output_formatter_registry
 from src.generators.postgres_generator import PostgreSQLGenerator
+from src.generators.mssql_generator import MSSQLGenerator
 from src.parsers.mssql_parser import MSSQLParser
+from src.parsers.postgres_parser import PostgreSQLParser
 from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
+from src.visitors.postgres_ir_visitor import PostgreSQLIRVisitor
 
 logger = logging.getLogger(__name__)
+
+
+SUPPORTED_DIALECTS = frozenset({"mssql", "postgres", "mysql"})
+
+SOURCE_PARSERS = {
+    "mssql": MSSQLParser,
+    "postgres": PostgreSQLParser,
+}
+SOURCE_VISITORS = {
+    "mssql": MSSQLIRVisitor,
+    "postgres": PostgreSQLIRVisitor,
+}
+PAIR_CONVERTERS = {
+    ("mssql", "postgres"): MSSQLProcedureConverter,
+    ("postgres", "mssql"): PostgreSQLProcedureConverter,
+}
+TARGET_GENERATORS = {
+    "postgres": PostgreSQLGenerator,
+    "mssql": MSSQLGenerator,
+}
+
+
+def build_component_registry(
+    source_dialect: str,
+    target_dialect: str,
+) -> ComponentRegistry:
+    """Build a registry containing components selected for one dialect pair."""
+    source = source_dialect.strip().lower()
+    target = target_dialect.strip().lower()
+    registry = ComponentRegistry()
+
+    parser = SOURCE_PARSERS.get(source)
+    visitor = SOURCE_VISITORS.get(source)
+    converter = PAIR_CONVERTERS.get((source, target))
+    generator = TARGET_GENERATORS.get(target)
+
+    if parser is not None:
+        registry.register_parser(source, parser)
+    if visitor is not None:
+        registry.register_visitor(source, visitor)
+    if converter is not None:
+        registry.register_converter(source, target, converter)
+    if generator is not None:
+        registry.register_generator(target, generator)
+    return registry
 
 
 class MigrationHistoryPersistenceError(RuntimeError):
@@ -22,12 +72,18 @@ class MigrationHistoryPersistenceError(RuntimeError):
 
 
 class MigrationPipeline:
+    def __init__(self, component_registry: ComponentRegistry | None = None):
+        self.component_registry = component_registry
+
     def run(
         self,
         source_sql: str,
         source_dialect: str,
         target_dialect: str = "postgres",
+        max_sp: int = 2,
     ):
+        if max_sp < 1:
+            raise ValueError("max_sp must be at least 1.")
         source = source_dialect.strip().lower()
         target = target_dialect.strip().lower()
         migration_id = create_migration_history(source, target, source_sql)
@@ -36,62 +92,93 @@ class MigrationPipeline:
         issues: list[dict[str, object]] = []
 
         try:
-            if source not in {"mssql", "mysql"}:
-                raise ValueError("Unsupported source dialect. Supported values: mssql, mysql.")
-            if target != "postgres":
-                raise ValueError("Unsupported target dialect. Supported value: postgres.")
-            if source == "mysql":
+            if source not in SUPPORTED_DIALECTS:
+                raise ValueError(
+                    "Unsupported source dialect. Supported values: mssql, postgres, mysql."
+                )
+            if target not in SUPPORTED_DIALECTS:
+                raise ValueError(
+                    "Unsupported target dialect. Supported values: mssql, postgres, mysql."
+                )
+
+            registry = self.component_registry or build_component_registry(source, target)
+            path = registry.get_path(source, target)
+            if path is None:
                 raise MigrationNotImplementedError(
-                    "MySQL parsing is not implemented yet because the project does not "
-                    "have a MySQL grammar."
+                    f"Migration from {source} to {target} is not implemented yet."
                 )
 
             stage = "parsing"
-            tree = MSSQLParser().parse(source_sql)
+            tree = path.parser_factory().parse(source_sql)
             stage = "ir_visitation"
-            procedures = MSSQLIRVisitor().visit(tree)
-            logger.info("SQL Server IR generated successfully for procedure %s.", procedures)
+            procedures = path.visitor_factory().visit(tree)
+            for procedure in procedures:
+                procedure.header.target_dialect = target
+            logger.info(
+                "Common IR generated for %s to %s migration: %s",
+                source,
+                target,
+                procedures,
+            )
             if procedures:
                 procedure_names = [self._procedure_name(item) for item in procedures]
                 procedure_name = ", ".join(name for name in procedure_names if name) or None
             if not procedures:
                 raise ValueError(
-                    "The SQL parsed successfully, but it does not contain a "
-                    "CREATE, ALTER, or CREATE OR ALTER procedure."
+                    "The SQL parsed successfully, but it does not contain a supported stored procedure."
                 )
-            if len(procedures) > 1:
-                raise ValueError("Submit one stored procedure per migration request.")
-
-            procedure_name = self._procedure_name(procedures[0]) or procedure_name
-            stage = "ir_conversion"
-            postgres_ir = MSSQLProcedureConverter().convert(procedures[0])
-            logger.info("PostgreSQL IR generated successfully for procedure %s.", postgres_ir)
-            issues.extend(
-                {"severity": "warning", "stage": stage, **warning}
-                for warning in postgres_ir.metadata.get("warnings", [])
-            )
-
-            stage = "sql_generation"
-            # The API targets the generator's default PostgreSQL version.
-            generated_code = PostgreSQLGenerator().generate(postgres_ir)
-            stage = "sql_formatting"
+            if len(procedures) > max_sp:
+                raise ValueError(
+                    f"Request contains {len(procedures)} stored procedures, "
+                    f"which exceeds max_sp={max_sp}."
+                )
             formatter = output_formatter_registry.get(target)
             formatting_issues = []
-            try:
-                converted_code = formatter.format(generated_code)
-            except OutputFormattingError as exc:
-                converted_code = generated_code
-                formatting_issues.append({
-                    "severity": "warning",
-                    "stage": stage,
-                    "code": "OUTPUT_FORMATTING_FAILED",
-                    "message": str(exc),
-                })
-                logger.warning(
-                    "Generated PostgreSQL SQL was retained without formatting for migration %s: %s",
-                    migration_id,
-                    exc,
+            converted_parts = []
+            for procedure in procedures:
+                current_procedure_name = self._procedure_name(procedure)
+                stage = "ir_conversion"
+                target_ir = path.converter_factory().convert(procedure)
+                logger.info(
+                    "%s-target IR generated for procedure %s.",
+                    target,
+                    current_procedure_name or "<unnamed>",
                 )
+                issues.extend(
+                    {
+                        "severity": "warning",
+                        "stage": stage,
+                        "procedure": current_procedure_name,
+                        **warning,
+                    }
+                    for warning in target_ir.metadata.get("warnings", [])
+                )
+
+                stage = "sql_generation"
+                generated_code = path.generator_factory().generate(target_ir)
+                stage = "sql_formatting"
+                try:
+                    converted_part = formatter.format(generated_code)
+                except OutputFormattingError as exc:
+                    converted_part = generated_code
+                    formatting_issues.append({
+                        "severity": "warning",
+                        "stage": stage,
+                        "code": "OUTPUT_FORMATTING_FAILED",
+                        "message": str(exc),
+                    })
+                    logger.warning(
+                        "Generated %s SQL was retained without formatting for migration %s: %s",
+                        target,
+                        migration_id,
+                        exc,
+                    )
+                converted_parts.append(converted_part.strip())
+
+            converted_code = "\n\n".join(
+                part for part in converted_parts if part
+            )
+            stage = "history_success_persistence"
             finish_migration_history(
                 migration_id,
                 status="COMPLETED",
@@ -124,7 +211,6 @@ class MigrationPipeline:
                     f"could not persist its FAILED history status: {history_error}"
                 ) from history_error
             raise
-
         return {
             "status_code": 200,
             "message": (
@@ -136,7 +222,6 @@ class MigrationPipeline:
                 "source": source,
                 "target": target,
                 "converted_code": converted_code
-                # "issues": formatting_issues,
             },
         }
 

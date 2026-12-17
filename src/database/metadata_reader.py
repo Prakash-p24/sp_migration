@@ -13,8 +13,11 @@ _EXECUTABLE_MAPPING_CATEGORIES = {
     "JSON",
     "SYSTEM_VARIABLE",
     "FUNCTION",
+    "FUNCTION_REVERSE",
     "SEQUENCE",
     "IDENTITY_COLUMN",
+    "CONTROL_FLOW",
+    "ERROR_HANDLING",
 }
 _PROTECTED_SQL = re.compile(
     r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\[(?:[^\]]|\]\])*\]"
@@ -42,6 +45,33 @@ class ProcedureMappings:
     source_mappings: dict[str, dict[str, dict[str, Any]]] = field(
         default_factory=dict
     )
+    data_type_ambiguities: dict[str, list[str]] = field(default_factory=dict)
+    data_type_origins: dict[str, str] = field(default_factory=dict)
+    mapping_ambiguities: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    mapping_rules: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _MappingRow:
+    """Mapping row with the four-field iterable expected by existing builders."""
+
+    source_value: str
+    target_value: str | None
+    metadata: dict[str, Any]
+    category_name: str
+    match_type: str = "EXACT"
+    priority: int = 100
+    mapping_id: int = 0
+    is_active: bool = True
+
+    def __iter__(self):
+        yield self.source_value
+        yield self.target_value
+        yield self.metadata
+        yield self.category_name
+
+    def __getitem__(self, index):
+        return tuple(self)[index]
 
 
 def _dialect_codes(source_dialect: str, target_dialect: str) -> tuple[set[str], set[str]]:
@@ -59,39 +89,69 @@ def _load_mapping_rows(
     target_dialect: str,
     source_values: set[str],
     source_sql: str = "",
+    *,
+    direction: str = "forward",
 ):
-    """Fetch exact active mapping rows for requested source constructs."""
+    """Fetch active rows and orient their values for the requested direction."""
     if not source_values and not source_sql:
         return []
+    normalized_direction = direction.strip().lower()
+    if normalized_direction not in {"forward", "reverse"}:
+        raise ValueError("Mapping direction must be 'forward' or 'reverse'.")
 
     from src.database.connection import SessionLocal
     from src.database.models import ConversionCategory, ConversionMapping, RdbmsDialect
 
-    source_codes, target_codes = _dialect_codes(source_dialect, target_dialect)
+    lookup_source = source_dialect
+    lookup_target = target_dialect
+    lookup_column = ConversionMapping.source_value
+    output_source = ConversionMapping.source_value
+    output_target = ConversionMapping.target_value
+    if normalized_direction == "reverse":
+        lookup_source, lookup_target = target_dialect, source_dialect
+        lookup_column = ConversionMapping.target_value
+        output_source = ConversionMapping.target_value
+        output_target = ConversionMapping.source_value
+
+    source_codes, target_codes = _dialect_codes(lookup_source, lookup_target)
     source_model = aliased(RdbmsDialect)
     target_model = aliased(RdbmsDialect)
     requested_filters = []
     if source_values:
+        normalized_source_values = {value.strip().upper() for value in source_values}
         requested_filters.append(
-            func.upper(ConversionMapping.source_value).in_(
-                {value.strip().upper() for value in source_values}
-            )
+            func.upper(lookup_column).in_(normalized_source_values)
         )
+        if normalized_direction == "reverse":
+            # PostgreSQL's parser can emit multiword types without spaces. Match
+            # those spellings to database target values by normalized text shape,
+            # while keeping this fallback limited to DATA_TYPE rows.
+            compact_values = {value.replace(" ", "") for value in normalized_source_values}
+            requested_filters.append(
+                (
+                    func.upper(ConversionCategory.category_name) == "DATA_TYPE"
+                )
+                & func.replace(func.upper(lookup_column), " ", "").in_(compact_values)
+            )
     if source_sql:
         # Fetch candidates by occurrence in the supplied procedure, across
         # categories. Python boundary filtering below removes substring hits.
         requested_filters.append(
             func.upper(literal(source_sql)).like(
-                func.concat("%", func.upper(ConversionMapping.source_value), "%")
+                func.concat("%", func.upper(lookup_column), "%")
             )
         )
 
     statement = (
         select(
-            ConversionMapping.source_value,
-            ConversionMapping.target_value,
+            output_source,
+            output_target,
             ConversionMapping.metadata_,
             ConversionCategory.category_name,
+            ConversionMapping.match_type,
+            ConversionMapping.priority,
+            ConversionMapping.mapping_id,
+            ConversionMapping.is_active,
         )
         .join(
             ConversionCategory,
@@ -110,7 +170,93 @@ def _load_mapping_rows(
         .order_by(ConversionMapping.priority.asc(), ConversionMapping.mapping_id.asc())
     )
     with SessionLocal() as session:
-        return session.execute(statement).all()
+        result = session.execute(statement).all()
+    return [_coerce_mapping_row(row) for row in result]
+
+
+def _coerce_mapping_row(row) -> _MappingRow:
+    """Accept database rows and compact test rows in one representation."""
+    values = tuple(row)
+    defaults = ("EXACT", 100, 0, True)
+    extras = values[4:] + defaults[len(values[4:]):]
+    source, target, metadata, category = values[:4]
+    return _MappingRow(
+        source_value=source,
+        target_value=target,
+        metadata=metadata if isinstance(metadata, dict) else {},
+        category_name=category,
+        match_type=str(extras[0] or "EXACT").upper(),
+        priority=int(extras[1] if extras[1] is not None else 100),
+        mapping_id=int(extras[2] if extras[2] is not None else 0),
+        is_active=bool(extras[3]),
+    )
+
+
+def _resolve_mapping_rows(rows, *, direction: str = "forward"):
+    """Choose unique best-priority mappings and collect unresolved collisions."""
+    grouped: dict[tuple[str, str], list[_MappingRow]] = {}
+    for row in rows:
+        if not row.is_active:
+            continue
+        if (
+            direction.strip().lower() == "reverse"
+            and row.metadata.get("reverse_supported") is not True
+        ):
+            continue
+        key = (row.category_name.strip().upper(), " ".join(row.source_value.strip().upper().split()))
+        grouped.setdefault(key, []).append(row)
+
+    resolved: list[_MappingRow] = []
+    ambiguities: dict[str, dict[str, list[str]]] = {}
+    ambiguous_sources: set[str] = set()
+
+    def rank(row):
+        if direction.strip().lower() == "reverse":
+            reverse_priority = row.metadata.get("reverse_priority")
+            if isinstance(reverse_priority, int):
+                return reverse_priority
+        return row.priority
+
+    for (category, source), candidates in grouped.items():
+        candidates.sort(key=rank)
+        best_rank = rank(candidates[0])
+        best = [row for row in candidates if rank(row) == best_rank]
+        outcomes = {
+            (row.target_value, row.match_type, repr(row.metadata))
+            for row in best
+        }
+        if len(outcomes) > 1:
+            ambiguities.setdefault(category, {})[source] = list(dict.fromkeys(
+                "<NULL>" if row.target_value is None else row.target_value
+                for row in best
+            ))
+            ambiguous_sources.add(source)
+            continue
+        resolved.append(best[0])
+    # Prevent a lower-precedence category from silently supplying a mapping
+    # after the preferred category's reverse result was found ambiguous.
+    resolved = [
+        row for row in resolved
+        if " ".join(row.source_value.strip().upper().split()) not in ambiguous_sources
+    ]
+    return resolved, ambiguities
+
+
+def _build_mapping_rules(rows) -> dict[str, dict[str, dict[str, Any]]]:
+    """Expose selected rows with their match type, priority, and metadata."""
+    rules: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        category = row.category_name.strip().upper()
+        source = " ".join(row.source_value.strip().upper().split())
+        rules.setdefault(category, {})[source] = {
+            "target": row.target_value,
+            "match_type": row.match_type,
+            "priority": row.priority,
+            "mapping_id": row.mapping_id,
+            "metadata": row.metadata,
+            "is_active": row.is_active,
+        }
+    return rules
 
 
 def _normalize_constructs(
@@ -131,6 +277,12 @@ def _normalize_data_types(
         base_match = re.match(r"^([A-Z_][A-Z0-9_ ]*)\s*\(", normalized)
         if base_match:
             lookup_types.add(" ".join(base_match.group(1).split()))
+        # PostgreSQL spells the unqualified timestamp type with an optional
+        # time-zone clause; seed mappings may use the shorter canonical key.
+        if normalized == "TIMESTAMP WITHOUT TIME ZONE":
+            lookup_types.add("TIMESTAMP")
+        if normalized == "TIMESTAMP WITH TIME ZONE":
+            lookup_types.add("TIMESTAMP WITH TIME ZONE")
     return lookup_types
 
 
@@ -229,9 +381,25 @@ def _matching_rows(rows, requested: set[str], category: str | None = None):
 
 def _build_data_type_mappings(rows, requested: set[str]) -> dict[str, str]:
     mappings = {}
-    for source_value, target_value, _, _ in _matching_rows(
-        rows, requested, "DATA_TYPE"
-    ):
+    normalized_requested = {" ".join(value.strip().upper().split()) for value in requested}
+    compact_requested = {value.replace(" ", "") for value in normalized_requested}
+    selected = []
+    for row in rows:
+        source_value, _, _, category = row
+        source = " ".join(source_value.strip().upper().split())
+        if category.strip().upper() == "DATA_TYPE" and source in normalized_requested:
+            selected.append(row)
+    selected_sources = {
+        " ".join(row[0].strip().upper().split()) for row in selected
+    }
+    selected.extend(
+        row
+        for row in rows
+        if row[3].strip().upper() == "DATA_TYPE"
+        and " ".join(row[0].strip().upper().split()).replace(" ", "") in compact_requested
+        and " ".join(row[0].strip().upper().split()) not in selected_sources
+    )
+    for source_value, target_value, _, _ in selected:
         if target_value is not None:
             normalized = " ".join(source_value.strip().upper().split())
             mappings.setdefault(normalized, target_value.strip())
@@ -317,13 +485,24 @@ def _is_operator_token(value: str) -> bool:
     return bool(re.fullmatch(r"[!<>=~^&#|+*/%\-]+", value.strip()))
 
 
-def _build_operator_mappings(rows) -> dict[str, str]:
+def _build_operator_mappings(
+    rows, *, direction: str = "forward"
+) -> dict[str, str]:
+    reverse = direction.strip().lower() == "reverse"
     mappings = {}
-    for source_value, target_value, _, _ in rows:
+    for source_value, target_value, metadata, category_name in rows:
+        if category_name.strip().upper() != "OPERATOR":
+            continue
         if target_value is None:
             continue
         source = source_value.strip().upper()
         target = target_value.strip()
+        if reverse:
+            if not isinstance(metadata, dict) or metadata.get("reverse_supported") is not True:
+                continue
+            target = str(metadata.get("reverse_target") or "").strip()
+            if not target:
+                continue
         if _is_operator_token(source) and _is_operator_token(target):
             mappings.setdefault(source, target)
     return mappings
@@ -388,16 +567,37 @@ def _temp_table_values_in_sql(sql: str) -> set[str]:
     return requested
 
 
-def _build_function_rules(rows, requested_values: set[str]):
-    from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
+def _build_function_rules(
+    rows, requested_values: set[str], *, direction: str = "forward"
+):
+    if direction == "reverse":
+        from src.converters.postgres_to_mssql.function_handlers import REGISTERED_HANDLERS
+
+        preferred_category = "FUNCTION_REVERSE"
+        implemented_handlers = REGISTERED_HANDLERS
+    else:
+        from src.converters.mssql_to_postgres.function_handlers import IMPLEMENTED_HANDLERS
+
+        preferred_category = "FUNCTION"
+        implemented_handlers = IMPLEMENTED_HANDLERS
 
     mappings: dict[str, str] = {}
     handlers: dict[str, str] = {}
     handler_required: set[str] = set()
     handler_options: dict[str, dict[str, Any]] = {}
-    for source_value, target_value, mapping_metadata, _ in _matching_rows(
-        rows, requested_values, "FUNCTION"
-    ):
+    function_rows = list(_matching_rows(rows, requested_values, preferred_category))
+    if direction == "reverse":
+        # Reuse database-seeded identity mappings from the shared FUNCTION
+        # category in reverse. Specialized PostgreSQL handlers above remain
+        # first choice; only unchanged function-name pairs are safe to invert.
+        for row in _matching_rows(rows, requested_values, "FUNCTION"):
+            source_name = row[0].strip().upper().removesuffix("()")
+            target_value = str(row[1] or "").strip()
+            target_name = target_value.upper().removesuffix("()")
+            if source_name and source_name == target_name:
+                function_rows.append(row)
+
+    for source_value, target_value, mapping_metadata, _ in function_rows:
         source_name = source_value.strip().upper().removesuffix("()")
         target = target_value.strip() if target_value else None
         handler_name = (mapping_metadata or {}).get("handler_name")
@@ -405,7 +605,7 @@ def _build_function_rules(rows, requested_values: set[str]):
         direct_target = bool((mapping_metadata or {}).get("direct_target"))
         supported_handler = (
             handler_name is not None
-            and handler_name.casefold() in IMPLEMENTED_HANDLERS
+            and handler_name.casefold() in implemented_handlers
         )
         simple_function_target = bool(
             target and re.fullmatch(r"[A-Za-z_][\w$]*\s*(?:\(\s*\))?", target)
@@ -443,8 +643,17 @@ def load_procedure_mappings(
     functions: set[str] | list[str] | tuple[str, ...],
     source_constructs: set[str] | list[str] | tuple[str, ...] = (),
     source_sql: str = "",
+    direction: str = "forward",
 ) -> ProcedureMappings:
-    """Load all mappings used by a procedure with one database query."""
+    """Load procedure mappings in the requested mapping direction.
+
+    Reverse mode matches requested constructs against stored target values and
+    returns the stored source values.
+    """
+    direction = direction.strip().lower()
+    if direction not in {"forward", "reverse"}:
+        raise ValueError("Mapping direction must be 'forward' or 'reverse'.")
+
     data_type_values = _normalize_data_types(source_types)
     syntax_values = _normalize_constructs(syntax_constructs)
     output_values = _normalize_constructs(outputs)
@@ -466,7 +675,9 @@ def load_procedure_mappings(
         target_dialect,
         requested_values,
         source_sql=source_sql,
+        direction=direction,
     )
+    rows, mapping_ambiguities = _resolve_mapping_rows(rows, direction=direction)
 
     logger.info(
         "Loaded mapping rows  '%s'", rows)
@@ -474,6 +685,10 @@ def load_procedure_mappings(
     data_type_values.update(
         _source_values_in_sql(source_sql, rows, {"DATA_TYPE"})
     )
+    data_types = _build_data_type_mappings(rows, data_type_values)
+    data_type_ambiguities = mapping_ambiguities.get("DATA_TYPE", {})
+    mapping_origin = "reverse" if direction == "reverse" else "direct"
+    data_type_origins = {source: mapping_origin for source in data_types}
     source_constructs = _source_values_in_sql(
         source_sql, rows, _EXECUTABLE_MAPPING_CATEGORIES
     )
@@ -488,16 +703,18 @@ def load_procedure_mappings(
         function_handlers,
         handler_required,
         function_handler_options,
-    ) = _build_function_rules(rows, function_values)
+    ) = _build_function_rules(rows, function_values, direction=direction)
     syntax_mappings, syntax_metadata = _build_syntax_rules(rows, syntax_values)
     return ProcedureMappings(
-        data_types=_build_data_type_mappings(rows, data_type_values),
+        data_types=data_types,
+        data_type_ambiguities=data_type_ambiguities,
+        data_type_origins=data_type_origins,
         typed_default_mappings=_build_typed_default_mappings(rows, data_type_values),
         syntax=syntax_mappings,
         syntax_metadata=syntax_metadata,
         construct_metadata=construct_metadata,
         outputs=_build_output_mappings(rows, output_values),
-        operator_mappings=_build_operator_mappings(rows),
+        operator_mappings=_build_operator_mappings(rows, direction=direction),
         function_mappings=function_mappings,
         function_handlers=function_handlers,
         handler_required=handler_required,
@@ -505,4 +722,6 @@ def load_procedure_mappings(
         compound_assignment_mappings=_build_compound_assignment_mappings(rows),
         temp_table_rules=_build_temp_table_rules(rows),
         source_mappings=source_mappings,
+        mapping_ambiguities=mapping_ambiguities,
+        mapping_rules=_build_mapping_rules(rows),
     )

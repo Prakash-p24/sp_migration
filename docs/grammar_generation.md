@@ -1,6 +1,7 @@
 # ANTLR Grammar Generation
 
-The MSSQL parser is generated from the grammar in `src/grammar/mssql`. Keep
+The MSSQL and PostgreSQL parsers are generated from the grammars in
+`src/grammar/mssql` and `src/grammar/postgres`. Keep
 the ANTLR generator JAR and Python runtime on the same version; this project
 uses ANTLR `4.13.2` and includes the matching JAR at
 `src/antlr-4.13.2-complete.jar`.
@@ -22,48 +23,69 @@ is included at `src/antlr-4.13.2-complete.jar`.
 The Python runtime is already pinned in `pyproject.toml`. Install project
 dependencies with `poetry install`; do not add a second runtime version.
 
-From the repository root in PowerShell, run:
+From the repository root, use either the combined `.cmd` launcher or the
+PowerShell command for the dialect you need.
+
+PostgreSQL, using the `.cmd` launcher:
+
+```text
+.\scripts\generate_parser.cmd postgres
+```
+
+MSSQL, using the `.cmd` launcher:
+
+```text
+.\scripts\generate_parser.cmd mssql
+```
+
+If no dialect argument is supplied, the launcher defaults to PostgreSQL. It
+first tries the matching PowerShell script with a process-scoped execution
+policy bypass. If that fails, it runs ANTLR directly from the command file.
+Each path generates the lexer first, then the parser using the lexer token
+vocabulary. Generated Python modules are written to the matching dialect
+directory under `src/generated`.
+
+## PowerShell alternatives
+
+To run either generator directly from PowerShell, use the matching command
+below. `-ExecutionPolicy Bypass` applies only to that PowerShell process and
+does not change the machine or user policy.
 
 ```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\generate_postgres_parser.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\generate_mssql_parser.ps1
+```
+
+Alternatively, in the current PowerShell window, set the policy for that
+process and run the selected script as a separate command:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\scripts\generate_postgres_parser.ps1
+# Or, to generate MSSQL instead:
 .\scripts\generate_mssql_parser.ps1
 ```
 
-The script generates the lexer first, then the parser using the lexer token
-vocabulary. Generated Python modules are written to `src/generated/mssql`.
+Do not append the script path to the `Set-ExecutionPolicy` command; run it on
+the next line as shown.
 Edit the `.g4` grammar files; do not hand-edit generated Python, token, or
 interpreter files. Regeneration may replace those files.
 
-If PowerShell cannot find the script, run this from the repository root:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\generate_mssql_parser.ps1
-```
-
-If the script cannot locate Java, run the generator commands directly with
-your installed `java.exe` path. Replace the example JDK folder if yours differs:
-
-```powershell
-$Java = "C:\Program Files\Eclipse Adoptium\jdk-25.0.5.10002-hotspot\bin\java.exe"
-$Root = (Get-Location).Path
-$Jar = Join-Path $Root "src\antlr-4.13.2-complete.jar"
-$Grammar = Join-Path $Root "src\grammar\mssql"
-$Output = Join-Path $Root "src\generated\mssql"
-New-Item -ItemType Directory -Force -Path $Output | Out-Null
-Push-Location $Grammar
-try {
-    & $Java -jar $Jar -Dlanguage=Python3 -visitor -no-listener -o $Output TSqlLexer.g4
-    if ($LASTEXITCODE -ne 0) { throw "Lexer generation failed." }
-    & $Java -jar $Jar -Dlanguage=Python3 -visitor -no-listener -lib $Output -o $Output TSqlParser.g4
-    if ($LASTEXITCODE -ne 0) { throw "Parser generation failed." }
-}
-finally {
-    Pop-Location
-}
-```
+The launcher discovers Java on `PATH` or under the standard Eclipse Adoptium
+installation directory. If neither the PowerShell path nor direct ANTLR
+fallback succeeds, the launcher prints the failing step and exits with a
+nonzero status.
 
 The generated Python modules are needed at runtime. The grammar sources,
 ANTLR JAR, `.tokens`, and `.interp` files are generation assets and can be
 omitted from a runtime image only if generation is not performed there.
+The PostgreSQL generated lexer and parser also require the handwritten
+`PostgreSQLLexerBase.py` and `PostgreSQLParserBase.py` runtime support modules
+in `src/generated/postgres`; keep these files when packaging the application.
+The PostgreSQL grammar captures routine bodies as strings. The PostgreSQL IR
+visitor structurally parses common PL/pgSQL blocks, declarations, conditionals,
+loops, exception handlers, and statements from that text; unrecognized
+constructs remain explicit unsupported IR nodes for review.
 
 There is no MySQL grammar in this repository. The MySQL parser-generation
 script is a placeholder and intentionally exits with an explanatory error.

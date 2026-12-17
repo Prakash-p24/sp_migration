@@ -1,0 +1,866 @@
+"""Semantic SQLGlot AST rewrites for PostgreSQL built-in functions targeting MSSQL."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Callable, NamedTuple
+
+from src.converters.postgres_to_mssql.datatype_converter import PostgreSQLDataTypeConverter
+
+
+class FunctionHandlerError(ValueError):
+    """Raised when a PostgreSQL function call cannot be safely mapped to T-SQL."""
+
+
+class _FunctionCall(NamedTuple):
+    source_name: str
+    arguments: list[Any]
+    exp: Any
+    sqlglot: Any
+    options: dict[str, Any]
+    datatype_converter: PostgreSQLDataTypeConverter
+
+
+def _parse_tsql(template: str, sqlglot):
+    return sqlglot.parse_one(template, read="tsql")
+
+
+def _substitute(template, replacements: dict[str, Any], exp):
+    return template.transform(
+        lambda item: replacements[item.name].copy()
+        if isinstance(item, exp.Column) and item.name in replacements
+        else item
+    )
+
+
+def apply_postgres_function_handler(
+    node,
+    handlers: dict[str, str],
+    aliases: dict[str, str],
+    sqlglot,
+    matched: set[str],
+    handler_options: dict[str, dict[str, Any]] | None = None,
+    datatype_converter: PostgreSQLDataTypeConverter | None = None,
+):
+    """Rewrite a marked PostgreSQL function call using its registered MSSQL handler."""
+    exp = sqlglot.exp
+    if not isinstance(node, exp.Anonymous):
+        return node
+    source_name = aliases.get(str(node.this).upper())
+    if source_name is None:
+        return node
+    handler_name = handlers.get(source_name)
+    if not handler_name:
+        return node
+    matched.add(source_name)
+
+    handler = _HANDLER_REGISTRY.get(handler_name.casefold())
+    options = (handler_options or {}).get(source_name, {})
+    if handler is None:
+        raise FunctionHandlerError(
+            f"No MSSQL function handler is registered for {source_name} ({handler_name!r})."
+        )
+    if isinstance(handler, str):
+        raise FunctionHandlerError(options.get("unsupported_reason") or handler)
+
+    converter = datatype_converter or PostgreSQLDataTypeConverter()
+    arguments = [
+        argument.transform(
+            lambda child: apply_postgres_function_handler(
+                child,
+                handlers,
+                aliases,
+                sqlglot,
+                matched,
+                handler_options,
+                converter,
+            )
+        )
+        if isinstance(argument, exp.Expression)
+        else argument
+        for argument in node.expressions
+    ]
+    return handler(
+        _FunctionCall(
+            source_name=source_name,
+            arguments=arguments,
+            exp=exp,
+            sqlglot=sqlglot,
+            options=options,
+            datatype_converter=converter,
+        )
+    )
+
+
+def _extract_literal_string(node, exp) -> str | None:
+    if isinstance(node, exp.Literal) and node.is_string:
+        return str(node.this)
+    if isinstance(node, (exp.Var, exp.Identifier)):
+        return str(node.this)
+    if isinstance(node, exp.Column) and not node.table:
+        return str(node.name)
+    return None
+
+
+def _zero_arg_function(target: str) -> Callable[[_FunctionCall], Any]:
+    def handler(call: _FunctionCall):
+        if call.arguments:
+            raise FunctionHandlerError(f"{call.source_name} does not accept arguments.")
+        return _parse_tsql(target, call.sqlglot)
+
+    return handler
+
+
+def _date_trunc(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError("DATE_TRUNC requires unit and date/timestamp arguments.")
+    raw_unit = _extract_literal_string(args[0], exp)
+    if raw_unit is None:
+        raise FunctionHandlerError("DATE_TRUNC requires a literal precision unit for T-SQL DATETRUNC.")
+    unit_map = call.options.get("unit_map")
+    if not isinstance(unit_map, dict):
+        raise FunctionHandlerError("DATE_TRUNC requires unit_map in database handler metadata.")
+    unit = unit_map.get(raw_unit.strip().lower())
+    if unit is None:
+        raise FunctionHandlerError(f"Unsupported PostgreSQL DATE_TRUNC unit {raw_unit!r} for T-SQL.")
+    return _substitute(
+        _parse_tsql(f"DATETRUNC({unit}, __dt)", sqlglot),
+        {"__dt": args[1]},
+        exp,
+    )
+
+
+def _date_part(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError(f"{call.source_name} requires field and source arguments.")
+    raw_unit = _extract_literal_string(args[0], exp)
+    if raw_unit is None:
+        raise FunctionHandlerError(f"{call.source_name} requires a literal field name for T-SQL DATEPART.")
+    unit_key = raw_unit.strip().lower()
+    special_unit_map = call.options.get("special_unit_map", {})
+    if not isinstance(special_unit_map, dict):
+        raise FunctionHandlerError("DATE_PART special_unit_map must be an object in handler metadata.")
+    special_template = special_unit_map.get(unit_key)
+    if special_template:
+        return _substitute(
+            _parse_tsql(str(special_template), sqlglot),
+            {"__dt": args[1]},
+            exp,
+        )
+    unit_map = call.options.get("unit_map")
+    if not isinstance(unit_map, dict):
+        raise FunctionHandlerError("DATE_PART requires unit_map in database handler metadata.")
+    tsql_unit = unit_map.get(unit_key)
+    if tsql_unit is None:
+        raise FunctionHandlerError(f"Unsupported PostgreSQL date part {raw_unit!r} for T-SQL.")
+    return _substitute(
+        _parse_tsql(f"DATEPART({tsql_unit}, __dt)", sqlglot),
+        {"__dt": args[1]},
+        exp,
+    )
+
+
+def _make_date(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 3:
+        raise FunctionHandlerError("MAKE_DATE requires year, month, and day arguments.")
+    return exp.Anonymous(this="DATEFROMPARTS", expressions=[arg.copy() for arg in args])
+
+
+def _make_time(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 3:
+        raise FunctionHandlerError("MAKE_TIME requires hour, minute, and second arguments.")
+    return _substitute(
+        _parse_tsql("TIMEFROMPARTS(__h, __m, CAST(__s AS INT), 0, 0)", sqlglot),
+        {"__h": args[0], "__m": args[1], "__s": args[2]},
+        exp,
+    )
+
+
+def _make_timestamp(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 6:
+        raise FunctionHandlerError(
+            "MAKE_TIMESTAMP requires year, month, day, hour, minute, and second arguments."
+        )
+    return _substitute(
+        _parse_tsql(
+            "DATETIME2FROMPARTS(__y, __mo, __d, __h, __mi, CAST(__s AS INT), 0, 0)",
+            sqlglot,
+        ),
+        {
+            "__y": args[0],
+            "__mo": args[1],
+            "__d": args[2],
+            "__h": args[3],
+            "__mi": args[4],
+            "__s": args[5],
+        },
+        exp,
+    )
+
+
+def _make_timestamptz(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {6, 7}:
+        raise FunctionHandlerError(
+            "MAKE_TIMESTAMPTZ requires year, month, day, hour, minute, second, and optional timezone."
+        )
+    return _substitute(
+        _parse_tsql(
+            "CAST(DATETIME2FROMPARTS(__y, __mo, __d, __h, __mi, CAST(__s AS INT), 0, 0) AS DATETIMEOFFSET)",
+            sqlglot,
+        ),
+        {
+            "__y": args[0],
+            "__mo": args[1],
+            "__d": args[2],
+            "__h": args[3],
+            "__mi": args[4],
+            "__s": args[5],
+        },
+        exp,
+    )
+
+
+def _translate_pg_datetime_format_to_dotnet(
+    pg_format: str, token_map: list[list[str]] | list[tuple[str, str]]
+) -> str:
+    if any(
+        not isinstance(token, (list, tuple))
+        or len(token) != 2
+        or not all(isinstance(part, str) and part for part in token)
+        for token in token_map
+    ):
+        raise FunctionHandlerError("TO_CHAR token_map entries must be non-empty string pairs.")
+    result = []
+    index = 0
+    while index < len(pg_format):
+        if pg_format[index] == '"':
+            end = pg_format.find('"', index + 1)
+            if end > index:
+                result.append("'" + pg_format[index + 1:end].replace("'", "\\'") + "'")
+                index = end + 1
+                continue
+        matched = False
+        for pg_tok, dotnet_tok in token_map:
+            if pg_format.startswith(pg_tok, index):
+                result.append(dotnet_tok)
+                index += len(pg_tok)
+                matched = True
+                break
+        if not matched:
+            result.append(pg_format[index])
+            index += 1
+    return "".join(result)
+
+
+def _to_char(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError("TO_CHAR requires a value and a format pattern.")
+    fmt_str = _extract_literal_string(args[1], exp)
+    if fmt_str is None:
+        return exp.Anonymous(this="FORMAT", expressions=[args[0].copy(), args[1].copy()])
+    normalized = " ".join(fmt_str.strip().split())
+    style_map = call.options.get("style_map")
+    token_map = call.options.get("token_map")
+    if (
+        not isinstance(style_map, dict)
+        or not isinstance(token_map, list)
+        or not all(isinstance(key, str) for key in style_map)
+    ):
+        raise FunctionHandlerError(
+            "TO_CHAR requires style_map and token_map in database handler metadata."
+        )
+    style = style_map.get(normalized.upper())
+    if style is not None:
+        return _substitute(
+            _parse_tsql(f"CONVERT(NVARCHAR(30), __val, {style})", sqlglot),
+            {"__val": args[0]},
+            exp,
+        )
+    # Check simple numeric format like FM999,999.00 or 999.00
+    if re.fullmatch(r"(?:FM|L)?[90G,D.]+(?:EEEE|%)?", normalized, re.IGNORECASE):
+        if "EEEE" in normalized.upper():
+            precision = normalized.split(".")[1].count("0") if "." in normalized else 6
+            dotnet_fmt = f"E{precision}"
+        elif "," in normalized or "G" in normalized.upper():
+            precision = normalized.split(".")[1].count("0") if "." in normalized else 2
+            dotnet_fmt = f"N{precision}"
+        else:
+            precision = normalized.split(".")[1].count("0") if "." in normalized else 2
+            dotnet_fmt = f"F{precision}"
+        return _substitute(
+            _parse_tsql(f"FORMAT(__val, '{dotnet_fmt}')", sqlglot),
+            {"__val": args[0]},
+            exp,
+        )
+
+    dotnet_fmt = _translate_pg_datetime_format_to_dotnet(fmt_str, token_map)
+    return exp.Anonymous(
+        this="FORMAT",
+        expressions=[args[0].copy(), exp.Literal.string(dotnet_fmt)],
+    )
+
+
+def _to_date_or_timestamp(target_type: str) -> Callable[[_FunctionCall], Any]:
+    def handler(call: _FunctionCall):
+        args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+        if len(args) not in {1, 2}:
+            raise FunctionHandlerError(
+                f"{call.source_name} requires a text value and optional format string."
+            )
+        if len(args) == 2:
+            style_map = call.options.get("style_map")
+            if not isinstance(style_map, dict):
+                raise FunctionHandlerError(
+                    f"{call.source_name} requires style_map in database handler metadata."
+                )
+            fmt_str = _extract_literal_string(args[1], exp)
+            if fmt_str is not None:
+                style = style_map.get(" ".join(fmt_str.strip().split()).upper())
+                if style is not None:
+                    return _substitute(
+                        _parse_tsql(f"CONVERT({target_type}, __val, {style})", sqlglot),
+                        {"__val": args[0]},
+                        exp,
+                    )
+        return _substitute(
+            _parse_tsql(f"CAST(__val AS {target_type})", sqlglot),
+            {"__val": args[0]},
+            exp,
+        )
+
+    return handler
+
+
+def _strpos(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("STRPOS/POSITION requires string and substring arguments.")
+    # PostgreSQL STRPOS(haystack, needle) -> T-SQL CHARINDEX(needle, haystack)
+    return exp.Anonymous(this="CHARINDEX", expressions=[args[1].copy(), args[0].copy()])
+
+
+def _substr(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) == 2:
+        return exp.Anonymous(
+            this="SUBSTRING",
+            expressions=[args[0].copy(), args[1].copy(), exp.Literal.number(2147483647)],
+        )
+    if len(args) == 3:
+        return exp.Anonymous(
+            this="SUBSTRING",
+            expressions=[args[0].copy(), args[1].copy(), args[2].copy()],
+        )
+    raise FunctionHandlerError(f"{call.source_name} requires 2 or 3 arguments.")
+
+
+def _length(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 1:
+        raise FunctionHandlerError(f"{call.source_name} requires 1 argument.")
+    return exp.Anonymous(this="LEN", expressions=[args[0].copy()])
+
+
+def _octet_length(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 1:
+        raise FunctionHandlerError("OCTET_LENGTH requires 1 argument.")
+    return exp.Anonymous(this="DATALENGTH", expressions=[args[0].copy()])
+
+
+def _btrim(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) == 1:
+        return exp.Anonymous(this="TRIM", expressions=[args[0].copy()])
+    if len(args) == 2:
+        return _substitute(
+            _parse_tsql("TRIM(__chars FROM __text)", sqlglot),
+            {"__chars": args[1], "__text": args[0]},
+            exp,
+        )
+    raise FunctionHandlerError("BTRIM requires 1 or 2 arguments.")
+
+
+def _lpad(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError("LPAD requires string, length, and optional fill arguments.")
+    fill = args[2] if len(args) == 3 else exp.Literal.string(" ")
+    template = (
+        "CASE WHEN LEN(CAST(__s AS NVARCHAR(MAX))) >= __len "
+        "THEN LEFT(CAST(__s AS NVARCHAR(MAX)), __len) "
+        "ELSE RIGHT(REPLICATE(__fill, __len) + CAST(__s AS NVARCHAR(MAX)), __len) END"
+    )
+    return _substitute(
+        _parse_tsql(template, sqlglot),
+        {"__s": args[0], "__len": args[1], "__fill": fill},
+        exp,
+    )
+
+
+def _rpad(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError("RPAD requires string, length, and optional fill arguments.")
+    fill = args[2] if len(args) == 3 else exp.Literal.string(" ")
+    template = "LEFT(CAST(__s AS NVARCHAR(MAX)) + REPLICATE(__fill, __len), __len)"
+    return _substitute(
+        _parse_tsql(template, sqlglot),
+        {"__s": args[0], "__len": args[1], "__fill": fill},
+        exp,
+    )
+
+
+def _repeat(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("REPEAT requires string and count arguments.")
+    return exp.Anonymous(this="REPLICATE", expressions=[args[0].copy(), args[1].copy()])
+
+
+def _overlay(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) not in {3, 4}:
+        raise FunctionHandlerError("OVERLAY requires source, replacement, start, and optional length.")
+    length = args[3] if len(args) == 4 else exp.Anonymous(this="LEN", expressions=[args[1].copy()])
+    return exp.Anonymous(
+        this="STUFF",
+        expressions=[args[0].copy(), args[2].copy(), length.copy(), args[1].copy()],
+    )
+
+
+def _split_part(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 3:
+        raise FunctionHandlerError("SPLIT_PART requires string, delimiter, and index arguments.")
+    return _substitute(
+        _parse_tsql(
+            "(SELECT value FROM STRING_SPLIT(__s, __delim, 1) WHERE ordinal = __idx)",
+            sqlglot,
+        ),
+        {"__s": args[0], "__delim": args[1], "__idx": args[2]},
+        exp,
+    )
+
+
+def _string_to_split(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) not in {2, 3}:
+        raise FunctionHandlerError(f"{call.source_name} requires string and delimiter arguments.")
+    return exp.Anonymous(this="STRING_SPLIT", expressions=[args[0].copy(), args[1].copy()])
+
+
+def _chr(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 1:
+        raise FunctionHandlerError("CHR requires 1 integer argument.")
+    if isinstance(args[0], exp.Literal) and not args[0].is_string:
+        try:
+            if int(args[0].this) > 255:
+                return exp.Anonymous(this="NCHAR", expressions=[args[0].copy()])
+        except (TypeError, ValueError):
+            pass
+    return exp.Anonymous(this="CHAR", expressions=[args[0].copy()])
+
+
+def _ceil(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 1:
+        raise FunctionHandlerError("CEIL requires 1 numeric argument.")
+    return exp.Anonymous(this="CEILING", expressions=[args[0].copy()])
+
+
+def _trunc(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) == 1:
+        return exp.Anonymous(
+            this="ROUND",
+            expressions=[args[0].copy(), exp.Literal.number(0), exp.Literal.number(1)],
+        )
+    if len(args) == 2:
+        return exp.Anonymous(
+            this="ROUND",
+            expressions=[args[0].copy(), args[1].copy(), exp.Literal.number(1)],
+        )
+    raise FunctionHandlerError("TRUNC requires 1 or 2 arguments.")
+
+
+def _mod(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("MOD requires 2 arguments.")
+    return exp.Paren(this=exp.Mod(this=args[0].copy(), expression=args[1].copy()))
+
+
+def _ln(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 1:
+        raise FunctionHandlerError("LN requires 1 argument.")
+    return exp.Anonymous(this="LOG", expressions=[args[0].copy()])
+
+
+def _log(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) == 1:
+        return exp.Anonymous(this="LOG10", expressions=[args[0].copy()])
+    if len(args) == 2:
+        # PostgreSQL LOG(base, x) -> T-SQL LOG(x, base)
+        return exp.Anonymous(this="LOG", expressions=[args[1].copy(), args[0].copy()])
+    raise FunctionHandlerError("LOG requires 1 or 2 arguments.")
+
+
+def _atan2(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("ATAN2 requires 2 arguments.")
+    return exp.Anonymous(this="ATN2", expressions=[args[0].copy(), args[1].copy()])
+
+
+def _random(call: _FunctionCall):
+    if call.arguments:
+        raise FunctionHandlerError("RANDOM does not accept arguments.")
+    return call.exp.Anonymous(this="RAND", expressions=[])
+
+
+def _gen_random_uuid(call: _FunctionCall):
+    if call.arguments:
+        raise FunctionHandlerError(f"{call.source_name} does not accept arguments.")
+    return call.exp.Anonymous(this="NEWID", expressions=[])
+
+
+def _md5(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 1:
+        raise FunctionHandlerError("MD5 requires 1 argument.")
+    return _substitute(
+        _parse_tsql(
+            "LOWER(CONVERT(VARCHAR(32), HASHBYTES('MD5', CAST(__val AS VARCHAR(MAX))), 2))",
+            sqlglot,
+        ),
+        {"__val": args[0]},
+        exp,
+    )
+
+
+def _digest(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 2:
+        raise FunctionHandlerError("DIGEST requires data and algorithm arguments.")
+    alg_map = {
+        "md5": "MD5",
+        "sha1": "SHA1",
+        "sha": "SHA1",
+        "sha256": "SHA2_256",
+        "sha512": "SHA2_512",
+    }
+    alg = _extract_literal_string(args[1], exp)
+    if alg is None or alg.strip().lower() not in alg_map:
+        raise FunctionHandlerError(f"Unsupported DIGEST algorithm {alg!r} for T-SQL HASHBYTES.")
+    return exp.Anonymous(
+        this="HASHBYTES",
+        expressions=[exp.Literal.string(alg_map[alg.strip().lower()]), args[0].copy()],
+    )
+
+
+def _pg_input_is_valid(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 2:
+        raise FunctionHandlerError("PG_INPUT_IS_VALID requires input and type name arguments.")
+    target_type_name = _extract_literal_string(args[1], exp)
+    if target_type_name is None:
+        raise FunctionHandlerError("PG_INPUT_IS_VALID requires a literal type name.")
+    normalized = target_type_name.strip().upper()
+    if normalized in {"JSON", "JSONB"}:
+        return exp.Anonymous(this="ISJSON", expressions=[args[0].copy()])
+    if normalized in {"NUMERIC", "DECIMAL", "INT", "INTEGER", "BIGINT", "SMALLINT", "FLOAT", "REAL"}:
+        mapped_type, found = call.datatype_converter.convert_with_status(normalized)
+        tsql_type = mapped_type if found else "FLOAT"
+        return _substitute(
+            _parse_tsql(
+                f"CASE WHEN TRY_CAST(__val AS {tsql_type}) IS NOT NULL THEN 1 ELSE 0 END",
+                sqlglot,
+            ),
+            {"__val": args[0]},
+            exp,
+        )
+    mapped_type, found = call.datatype_converter.convert_with_status(normalized)
+    if not found:
+        raise FunctionHandlerError(f"PG_INPUT_IS_VALID type {target_type_name!r} has no T-SQL mapping.")
+    return _substitute(
+        _parse_tsql(
+            f"CASE WHEN TRY_CAST(__val AS {mapped_type}) IS NOT NULL THEN 1 ELSE 0 END",
+            sqlglot,
+        ),
+        {"__val": args[0]},
+        exp,
+    )
+
+
+def _build_json_path_from_args(path_args: list[Any], exp) -> str:
+    parts = ["$"]
+    for item in path_args:
+        raw = _extract_literal_string(item, exp)
+        if raw is None:
+            if isinstance(item, exp.Literal) and not item.is_string:
+                parts.append(f"[{item.this}]")
+                continue
+            raise FunctionHandlerError("Dynamic JSON path segments are not supported in T-SQL JSON path literals.")
+        if raw.isdigit():
+            parts.append(f"[{raw}]")
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", raw):
+            parts.append(f".{raw}")
+        else:
+            escaped = raw.replace('"', '\\"')
+            parts.append(f'."{escaped}"')
+    return "".join(parts)
+
+
+def _json_extract_path(function_name: str) -> Callable[[_FunctionCall], Any]:
+    def handler(call: _FunctionCall):
+        args, exp = call.arguments, call.exp
+        if not args:
+            raise FunctionHandlerError(f"{call.source_name} requires a JSON document argument.")
+        json_path = _build_json_path_from_args(args[1:], exp)
+        return exp.Anonymous(
+            this=function_name,
+            expressions=[args[0].copy(), exp.Literal.string(json_path)],
+        )
+
+    return handler
+
+
+def _jsonb_set(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) not in {3, 4}:
+        raise FunctionHandlerError("JSONB_SET requires target, path, and new value arguments.")
+    path_expr = args[1]
+    if isinstance(path_expr, exp.Array):
+        json_path = _build_json_path_from_args(path_expr.expressions, exp)
+    else:
+        raw = _extract_literal_string(path_expr, exp)
+        if raw is None:
+            raise FunctionHandlerError("JSONB_SET requires a literal path array for T-SQL JSON_MODIFY.")
+        stripped = raw.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            segments = [part.strip().strip('"') for part in stripped[1:-1].split(",") if part.strip()]
+            json_path = "$" + "".join(
+                f"[{seg}]" if seg.isdigit() else f".{seg}" for seg in segments
+            )
+        elif stripped.startswith("$"):
+            json_path = stripped
+        else:
+            raise FunctionHandlerError(f"Unsupported JSONB_SET path {raw!r}.")
+    return exp.Anonymous(
+        this="JSON_MODIFY",
+        expressions=[args[0].copy(), exp.Literal.string(json_path), args[2].copy()],
+    )
+
+
+def _jsonb_array_length(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 1:
+        raise FunctionHandlerError(f"{call.source_name} requires 1 JSON array argument.")
+    return _substitute(
+        _parse_tsql("(SELECT COUNT(*) FROM OPENJSON(__doc))", sqlglot),
+        {"__doc": args[0]},
+        exp,
+    )
+
+
+def _jsonb_build_object(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) % 2 != 0:
+        raise FunctionHandlerError(f"{call.source_name} requires key/value pairs.")
+    pairs = []
+    for index in range(0, len(args), 2):
+        key = _extract_literal_string(args[index], exp)
+        if key is None or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", key):
+            raise FunctionHandlerError(
+                f"{call.source_name} requires simple literal keys for T-SQL FOR JSON PATH."
+            )
+        pairs.append((key, args[index + 1].copy()))
+    if not pairs:
+        return exp.Literal.string("{}")
+    projections = [
+        exp.alias_(value, exp.to_identifier(key))
+        for key, value in pairs
+    ]
+    select_expr = exp.Select(expressions=projections)
+    # Render as (SELECT val AS key FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
+    inner_sql = select_expr.sql(dialect="tsql")
+    return _parse_tsql(f"({inner_sql} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)", sqlglot)
+
+
+def _quote_ident(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 1:
+        raise FunctionHandlerError("QUOTE_IDENT requires 1 argument.")
+    return exp.Anonymous(this="QUOTENAME", expressions=[args[0].copy()])
+
+
+def _quote_literal(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 1:
+        raise FunctionHandlerError("QUOTE_LITERAL requires 1 argument.")
+    return _substitute(
+        _parse_tsql(
+            "('''' + REPLACE(CAST(__val AS NVARCHAR(MAX)), '''', '''''') + '''')",
+            sqlglot,
+        ),
+        {"__val": args[0]},
+        exp,
+    )
+
+
+def _pg_format(call: _FunctionCall):
+    """Translate PostgreSQL FORMAT('... %I ... %L ... %s ...', arg1, ...) to T-SQL concatenation."""
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if not args:
+        raise FunctionHandlerError("FORMAT requires at least a format string argument.")
+    fmt = _extract_literal_string(args[0], exp)
+    if fmt is None:
+        raise FunctionHandlerError("PostgreSQL FORMAT requires a literal format string for T-SQL translation.")
+
+    specifiers = list(re.finditer(r"%(?:%|([ILs]))", fmt))
+    positional_args = args[1:]
+    arg_index = 0
+    parts: list[Any] = []
+    last = 0
+    for match in specifiers:
+        if match.start() > last:
+            parts.append(exp.Literal.string(fmt[last:match.start()].replace("%%", "%")))
+        spec = match.group(1)
+        if spec is None:
+            parts.append(exp.Literal.string("%"))
+        else:
+            if arg_index >= len(positional_args):
+                raise FunctionHandlerError("PostgreSQL FORMAT has fewer arguments than format placeholders.")
+            arg = positional_args[arg_index].copy()
+            arg_index += 1
+            if spec == "I":
+                parts.append(exp.Anonymous(this="QUOTENAME", expressions=[arg]))
+            elif spec == "L":
+                parts.append(
+                    _substitute(
+                        _parse_tsql(
+                            "COALESCE('''' + REPLACE(CAST(__v AS NVARCHAR(MAX)), '''', '''''') + '''', 'NULL')",
+                            sqlglot,
+                        ),
+                        {"__v": arg},
+                        exp,
+                    )
+                )
+            else:
+                parts.append(
+                    _substitute(
+                        _parse_tsql("COALESCE(CAST(__v AS NVARCHAR(MAX)), '')", sqlglot),
+                        {"__v": arg},
+                        exp,
+                    )
+                )
+        last = match.end()
+    if last < len(fmt):
+        parts.append(exp.Literal.string(fmt[last:]))
+    if not parts:
+        return exp.Literal.string("")
+    if len(parts) == 1:
+        return parts[0]
+    return exp.Anonymous(this="CONCAT", expressions=parts)
+
+
+def _current_setting(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) not in {1, 2}:
+        raise FunctionHandlerError("CURRENT_SETTING requires setting name and optional missing_ok.")
+    return exp.Anonymous(this="SESSION_CONTEXT", expressions=[args[0].copy()])
+
+
+def _nextval(call: _FunctionCall):
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if len(args) != 1:
+        raise FunctionHandlerError("NEXTVAL requires a sequence name argument.")
+    seq_name = _extract_literal_string(args[0], exp)
+    if seq_name is None:
+        raise FunctionHandlerError("NEXTVAL requires a literal sequence name for T-SQL NEXT VALUE FOR.")
+    clean = seq_name.strip().strip('"')
+    parts = [part.strip().strip('"') for part in clean.split(".") if part.strip()]
+    quoted = ".".join("[" + p.replace("]", "]]") + "]" for p in parts)
+    return _parse_tsql(f"NEXT VALUE FOR {quoted}", sqlglot)
+
+
+def _coalesce(call: _FunctionCall):
+    return call.exp.Coalesce(
+        this=call.arguments[0].copy(),
+        expressions=[a.copy() for a in call.arguments[1:]],
+    ) if call.arguments else call.exp.Null()
+
+
+_HANDLER_REGISTRY: dict[str, Callable[[_FunctionCall], Any] | str] = {
+    "now_handler": _zero_arg_function("GETDATE()"),
+    "clock_timestamp_handler": _zero_arg_function("SYSDATETIME()"),
+    "current_date_handler": _zero_arg_function("CAST(GETDATE() AS DATE)"),
+    "current_time_handler": _zero_arg_function("CAST(GETDATE() AS TIME)"),
+    "date_trunc_handler": _date_trunc,
+    "date_part_handler": _date_part,
+    "extract_handler": _date_part,
+    "make_date_handler": _make_date,
+    "make_time_handler": _make_time,
+    "make_timestamp_handler": _make_timestamp,
+    "make_timestamptz_handler": _make_timestamptz,
+    "to_char_handler": _to_char,
+    "to_date_handler": _to_date_or_timestamp("DATE"),
+    "to_timestamp_handler": _to_date_or_timestamp("DATETIME2"),
+    "strpos_handler": _strpos,
+    "position_handler": _strpos,
+    "substr_handler": _substr,
+    "substring_handler": _substr,
+    "length_handler": _length,
+    "octet_length_handler": _octet_length,
+    "btrim_handler": _btrim,
+    "lpad_handler": _lpad,
+    "rpad_handler": _rpad,
+    "repeat_handler": _repeat,
+    "overlay_handler": _overlay,
+    "split_part_handler": _split_part,
+    "string_to_array_handler": _string_to_split,
+    "string_to_table_handler": _string_to_split,
+    "chr_handler": _chr,
+    "ceil_handler": _ceil,
+    "trunc_handler": _trunc,
+    "mod_handler": _mod,
+    "ln_handler": _ln,
+    "log_handler": _log,
+    "atan2_handler": _atan2,
+    "random_handler": _random,
+    "gen_random_uuid_handler": _gen_random_uuid,
+    "md5_handler": _md5,
+    "digest_handler": _digest,
+    "pg_input_is_valid_handler": _pg_input_is_valid,
+    "json_extract_path_text_handler": _json_extract_path("JSON_VALUE"),
+    "json_extract_path_handler": _json_extract_path("JSON_QUERY"),
+    "jsonb_set_handler": _jsonb_set,
+    "jsonb_array_length_handler": _jsonb_array_length,
+    "jsonb_build_object_handler": _jsonb_build_object,
+    "quote_ident_handler": _quote_ident,
+    "quote_literal_handler": _quote_literal,
+    "pg_format_handler": _pg_format,
+    "current_setting_handler": _current_setting,
+    "nextval_handler": _nextval,
+    "lastval_handler": _zero_arg_function("SCOPE_IDENTITY()"),
+    "version_handler": _zero_arg_function("@@VERSION"),
+    "pg_backend_pid_handler": _zero_arg_function("@@SPID"),
+    "current_database_handler": _zero_arg_function("DB_NAME()"),
+    "current_schema_handler": _zero_arg_function("SCHEMA_NAME()"),
+}
+
+REGISTERED_HANDLERS = frozenset(_HANDLER_REGISTRY)
+IMPLEMENTED_HANDLERS = frozenset(
+    name for name, handler in _HANDLER_REGISTRY.items() if callable(handler)
+)

@@ -37,7 +37,7 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                 procedure_name=name.procedure.getText(),
                 schema=schema,
                 source_dialect="mssql",
-                target_dialect="postgres",
+                target_dialect="",
                 procedure_type="PROCEDURE",
                 location=self._location(ctx),
                 original_sql=self._source_text(ctx),
