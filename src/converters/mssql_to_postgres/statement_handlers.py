@@ -1,10 +1,10 @@
 """Execute generic actions configured on source-to-target database mappings. for example @@row_count"""
 
 from copy import deepcopy
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 import re
 
-from src.ir.enums import StatementKind
+from src.ir.enums import SelectIntent, StatementKind
 from src.ir.procedure import VariableDeclaration
 from src.ir.statements import Statement
 
@@ -16,10 +16,18 @@ class MappingActionPlan:
     captures: list[dict[str, str]]
     guarded_statement_actions: list[dict[str, str]]
     warnings: list[dict[str, str]]
+    transaction_depth_trackers: list[dict[str, str]] = field(default_factory=list)
     guarded_statement_rewrite_applied: bool = False
+    unapplied_required_guards: list[str] = field(default_factory=list)
 
 
-def prepare_mapping_actions(source_mappings, parameters, declarations) -> MappingActionPlan:
+def prepare_mapping_actions(
+    source_mappings,
+    parameters,
+    declarations,
+    statements=None,
+    exception_handlers=None,
+) -> MappingActionPlan:
     """Compile database action metadata into a plan for procedure conversion."""
     actions = []
     guarded_statement_actions = []
@@ -48,6 +56,7 @@ def prepare_mapping_actions(source_mappings, parameters, declarations) -> Mappin
                 if isinstance(action, dict) and action.get("type") == "remove_guarded_statement":
                     guard_source = str(action.get("guard_source", "")).strip()
                     statement_keyword = str(action.get("statement_keyword", "")).strip()
+                    guard_pattern = action.get("guard_pattern")
                     if (
                         action.get("scope") != "catch_body"
                         or not guard_source
@@ -59,18 +68,65 @@ def prepare_mapping_actions(source_mappings, parameters, declarations) -> Mappin
                             "remove_guarded_statement requires scope=catch_body, guard_source, and a simple statement_keyword",
                         ))
                         continue
+                    if guard_pattern is not None:
+                        try:
+                            re.compile(str(guard_pattern))
+                        except re.error as exc:
+                            warnings.append(_action_warning(
+                                category,
+                                source_value,
+                                f"invalid guard_pattern regex: {exc}",
+                            ))
+                            continue
                     guarded_statement_actions.append(action)
                     continue
                 if not isinstance(action, dict) or action.get("type") not in {
                     "declare_variable",
                     "replace_source_value",
                     "capture_diagnostics",
+                    "track_transaction_depth",
                 }:
                     warnings.append(_action_warning(
                         category, source_value, f"unsupported handler action: {action!r}"
                     ))
                     continue
                 actions.append((category, source_value, action))
+
+    remaining_reference_cache: dict[str, bool] = {}
+    if statements is not None and any(
+        action.get("when") == "remaining_reference" for _, _, action in actions
+    ):
+        scratch_statements = deepcopy(statements)
+        scratch_handlers = deepcopy(exception_handlers or [])
+        for guard_action in guarded_statement_actions:
+            scratch_statements, _ = _run_guarded_statement_action(
+                scratch_statements, guard_action
+            )
+            if scratch_handlers:
+                scratch_handlers, _ = _run_guarded_statement_action(
+                    scratch_handlers, guard_action
+                )
+        for _, source_value, action in actions:
+            if action.get("when") != "remaining_reference":
+                continue
+            key = source_value.upper()
+            if key not in remaining_reference_cache:
+                remaining_reference_cache[key] = _has_unquoted_source_reference(
+                    source_value,
+                    scratch_statements,
+                    scratch_handlers,
+                    declarations,
+                )
+
+    active_actions = [
+        (category, source_value, action)
+        for category, source_value, action in actions
+        if not (
+            action.get("when") == "remaining_reference"
+            and statements is not None
+            and not remaining_reference_cache.get(source_value.upper(), False)
+        )
+    ]
 
     existing_names = {
         str(item.name).removeprefix("@").casefold()
@@ -79,11 +135,12 @@ def prepare_mapping_actions(source_mappings, parameters, declarations) -> Mappin
     }
     bindings = {}
     generated_declarations = []
-    for category, source_value, action in actions:
+    for category, source_value, action in active_actions:
         if action["type"] != "declare_variable":
             continue
         logical_name = str(action.get("name", "")).removeprefix("@").strip()
         data_type = str(action.get("data_type", "")).strip()
+        initial_value = action.get("initial_value")
         if not logical_name or not data_type:
             warnings.append(_action_warning(
                 category, source_value, "declare_variable requires name and data_type"
@@ -100,12 +157,14 @@ def prepare_mapping_actions(source_mappings, parameters, declarations) -> Mappin
         generated_declarations.append(VariableDeclaration(
             name=actual_name,
             data_type=data_type,
+            initial_value=str(initial_value) if initial_value is not None else None,
             metadata={"generated_by": "database_mapping_action"},
         ))
 
     replacements = []
     captures = []
-    for category, source_value, action in actions:
+    depth_trackers = []
+    for category, source_value, action in active_actions:
         action_type = action["type"]
         if action_type == "declare_variable":
             continue
@@ -119,6 +178,32 @@ def prepare_mapping_actions(source_mappings, parameters, declarations) -> Mappin
             continue
         if action_type == "replace_source_value":
             replacements.append((source_value, f"@{actual_name}"))
+            continue
+        if action_type == "track_transaction_depth":
+            inc = action.get("increment_template")
+            dec = action.get("decrement_template")
+            rst = action.get("reset_template")
+            if not (isinstance(inc, str) and isinstance(dec, str) and isinstance(rst, str)):
+                warnings.append(_action_warning(
+                    category,
+                    source_value,
+                    "track_transaction_depth requires increment_template, decrement_template, and reset_template",
+                ))
+                continue
+            try:
+                for tmpl in (inc, dec, rst):
+                    tmpl.format(target_variable="target_variable")
+            except (IndexError, KeyError, ValueError) as exc:
+                warnings.append(_action_warning(category, source_value, f"invalid depth template: {exc}"))
+                continue
+            depth_trackers.append({
+                "source_value": source_value,
+                "variable_name": actual_name,
+                "source_variable": f"@{actual_name}",
+                "increment_template": inc,
+                "decrement_template": dec,
+                "reset_template": rst,
+            })
             continue
 
         timing = str(action.get("timing", "")).casefold()
@@ -150,14 +235,48 @@ def prepare_mapping_actions(source_mappings, parameters, declarations) -> Mappin
         captures=captures,
         guarded_statement_actions=guarded_statement_actions,
         warnings=warnings,
+        transaction_depth_trackers=depth_trackers,
     )
 
 
-def apply_mapping_actions(statements, plan: MappingActionPlan, variable_names):
-    """Apply configured value replacements and statement capture actions."""
+def apply_declaration_replacements(declarations, plan: MappingActionPlan) -> None:
+    """Apply configured source-value replacements to variable declarations in place."""
+    for source_value, target in plan.replacements:
+        for decl in declarations or ():
+            if isinstance(getattr(decl, "initial_value", None), str):
+                decl.initial_value = _replace_source_text(
+                    decl.initial_value, source_value, target
+                )
+            if isinstance(getattr(decl, "query", None), str):
+                decl.query = _replace_source_text(decl.query, source_value, target)
+
+
+def apply_mapping_actions(statements, plan: MappingActionPlan, variable_names, *, declarations=None):
+    """Apply configured guard cleanup, value replacements, and statement capture actions."""
     statements = deepcopy(statements)
+    for action in plan.guarded_statement_actions:
+        if action.get("type") == "remove_guarded_statement":
+            statements, removed = _run_guarded_statement_action(statements, action)
+            plan.guarded_statement_rewrite_applied = (
+                plan.guarded_statement_rewrite_applied or removed
+            )
+            guard_source = str(action.get("guard_source", "")).strip()
+            if removed and guard_source in plan.unapplied_required_guards:
+                plan.unapplied_required_guards.remove(guard_source)
+            elif (
+                statements
+                and not removed
+                and not action.get("optional")
+                and not plan.guarded_statement_rewrite_applied
+                and guard_source
+                and guard_source not in plan.unapplied_required_guards
+            ):
+                plan.unapplied_required_guards.append(guard_source)
+
     for source_value, target in plan.replacements:
         _rewrite_source_value(statements, source_value, target)
+    if declarations:
+        apply_declaration_replacements(declarations, plan)
 
     for action in plan.captures:
         target_variable = variable_names[action["variable_name"].casefold()]
@@ -172,16 +291,6 @@ def apply_mapping_actions(statements, plan: MappingActionPlan, variable_names):
             statement_sql,
             action["timing"],
         )
-    for action in plan.guarded_statement_actions:
-        if action.get("type") == "remove_guarded_statement":
-            statements, removed = _remove_catch_guarded_statements(
-                statements,
-                action["guard_source"],
-                action["statement_keyword"],
-            )
-            plan.guarded_statement_rewrite_applied = (
-                plan.guarded_statement_rewrite_applied or removed
-            )
     return statements
 
 
@@ -438,8 +547,151 @@ def _normalize_table_name(value: str) -> str:
     return re.sub(r"\s+", "", without_identifier_quotes.strip("; ")).casefold()
 
 
-def _remove_catch_guarded_statements(statements, guard_source, statement_keyword):
+def statement_produces_result_cursor(
+    statement: Statement,
+    dynamic_query_returns_rows: bool | None = None,
+) -> bool:
+    """Return True when a statement opens/returns a PostgreSQL REF CURSOR result set."""
+    if statement.statement_type == StatementKind.SELECT and (
+        statement.intent or statement.attributes.get("intent")
+    ) == SelectIntent.RESULT_SET.value:
+        return True
+    merge_sql = statement.metadata.get("postgres_sql")
+    if (
+        statement.statement_type == StatementKind.MERGE
+        and isinstance(merge_sql, str)
+        and re.search(r"\bRETURNING\b", merge_sql, re.IGNORECASE)
+    ):
+        return True
+    if bool(statement.attributes.get("dml_output")):
+        return True
+    dynamic_context = statement.attributes.get("dynamic_sql_context")
+    dynamic_parameters = (
+        dynamic_context.get("parameters", [])
+        if isinstance(dynamic_context, dict)
+        else []
+    )
+    return (
+        statement.statement_type == StatementKind.DYNAMIC_SQL
+        and isinstance(statement.attributes.get("dynamic_sql_variable"), str)
+        and not any(parameter.get("output") for parameter in dynamic_parameters)
+        and dynamic_query_returns_rows is not False
+    )
+
+
+_XACT_STATE_ROLLBACK_GUARD = re.compile(
+    r"\bXACT_STATE\s*\(\s*\)\s*(?:=\s*-1|<>\s*0|!=\s*0)",
+    re.IGNORECASE,
+)
+
+
+def remove_xact_state_catch_guards(statements):
+    """Remove pure CATCH rollback guards on XACT_STATE() (-1 or <> 0)."""
+    return _remove_catch_guarded_statements(
+        statements,
+        "XACT_STATE()",
+        "ROLLBACK",
+        guard_matcher=lambda condition: bool(_XACT_STATE_ROLLBACK_GUARD.search(condition)),
+    )
+
+
+def normalize_xact_state_catch_diagnostics(statements, declarations=None):
+    """Map CATCH-only XACT_STATE() diagnostic declarations to NULL.
+
+    PostgreSQL exception handlers have no SQL Server tri-state transaction
+    status.  This is applied only to declarations inside a CATCH that also
+    contains a supported pure XACT_STATE() rollback guard.  Other usages retain
+    the existing unsupported-construct validation.
+    """
+    rewritten_names = set()
+    normalized = False
+
+    def catch_declares_xact_state(catch_body):
+        for statement in catch_body:
+            if statement.statement_type == StatementKind.DECLARE:
+                for declaration in statement.attributes.get("declarations", []):
+                    initial_value = getattr(declaration, "initial_value", None)
+                    if isinstance(initial_value, str) and re.fullmatch(
+                        r"\s*XACT_STATE\s*\(\s*\)\s*",
+                        initial_value,
+                        re.IGNORECASE,
+                    ):
+                        yield declaration
+
+    def has_supported_guard(catch_body):
+        for statement in _walk_handler_statements(catch_body):
+            if statement.statement_type == StatementKind.IF:
+                condition = str(
+                    statement.attributes.get("condition")
+                    or statement.original_sql
+                    or ""
+                )
+                if _XACT_STATE_ROLLBACK_GUARD.search(condition):
+                    return True
+        return False
+
+    def visit(items):
+        nonlocal normalized
+        for statement in items:
+            if statement.attributes.get("handler_type") == "TRY_CATCH":
+                catch_body = statement.attributes.get("catch_body", [])
+                if has_supported_guard(catch_body):
+                    for declaration in catch_declares_xact_state(catch_body):
+                        declaration.initial_value = "NULL"
+                        declaration.metadata = {
+                            **declaration.metadata,
+                            "xact_state_catch_diagnostic": True,
+                        }
+                        rewritten_names.add(
+                            str(declaration.name).removeprefix("@").casefold()
+                        )
+                        normalized = True
+                visit(catch_body)
+            visit(statement.body)
+            visit(statement.else_body)
+            if "catch_body" in statement.attributes:
+                visit(statement.attributes["catch_body"])
+
+    def _walk_handler_statements(items):
+        for item in items:
+            yield item
+            yield from _walk_handler_statements(item.body)
+            yield from _walk_handler_statements(item.else_body)
+            yield from _walk_handler_statements(
+                item.attributes.get("catch_body", [])
+            )
+
+    visit(statements)
+
+    for declaration in declarations or []:
+        name = str(getattr(declaration, "name", "")).removeprefix("@").casefold()
+        initial_value = getattr(declaration, "initial_value", None)
+        if (
+            name in rewritten_names
+            and isinstance(initial_value, str)
+            and re.fullmatch(
+                r"\s*XACT_STATE\s*\(\s*\)\s*",
+                initial_value,
+                re.IGNORECASE,
+            )
+        ):
+            declaration.initial_value = "NULL"
+            declaration.metadata = {
+                **declaration.metadata,
+                "xact_state_catch_diagnostic": True,
+            }
+            normalized = True
+
+    return normalized
+
+
+def _remove_catch_guarded_statements(
+    statements, guard_source, statement_keyword, guard_matcher=None
+):
     """Remove statements made redundant by the target exception handling model."""
+    matcher = guard_matcher or (
+        lambda condition: bool(re.search(re.escape(guard_source), condition, re.IGNORECASE))
+    )
     removed_any = False
     result = []
     for statement in statements:
@@ -447,23 +699,25 @@ def _remove_catch_guarded_statements(statements, guard_source, statement_keyword
         if attrs.get("handler_type") == "TRY_CATCH":
             catch_body = attrs.get("catch_body", [])
             rewritten, removed = _rewrite_guard_list(
-                catch_body, guard_source, statement_keyword
+                catch_body, matcher, statement_keyword
             )
             attrs["catch_body"] = rewritten
+            if removed:
+                statement.metadata = {**statement.metadata, "catch_had_rollback": True}
             removed_any = removed_any or removed
         statement.body, removed = _remove_catch_guarded_statements(
-            statement.body, guard_source, statement_keyword
+            statement.body, guard_source, statement_keyword, guard_matcher=matcher
         )
         removed_any = removed_any or removed
         statement.else_body, removed = _remove_catch_guarded_statements(
-            statement.else_body, guard_source, statement_keyword
+            statement.else_body, guard_source, statement_keyword, guard_matcher=matcher
         )
         removed_any = removed_any or removed
         result.append(statement)
     return result, removed_any
 
 
-def _rewrite_guard_list(statements, guard_source, statement_keyword):
+def _rewrite_guard_list(statements, matcher, statement_keyword):
     result = []
     removed_any = False
     for statement in statements:
@@ -472,31 +726,53 @@ def _rewrite_guard_list(statements, guard_source, statement_keyword):
         )
         if (
             statement.statement_type == StatementKind.IF
-            and re.search(re.escape(guard_source), condition, re.IGNORECASE)
+            and matcher(condition)
             and statement.body
             and not statement.else_body
-            and all(
-                _is_statement_only(item, statement_keyword)
-                for item in statement.body
-            )
         ):
-            removed_any = True
-            continue
+            if all(_is_statement_only(item, statement_keyword) for item in statement.body):
+                removed_any = True
+                continue
+            stripped_body, stripped = _strip_leading_matching_statements(
+                statement.body, statement_keyword
+            )
+            if stripped and stripped_body:
+                removed_any = True
+                result.extend(stripped_body)
+                continue
         statement.body, removed = _rewrite_guard_list(
-            statement.body, guard_source, statement_keyword
+            statement.body, matcher, statement_keyword
         )
         removed_any = removed_any or removed
         statement.else_body, removed = _rewrite_guard_list(
-            statement.else_body, guard_source, statement_keyword
+            statement.else_body, matcher, statement_keyword
         )
         removed_any = removed_any or removed
         if "catch_body" in statement.attributes:
             statement.attributes["catch_body"], removed = _rewrite_guard_list(
-                statement.attributes["catch_body"], guard_source, statement_keyword
+                statement.attributes["catch_body"], matcher, statement_keyword
             )
             removed_any = removed_any or removed
         result.append(statement)
     return result, removed_any
+
+
+def _strip_leading_matching_statements(statements, keyword):
+    """Strip ROLLBACK statements bundled with trailing logic (e.g. THROW) in a CATCH IF."""
+    flattened = []
+    for item in statements:
+        if item.statement_type == StatementKind.BLOCK:
+            flattened.extend(item.body)
+        else:
+            flattened.append(item)
+    kept = []
+    removed = False
+    for item in flattened:
+        if _is_statement_only(item, keyword):
+            removed = True
+        else:
+            kept.append(item)
+    return kept, removed
 
 
 def _is_statement_only(statement, keyword):
@@ -507,6 +783,51 @@ def _is_statement_only(statement, keyword):
     if statement.statement_type == StatementKind.TRANSACTION:
         source = str(statement.attributes.get("source_sql", statement.original_sql or ""))
         return bool(re.match(rf"\s*{re.escape(keyword)}\b", source, re.IGNORECASE))
+    return False
+
+
+def _run_guarded_statement_action(statements, action):
+    guard_pattern = action.get("guard_pattern")
+    guard_matcher = None
+    if guard_pattern:
+        compiled = re.compile(str(guard_pattern), re.IGNORECASE)
+        guard_matcher = lambda condition, regex=compiled: bool(regex.search(condition))
+    return _remove_catch_guarded_statements(
+        statements,
+        action["guard_source"],
+        action["statement_keyword"],
+        guard_matcher=guard_matcher,
+    )
+
+
+def _has_unquoted_source_reference(
+    source_value: str, statements, exception_handlers, declarations
+) -> bool:
+    sentinel = "__SP_MIGRATION_REF_CHECK__"
+
+    def contains_unquoted(value) -> bool:
+        if isinstance(value, str):
+            return _replace_source_text(value, source_value, sentinel) != value
+        if isinstance(value, dict):
+            return any(contains_unquoted(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(contains_unquoted(item) for item in value)
+        if is_dataclass(value):
+            return any(
+                contains_unquoted(getattr(value, field_.name))
+                for field_ in fields(value)
+            )
+        return False
+
+    if statements and contains_unquoted(statements):
+        return True
+    if exception_handlers and contains_unquoted(exception_handlers):
+        return True
+    for decl in declarations or ():
+        if contains_unquoted(getattr(decl, "initial_value", None)):
+            return True
+        if contains_unquoted(getattr(decl, "query", None)):
+            return True
     return False
 
 

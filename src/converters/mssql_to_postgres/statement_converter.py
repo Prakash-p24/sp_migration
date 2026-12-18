@@ -282,10 +282,30 @@ class MSSQLStatementConverter:
                 else:
                     # SQLGlot failed or this is procedural IR, so prepare the
                     # structured expressions for the Python generator fallback.
-                    converted.attributes = {
-                        key: self._convert_attribute(value)
-                        for key, value in node.attributes.items()
-                    }
+                    try:
+                        converted.attributes = {
+                            key: self._convert_attribute(value)
+                            for key, value in node.attributes.items()
+                        }
+                        if node.statement_type in {StatementKind.IF, StatementKind.LOOP}:
+                            condition = node.attributes.get("condition")
+                            if isinstance(condition, str) and condition.strip():
+                                try:
+                                    converted.attributes["condition"] = (
+                                        self._translate_expression_with_handlers(condition)
+                                    )
+                                except SQLFragmentTranslationError:
+                                    # Keep the existing expression-converter result
+                                    # if SQLGlot cannot safely parse this condition.
+                                    pass
+                    except SQLFragmentTranslationError as exc:
+                        converted.attributes = deepcopy(node.attributes)
+                        converted.metadata = {
+                            **converted.metadata,
+                            "conversion_status": "unsupported",
+                            "semantic_function_translation_failed": True,
+                            "sqlglot_fallback_reason": str(exc),
+                        }
         converted.body = [self.convert(item) for item in node.body]
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted

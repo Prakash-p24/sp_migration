@@ -11,12 +11,16 @@ from src.converters.mssql_to_postgres.dynamic_sql import (
 )
 from src.converters.mssql_to_postgres.function_handlers import REGISTERED_HANDLERS
 from src.converters.mssql_to_postgres.statement_handlers import (
+    apply_declaration_replacements,
     apply_mapping_actions,
     apply_identity_mapping,
     get_identity_mapping_rules,
     get_sequence_value_config,
     match_identity_mapping_rule,
+    normalize_xact_state_catch_diagnostics,
     prepare_mapping_actions,
+    remove_xact_state_catch_guards,
+    statement_produces_result_cursor,
 )
 from src.converters.mssql_to_postgres.statement_converter import (
     MSSQLStatementConverter,
@@ -80,6 +84,7 @@ class MSSQLProcedureConverter:
         syntax_constructs.update(self._collect_query_handler_rules(node.body))
         syntax_constructs.update(self._collect_set_option_rules(node.body))
         syntax_constructs.update(self._collect_error_handling_constructs(node.body))
+        syntax_constructs.update(self._collect_transaction_constructs(node.body))
         object_id_cleanup_locations = self._collect_temp_object_id_cleanup_locations(
             node.body
         )
@@ -160,6 +165,10 @@ class MSSQLProcedureConverter:
         operator_mappings = loaded_mappings.operator_mappings
 
         converted = deepcopy(node)
+        normalize_xact_state_catch_diagnostics(
+            converted.body,
+            converted.declarations,
+        )
         if context_declaration is not None:
             converted.declarations.append(context_declaration)
         if object_id_cleanup_only:
@@ -169,8 +178,13 @@ class MSSQLProcedureConverter:
             loaded_mappings.source_mappings,
             converted.parameters,
             converted.declarations,
+            statements=converted.body,
+            exception_handlers=node.exception_handlers,
         )
-        converted.declarations.extend(action_plan.declarations)
+        converted.declarations = [
+            *action_plan.declarations,
+            *converted.declarations,
+        ]
         json_document_variables = self._prepare_json_document_cache(converted)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         variable_names = build_variable_name_map(converted.parameters, converted.declarations)
@@ -315,12 +329,15 @@ class MSSQLProcedureConverter:
                     loaded_mappings.typed_default_mappings,
                 )
 
+        apply_declaration_replacements(converted.declarations, action_plan)
         for declaration in converted.declarations:
             if not hasattr(declaration, "data_type"):
                 continue
-            if declaration.metadata.get("generated_by") == "postgres_generator":
-                continue
-            if declaration.metadata.get("generated_by") == "database_mapping_action":
+            if declaration.metadata.get("generated_by") in {
+                "postgres_generator",
+                "database_mapping_action",
+                "mssql_error_diagnostics",
+            }:
                 continue
             if (
                 getattr(declaration, "metadata", {}).get("declaration_kind")
@@ -376,20 +393,30 @@ class MSSQLProcedureConverter:
                     declaration.query
                 )
 
-        source_body = apply_mapping_actions(converted.body, action_plan, variable_names)
+        source_body = apply_mapping_actions(
+            converted.body,
+            action_plan,
+            variable_names,
+        )
+        source_body, xact_guard_removed = remove_xact_state_catch_guards(source_body)
         source_exception_handlers = apply_mapping_actions(
             node.exception_handlers, action_plan, variable_names
         )
-        if (
-            action_plan.guarded_statement_actions
-            and not action_plan.guarded_statement_rewrite_applied
-        ):
+        source_exception_handlers, _ = remove_xact_state_catch_guards(
+            source_exception_handlers
+        )
+
+        if xact_guard_removed:
+            # All pure CATCH rollback guards on XACT_STATE() were resolved structurally;
+            # drop function-call warning unless another non-guard XACT_STATE() remains.
+            converted.metadata = deepcopy(converted.metadata)
+        for guard_source in action_plan.unapplied_required_guards:
             warnings.append({
                 "code": "DATABASE_MAPPING_REQUIRES_REVIEW",
-                "construct": "@@TRANCOUNT",
+                "construct": guard_source,
                 "category": "SYSTEM_VARIABLE",
                 "message": (
-                    "No supported @@TRANCOUNT rollback guard was found in a TRY/CATCH handler; "
+                    f"No supported {guard_source} rollback guard was found in a TRY/CATCH handler; "
                     "manual transaction review is required."
                 ),
             })
@@ -405,6 +432,15 @@ class MSSQLProcedureConverter:
         converted.exception_handlers = [
             statement_converter.convert(item) for item in source_exception_handlers
         ]
+        transaction_context, transaction_warnings = (
+            self._analyze_and_annotate_transactions(
+                converted,
+                syntax_metadata=syntax_metadata,
+                depth_trackers=action_plan.transaction_depth_trackers,
+                variable_names=variable_names,
+            )
+        )
+        warnings.extend(transaction_warnings)
         warnings.extend(self._unsupported_warnings(converted.body))
         warnings.extend(self._raw_expression_warnings(converted.body))
         converted.header.target_dialect = "postgres"
@@ -449,6 +485,7 @@ class MSSQLProcedureConverter:
                 "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
                 "OUTPUT_MAPPING_NOT_FOUND",
                 "OUTPUT_SEMANTIC_TRANSLATION_FAILED",
+                "TRANSACTION_CONTEXT_INCOMPATIBLE",
             }
         ]
         validation_errors = []
@@ -526,6 +563,7 @@ class MSSQLProcedureConverter:
             },
             "warnings": warnings,
             "unsupported_features": unsupported_features,
+            "transaction_context": transaction_context,
         }
         return converted
 
@@ -576,10 +614,13 @@ class MSSQLProcedureConverter:
         def rewrite_values(value):
             if isinstance(value, Statement):
                 rewritten = deepcopy(value)
-                rewritten.attributes = rewrite_values(value.attributes)
+                if value.statement_type == StatementKind.DECLARE:
+                    rewritten.attributes = deepcopy(value.attributes)
+                else:
+                    rewritten.attributes = rewrite_values(value.attributes)
                 rewritten.body = rewrite_values(value.body)
                 rewritten.else_body = rewrite_values(value.else_body)
-                if value.original_sql:
+                if value.original_sql and value.statement_type != StatementKind.DECLARE:
                     rewritten.original_sql = rewrite_values(value.original_sql)
                 rewritten.metadata = rewrite_values(value.metadata)
                 return rewritten
@@ -597,7 +638,7 @@ class MSSQLProcedureConverter:
                 for index in range(0, len(protected), 2):
                     for name in error_number_variables:
                         protected[index] = re.sub(
-                            rf"(?<![A-Za-z0-9_$])@?{re.escape(name)}(?![A-Za-z0-9_$])",
+                            rf"(?<![A-Za-z0-9_$])@{re.escape(name)}(?![A-Za-z0-9_$])",
                             "ERROR_NUMBER()",
                             protected[index],
                             flags=re.IGNORECASE,
@@ -1313,6 +1354,1141 @@ class MSSQLProcedureConverter:
         return requested
 
     @classmethod
+    def _collect_transaction_constructs(
+        cls, statements: list[Statement]
+    ) -> set[str]:
+        """Collect TRANSACTION DB mapping keys directly from IR nodes."""
+        key_map = {
+            "BEGIN": "BEGIN TRANSACTION",
+            "COMMIT": "COMMIT TRANSACTION",
+            "ROLLBACK": "ROLLBACK TRANSACTION",
+            "SAVEPOINT": "SAVE TRANSACTION",
+        }
+        requested: set[str] = set()
+
+        def visit(items):
+            for statement in items:
+                if statement.statement_type == StatementKind.TRANSACTION:
+                    requested.add("NESTED TRANSACTION")
+                    action = str(
+                        statement.attributes.get("tx_action", "")
+                    ).upper()
+                    tx_name = statement.attributes.get("tx_name")
+                    if action == "ROLLBACK" and tx_name:
+                        requested.add("ROLLBACK TO SAVEPOINT")
+                    if not action:
+                        sql = str(
+                            statement.attributes.get("source_sql")
+                            or statement.original_sql
+                            or ""
+                        ).upper()
+                        for tok, name in (
+                            ("SAVE", "SAVE TRANSACTION"),
+                            ("BEGIN", "BEGIN TRANSACTION"),
+                            ("COMMIT", "COMMIT TRANSACTION"),
+                            ("ROLLBACK", "ROLLBACK TRANSACTION"),
+                        ):
+                            if re.match(rf"\s*{tok}\b", sql):
+                                requested.add(name)
+                                if tok == "ROLLBACK" and re.match(
+                                    r"\s*ROLLBACK\s+(?:TRAN(?:SACTION)?\s+)?[A-Za-z_][\w$]*",
+                                    sql,
+                                ):
+                                    requested.add("ROLLBACK TO SAVEPOINT")
+                                break
+                    elif action in key_map:
+                        requested.add(key_map[action])
+                visit(statement.body)
+                visit(statement.else_body)
+                visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        return requested
+
+    @classmethod
+    def _analyze_and_annotate_transactions(
+        cls,
+        procedure: Procedure,
+        *,
+        syntax_metadata: dict[str, dict[str, object]] | None = None,
+        depth_trackers: list[dict[str, str]] | None = None,
+        variable_names: dict[str, str] | None = None,
+    ) -> tuple[dict[str, object], list[dict[str, str]]]:
+        """Analyze transaction ownership, nesting, subtransactions, and cursor conflicts."""
+        tx_metadata = syntax_metadata or {}
+        nested_meta = tx_metadata.get("NESTED TRANSACTION", {})
+        nested_opts = (
+            nested_meta.get("handler_options", {})
+            if isinstance(nested_meta, dict)
+            else {}
+        )
+        nested_supported = bool(
+            nested_opts.get("supported", True)
+            if isinstance(nested_opts, dict)
+            else True
+        )
+        savepoint_meta = tx_metadata.get("SAVE TRANSACTION", {})
+        savepoint_opts = (
+            savepoint_meta.get("handler_options", {})
+            if isinstance(savepoint_meta, dict)
+            else {}
+        )
+        rollback_sp_meta = tx_metadata.get("ROLLBACK TO SAVEPOINT", {})
+        rollback_sp_opts = (
+            rollback_sp_meta.get("handler_options", {})
+            if isinstance(rollback_sp_meta, dict)
+            else {}
+        )
+        savepoint_supported = bool(
+            savepoint_opts.get("supported", False)
+            if isinstance(savepoint_opts, dict)
+            else False
+        )
+        rollback_sp_supported = bool(
+            rollback_sp_opts.get("supported", savepoint_supported)
+            if isinstance(rollback_sp_opts, dict)
+            else savepoint_supported
+        )
+        savepoint_reason_code = str(
+            (savepoint_opts or {}).get("reason_code")
+            or "SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL"
+        )
+        savepoint_sqlstate_prefix = str(
+            (savepoint_opts or {}).get("sqlstate_prefix")
+            or (rollback_sp_opts or {}).get("sqlstate_prefix")
+            or "PS"
+        ).upper()
+        rollback_opts = (tx_metadata.get("ROLLBACK TRANSACTION") or {}).get(
+            "handler_options", {}
+        )
+        subtx_sqlstate = str(
+            (rollback_opts or {}).get("subtransaction_sqlstate") or "PTX01"
+        )
+
+        tracker_meta: dict[str, str] | None = None
+        if depth_trackers:
+            first_tracker = depth_trackers[0]
+            raw_var = first_tracker["variable_name"]
+            target_var = (
+                variable_names.get(raw_var.casefold(), raw_var.lower())
+                if variable_names
+                else raw_var.lower()
+            )
+            tracker_meta = {
+                "variable": target_var,
+                "increment_sql": first_tracker["increment_template"].format(
+                    target_variable=target_var
+                ),
+                "decrement_sql": first_tracker["decrement_template"].format(
+                    target_variable=target_var
+                ),
+                "reset_sql": first_tracker["reset_template"].format(
+                    target_variable=target_var
+                ),
+            }
+        procedure_type = (procedure.header.procedure_type or "PROCEDURE").upper()
+        result_cursor_count = cls._count_result_cursors(procedure.body)
+        has_result_cursors = result_cursor_count > 0
+        has_output_parameters = any(
+            param.mode.upper() in {"OUT", "INOUT"} for param in procedure.parameters
+        ) or any(
+            stmt.statement_type == StatementKind.SELECT
+            and (stmt.intent or stmt.attributes.get("intent"))
+            == "SCALAR_RESULT"
+            for stmt in cls._walk_statements(procedure.body)
+        )
+
+        tx_statements: list[Statement] = []
+        issues: list[dict[str, str]] = []
+        seen_issue_keys: set[tuple[str, str]] = set()
+
+        def add_issue(reason_code: str, construct: str, message: str, location=None) -> None:
+            loc = cls._location_text(location)
+            key = (reason_code, loc)
+            if key in seen_issue_keys:
+                return
+            seen_issue_keys.add(key)
+            issues.append({
+                "code": "TRANSACTION_CONTEXT_INCOMPATIBLE",
+                "reason_code": reason_code,
+                "construct": construct,
+                "category": "TRANSACTION",
+                "message": message,
+                "location": loc,
+            })
+
+        def statement_terminates(stmt: Statement) -> bool:
+            if stmt.statement_type == StatementKind.RETURN:
+                return True
+            if (
+                stmt.statement_type == StatementKind.EXCEPTION
+                and getattr(stmt, "parser_rule", None)
+                in {"Throw_statementContext", "Raiseerror_statementContext"}
+            ):
+                return True
+            if stmt.statement_type == StatementKind.BLOCK and stmt.body:
+                return any(statement_terminates(child) for child in stmt.body)
+            return False
+
+        def branch_terminates(stmts: list[Statement]) -> bool:
+            return any(statement_terminates(stmt) for stmt in stmts)
+
+        def block_contains_dml(stmts: list[Statement]) -> bool:
+            dml_kinds = {
+                StatementKind.INSERT,
+                StatementKind.UPDATE,
+                StatementKind.DELETE,
+                StatementKind.MERGE,
+            }
+            for item in cls._walk_statements(stmts):
+                if item.statement_type in dml_kinds:
+                    return True
+            return False
+
+        def block_ends_with_throw_or_raise(stmts: list[Statement]) -> bool:
+            flattened = []
+            for item in stmts:
+                if item.statement_type == StatementKind.BLOCK:
+                    flattened.extend(item.body)
+                else:
+                    flattened.append(item)
+            for item in reversed(flattened):
+                if (
+                    item.statement_type == StatementKind.EXCEPTION
+                    and getattr(item, "parser_rule", None)
+                    in {"Throw_statementContext", "Raiseerror_statementContext"}
+                ):
+                    return True
+                if item.statement_type == StatementKind.IF:
+                    if branch_terminates(item.body) or branch_terminates(item.else_body):
+                        return True
+                if item.statement_type != StatementKind.TRANSACTION:
+                    break
+            return False
+
+        def has_remaining_xact_state(value) -> list[Statement]:
+            matches: list[Statement] = []
+            pattern = re.compile(r"\bXACT_STATE\s*\(", re.IGNORECASE)
+            container_kinds = {
+                StatementKind.BLOCK,
+                StatementKind.EXCEPTION,
+                StatementKind.IF,
+                StatementKind.LOOP,
+            }
+            for stmt in cls._walk_statements(value):
+                if stmt.statement_type == StatementKind.DECLARE:
+                    continue
+                if stmt.statement_type in {StatementKind.IF, StatementKind.LOOP}:
+                    cond = stmt.attributes.get("condition", "")
+                    if isinstance(cond, str) and pattern.search(cond):
+                        matches.append(stmt)
+                    continue
+                if stmt.statement_type in container_kinds and getattr(
+                    stmt, "parser_rule", None
+                ) not in {"Throw_statementContext", "Raiseerror_statementContext"}:
+                    continue
+                for text in (
+                    stmt.attributes.get("source_sql", ""),
+                    stmt.original_sql or "",
+                ):
+                    if isinstance(text, str) and pattern.search(text):
+                        matches.append(stmt)
+                        break
+            return matches
+
+        remaining_xact_stmts = has_remaining_xact_state(procedure.body)
+        for decl in procedure.declarations:
+            init_val = getattr(decl, "initial_value", None)
+            if isinstance(init_val, str) and re.search(
+                r"\bXACT_STATE\s*\(", init_val, re.IGNORECASE
+            ):
+                add_issue(
+                    "XACT_STATE_UNSUPPORTED",
+                    "XACT_STATE()",
+                    "XACT_STATE() tri-state transaction status in variable declarations is unsupported in PostgreSQL.",
+                    decl.location,
+                )
+        for xstmt in remaining_xact_stmts:
+            add_issue(
+                "XACT_STATE_UNSUPPORTED",
+                "XACT_STATE()",
+                "XACT_STATE() cannot be safely translated outside a pure CATCH rollback guard in PostgreSQL.",
+                xstmt.location,
+            )
+
+        state = {
+            "max_depth": 0,
+            "nested": False,
+            "savepoints": [],
+        }
+
+        def tx_action_of(stmt: Statement) -> tuple[str, str | None, bool]:
+            action = str(stmt.attributes.get("tx_action", "")).upper()
+            name = stmt.attributes.get("tx_name")
+            distributed = bool(stmt.attributes.get("distributed"))
+            if not action:
+                normalized = re.sub(
+                    r"\s+",
+                    " ",
+                    str(stmt.attributes.get("source_sql") or stmt.original_sql or "")
+                    .strip()
+                    .rstrip(";"),
+                ).upper()
+                if normalized.startswith("SAVE"):
+                    action = "SAVEPOINT"
+                elif normalized.startswith("BEGIN"):
+                    action = "BEGIN"
+                elif normalized.startswith("COMMIT"):
+                    action = "COMMIT"
+                elif normalized.startswith("ROLLBACK"):
+                    action = "ROLLBACK"
+                parts = re.fullmatch(
+                    r"(?:BEGIN|COMMIT|ROLLBACK|SAVE)(?: TRAN(?:SACTION)?)?(?: (\w+))?",
+                    normalized,
+                )
+                if parts and parts.group(1) and name is None:
+                    name = parts.group(1)
+            return action, name, distributed
+
+        def walk_scope(
+            stmts: list[Statement],
+            depth: int,
+            in_subtx: bool,
+            in_catch: bool,
+            outer_dml_seen: bool,
+            in_savepoint_subtx: bool = False,
+        ) -> tuple[int, bool]:
+            cur_depth = depth
+            cur_dml = outer_dml_seen
+            for idx, stmt in enumerate(stmts):
+                trailing = stmts[idx + 1 :]
+                if stmt.statement_type == StatementKind.TRANSACTION:
+                    tx_statements.append(stmt)
+                    if tracker_meta is not None:
+                        stmt.metadata["transaction_depth_tracker"] = tracker_meta
+                    action, name, distributed = tx_action_of(stmt)
+                    if distributed:
+                        add_issue(
+                            "DISTRIBUTED_TRANSACTION_UNSUPPORTED",
+                            "BEGIN DISTRIBUTED TRANSACTION",
+                            "Distributed transactions cannot be controlled inside a PostgreSQL procedure.",
+                            stmt.location,
+                        )
+                        stmt.metadata["transaction_action"] = "incompatible"
+                        continue
+                    if action == "SAVEPOINT" or (action == "ROLLBACK" and name):
+                        state["savepoints"].append(name or "savepoint")
+                        tx_action = stmt.metadata.get("transaction_action")
+                        if tx_action not in {
+                            "begin_savepoint_subtx",
+                            "omit_unused_savepoint",
+                            "raise_savepoint_rollback",
+                            "incompatible",
+                        }:
+                            add_issue(
+                                savepoint_reason_code,
+                                str(stmt.attributes.get("source_sql") or "SAVE TRANSACTION"),
+                                "PostgreSQL PL/pgSQL procedures do not support SQL SAVEPOINT or ROLLBACK TO SAVEPOINT; use BEGIN ... EXCEPTION subtransactions.",
+                                stmt.location,
+                            )
+                            stmt.metadata["transaction_action"] = "incompatible"
+                        continue
+                    if action == "BEGIN":
+                        if cur_depth >= 1:
+                            state["nested"] = True
+                            if nested_supported:
+                                stmt.metadata["transaction_action"] = "comment_nested_begin"
+                            else:
+                                add_issue(
+                                    "NESTED_TRANSACTION_UNSUPPORTED",
+                                    "BEGIN TRANSACTION",
+                                    "SQL Server nested transactions (@@TRANCOUNT > 1) cannot be mapped to flat COMMIT in PostgreSQL.",
+                                    stmt.location,
+                                )
+                                stmt.metadata["transaction_action"] = "incompatible"
+                        else:
+                            stmt.metadata["transaction_action"] = "comment_begin"
+                        cur_depth += 1
+                        state["max_depth"] = max(state["max_depth"], cur_depth)
+                    elif action == "COMMIT":
+                        if in_subtx and not in_catch:
+                            trailing_work = any(
+                                item.statement_type
+                                not in {StatementKind.RETURN, StatementKind.DECLARE}
+                                for item in trailing
+                            )
+                            if cur_depth >= 2 and nested_supported and not in_savepoint_subtx:
+                                stmt.metadata["transaction_action"] = "omit_nested_commit"
+                            elif in_savepoint_subtx:
+                                add_issue(
+                                    "SUBTRANSACTION_COMMIT_UNSUPPORTED",
+                                    "COMMIT TRANSACTION",
+                                    "PostgreSQL forbids COMMIT inside a savepoint BEGIN ... EXCEPTION subtransaction.",
+                                    stmt.location,
+                                )
+                                stmt.metadata["transaction_action"] = "incompatible"
+                            elif trailing_work and not has_result_cursors:
+                                add_issue(
+                                    "SUBTRANSACTION_COMMIT_UNSUPPORTED",
+                                    "COMMIT TRANSACTION",
+                                    "PostgreSQL forbids COMMIT inside a BEGIN ... EXCEPTION subtransaction before subsequent statements in the same TRY block.",
+                                    stmt.location,
+                                )
+                                stmt.metadata["transaction_action"] = "incompatible"
+                            else:
+                                stmt.metadata["transaction_action"] = (
+                                    "omit_caller_owned_commit"
+                                    if has_result_cursors
+                                    else "defer_subtx_commit"
+                                )
+                        elif in_catch:
+                            add_issue(
+                                "SUBTRANSACTION_COMMIT_UNSUPPORTED",
+                                "COMMIT TRANSACTION",
+                                "PostgreSQL forbids COMMIT inside an EXCEPTION handler.",
+                                stmt.location,
+                            )
+                            stmt.metadata["transaction_action"] = "incompatible"
+                        elif tracker_meta is not None:
+                            stmt.metadata["transaction_action"] = "pending_dynamic_commit"
+                        elif cur_depth >= 2 and nested_supported:
+                            stmt.metadata["transaction_action"] = "omit_nested_commit"
+                        else:
+                            stmt.metadata["transaction_action"] = "pending_commit"
+                        cur_depth = max(0, cur_depth - 1)
+                    elif action == "ROLLBACK":
+                        if in_catch:
+                            stmt.metadata["transaction_action"] = "omit_exception_rollback"
+                        elif in_subtx:
+                            add_issue(
+                                "SUBTRANSACTION_TERMINATION_UNSUPPORTED",
+                                "ROLLBACK TRANSACTION",
+                                "PostgreSQL forbids explicit ROLLBACK inside a BEGIN ... EXCEPTION TRY subtransaction block.",
+                                stmt.location,
+                            )
+                            stmt.metadata["transaction_action"] = "incompatible"
+                        else:
+                            if branch_terminates(trailing):
+                                stmt.metadata["transaction_action"] = "pending_rollback"
+                                stmt.metadata["branch_has_propagation"] = any(
+                                    item.statement_type == StatementKind.EXCEPTION
+                                    and getattr(item, "parser_rule", None)
+                                    in {"Throw_statementContext", "Raiseerror_statementContext"}
+                                    for item in trailing
+                                )
+                            else:
+                                stmt.metadata["transaction_action"] = "pending_rollback"
+                                stmt.metadata["branch_has_propagation"] = False
+                        cur_depth = 0
+                elif stmt.statement_type == StatementKind.EXCEPTION and stmt.attributes.get("handler_type") == "TRY_CATCH":
+                    try_body = stmt.body
+                    catch_body = stmt.attributes.get("catch_body", [])
+                    try_had_dml = cur_dml or block_contains_dml(try_body)
+                    d_after_try, _ = walk_scope(
+                        try_body, cur_depth, True, in_catch, cur_dml
+                    )
+                    had_catch_rollback = bool(stmt.metadata.get("catch_had_rollback")) or any(
+                        child.statement_type == StatementKind.TRANSACTION
+                        and tx_action_of(child)[0] == "ROLLBACK"
+                        for child in cls._walk_statements(catch_body)
+                    )
+                    if tracker_meta is not None and had_catch_rollback:
+                        stmt.metadata["transaction_depth_tracker"] = tracker_meta
+                    walk_scope(catch_body, cur_depth, True, True, cur_dml)
+                    propagates = block_ends_with_throw_or_raise(catch_body)
+                    if cur_dml and had_catch_rollback and not propagates:
+                        add_issue(
+                            "SUBTRANSACTION_ROLLBACK_SCOPE_MISMATCH",
+                            "ROLLBACK TRANSACTION",
+                            "ROLLBACK in CATCH cannot roll back DML executed prior to the BEGIN TRY block without propagating an exception in PostgreSQL.",
+                            stmt.location,
+                        )
+                    has_try_deferred_commit = any(
+                        child.statement_type == StatementKind.TRANSACTION
+                        and child.metadata.get("transaction_action") == "defer_subtx_commit"
+                        for child in try_body
+                    )
+                    if has_try_deferred_commit and not in_subtx and trailing:
+                        if propagates:
+                            stmt.metadata["emit_post_try_commit"] = True
+                        elif any(
+                            item.statement_type
+                            not in {StatementKind.RETURN, StatementKind.DECLARE}
+                            for item in trailing
+                        ):
+                            add_issue(
+                                "SUBTRANSACTION_COMMIT_UNSUPPORTED",
+                                "COMMIT TRANSACTION",
+                                "Statements after END CATCH cannot preserve transactional boundary when CATCH swallows exceptions after TRY COMMIT.",
+                                stmt.location,
+                            )
+                    cur_depth = d_after_try
+                    cur_dml = try_had_dml
+                elif (
+                    stmt.statement_type == StatementKind.EXCEPTION
+                    and stmt.attributes.get("handler_type") == "TX_SUBTRANSACTION"
+                ):
+                    cur_depth, cur_dml = walk_scope(
+                        stmt.body,
+                        cur_depth,
+                        True,
+                        in_catch,
+                        cur_dml,
+                        bool(stmt.attributes.get("savepoint_name")),
+                    )
+                elif stmt.statement_type == StatementKind.IF:
+                    d_then, dml_then = walk_scope(
+                        stmt.body, cur_depth, in_subtx, in_catch, cur_dml
+                    )
+                    d_else, dml_else = walk_scope(
+                        stmt.else_body, cur_depth, in_subtx, in_catch, cur_dml
+                    )
+                    if stmt.else_body:
+                        then_term = branch_terminates(stmt.body)
+                        else_term = branch_terminates(stmt.else_body)
+                        if then_term and not else_term:
+                            cur_depth = d_else
+                        elif else_term and not then_term:
+                            cur_depth = d_then
+                        else:
+                            cur_depth = max(d_then, d_else)
+                    elif not branch_terminates(stmt.body):
+                        cur_depth = d_then
+                    cur_dml = dml_then or dml_else
+                else:
+                    if stmt.statement_type in {
+                        StatementKind.INSERT,
+                        StatementKind.UPDATE,
+                        StatementKind.DELETE,
+                        StatementKind.MERGE,
+                    }:
+                        cur_dml = True
+                    cur_depth, cur_dml = walk_scope(
+                        stmt.body, cur_depth, in_subtx, in_catch, cur_dml
+                    )
+            return cur_depth, cur_dml
+
+        if savepoint_supported and rollback_sp_supported:
+            cls._resolve_savepoints(
+                procedure.body,
+                tx_action_of=tx_action_of,
+                sqlstate_prefix=savepoint_sqlstate_prefix,
+                reason_code=savepoint_reason_code,
+                add_issue=add_issue,
+            )
+
+        walk_scope(procedure.body, 0, False, False, False)
+
+        has_transactions = bool(
+            tx_statements
+            or remaining_xact_stmts
+            or any(
+                s.metadata.get("catch_had_rollback")
+                for s in cls._walk_statements(procedure.body)
+            )
+        )
+
+        if not has_transactions:
+            return {
+                "ownership": "none",
+                "procedure_type": procedure_type,
+                "has_transactions": False,
+                "has_result_cursors": has_result_cursors,
+                "result_cursor_count": result_cursor_count,
+                "has_output_parameters": has_output_parameters,
+                "max_transaction_depth": 0,
+                "has_nested_transactions": False,
+                "has_savepoints": False,
+                "savepoints": [],
+                "issues": [],
+            }, []
+
+        if procedure_type != "PROCEDURE" and (tx_statements or remaining_xact_stmts):
+            add_issue(
+                "TRANSACTION_NOT_ALLOWED_IN_FUNCTION",
+                "CREATE FUNCTION",
+                "PostgreSQL functions cannot execute transaction control (COMMIT/ROLLBACK).",
+                procedure.location,
+            )
+
+        if issues:
+            ownership = "incompatible"
+        elif has_result_cursors:
+            ownership = "caller_owned"
+        else:
+            ownership = "procedure_managed"
+
+        def _wrap_cursor_subtx_rollbacks(stmts: list[Statement], had_prior_dml: bool = False) -> bool:
+            """Wrap pre-cursor transaction spans in a subtransaction when ROLLBACK occurs without THROW."""
+            dml_seen_before = had_prior_dml
+            i = 0
+            while i < len(stmts):
+                st = stmts[i]
+                if st.statement_type == StatementKind.BLOCK and st.body:
+                    if _wrap_cursor_subtx_rollbacks(st.body, dml_seen_before):
+                        return True
+                elif (
+                    st.statement_type == StatementKind.TRANSACTION
+                    and tx_action_of(st)[0] == "BEGIN"
+                    and not dml_seen_before
+                ):
+                    # Scan forward in stmts from i until the end of this tx unit before any cursor opens.
+                    end_idx = None
+                    last_rollback_idx = None
+                    valid_span = True
+                    return_actions: set[str] = set()
+
+                    def _collect_pending_rollbacks(items):
+                        nonlocal valid_span
+                        found_pending = False
+                        for idx_inner, inner in enumerate(items):
+                            if inner.statement_type == StatementKind.TRANSACTION:
+                                act = inner.metadata.get("transaction_action")
+                                if act == "pending_rollback" and not inner.metadata.get("branch_has_propagation"):
+                                    found_pending = True
+                                    # Check remaining sibling statements after this ROLLBACK in its branch.
+                                    tail = items[idx_inner + 1 :]
+                                    non_trivial = [
+                                        t for t in tail
+                                        if t.statement_type not in {StatementKind.RETURN, StatementKind.DECLARE}
+                                        and not t.metadata.get("skip_generation")
+                                    ]
+                                    if non_trivial:
+                                        valid_span = False
+                                    has_ret = any(t.statement_type == StatementKind.RETURN for t in tail)
+                                    return_actions.add("RETURN" if has_ret else "NULL")
+                            if inner.body and _collect_pending_rollbacks(inner.body):
+                                found_pending = True
+                            if inner.else_body and _collect_pending_rollbacks(inner.else_body):
+                                found_pending = True
+                        return found_pending
+
+                    for j in range(i, len(stmts)):
+                        cand = stmts[j]
+                        if any(statement_produces_result_cursor(x) for x in cls._walk_statements([cand])):
+                            break
+                        if _collect_pending_rollbacks([cand]) or (
+                            cand.statement_type == StatementKind.TRANSACTION
+                            and tx_action_of(cand)[0] == "COMMIT"
+                        ):
+                            end_idx = j
+                            if _collect_pending_rollbacks([cand]):
+                                last_rollback_idx = j
+                        elif (
+                            cand.statement_type == StatementKind.IF
+                            and any(
+                                child.statement_type == StatementKind.TRANSACTION
+                                and tx_action_of(child)[0] in {"COMMIT", "ROLLBACK"}
+                                for child in cls._walk_statements([cand])
+                            )
+                        ):
+                            end_idx = j
+
+                    if (
+                        last_rollback_idx is not None
+                        and end_idx is not None
+                        and valid_span
+                        and len(return_actions) == 1
+                    ):
+                        span = stmts[i : end_idx + 1]
+                        for item in cls._walk_statements(span):
+                            if item.statement_type == StatementKind.TRANSACTION:
+                                act = item.metadata.get("transaction_action")
+                                if act == "pending_rollback" and not item.metadata.get("branch_has_propagation"):
+                                    item.metadata["transaction_action"] = "raise_subtx_rollback"
+                                elif act in {"pending_commit", "pending_dynamic_commit", "defer_subtx_commit"}:
+                                    item.metadata["transaction_action"] = "omit_caller_owned_commit"
+                        # Mark any trailing RETURN inside the ROLLBACK branch as handled by exception block.
+                        def _skip_rollback_returns(items):
+                            for idx_inner, inner in enumerate(items):
+                                if (
+                                    inner.statement_type == StatementKind.TRANSACTION
+                                    and inner.metadata.get("transaction_action") == "raise_subtx_rollback"
+                                ):
+                                    for tail in items[idx_inner + 1 :]:
+                                        if tail.statement_type == StatementKind.RETURN:
+                                            tail.metadata["skip_generation"] = True
+                                if inner.body:
+                                    _skip_rollback_returns(inner.body)
+                                if inner.else_body:
+                                    _skip_rollback_returns(inner.else_body)
+                        _skip_rollback_returns(span)
+                        wrapper = Statement(
+                            statement_type=StatementKind.EXCEPTION,
+                            attributes={
+                                "handler_type": "TX_SUBTRANSACTION",
+                                "sqlstate": subtx_sqlstate,
+                                "rollback_handler_action": next(iter(return_actions)),
+                            },
+                            body=span,
+                            location=span[0].location,
+                            metadata=(
+                                {"transaction_depth_tracker": tracker_meta}
+                                if tracker_meta is not None
+                                else {}
+                            ),
+                        )
+                        stmts[i : end_idx + 1] = [wrapper]
+                        return True
+                if block_contains_dml([st]):
+                    dml_seen_before = True
+                i += 1
+            return False
+
+        # Resolve final pending actions for COMMIT / ROLLBACK and caller-owned propagation.
+        if ownership == "caller_owned":
+            _wrap_cursor_subtx_rollbacks(procedure.body)
+            for stmt in cls._walk_statements(procedure.body):
+                if stmt.statement_type == StatementKind.TRANSACTION:
+                    action = stmt.metadata.get("transaction_action")
+                    if action in {"pending_commit", "pending_dynamic_commit"}:
+                        stmt.metadata["transaction_action"] = "omit_caller_owned_commit"
+                    elif action == "pending_rollback":
+                        if stmt.metadata.get("branch_has_propagation"):
+                            stmt.metadata["transaction_action"] = "omit_with_propagation"
+                        else:
+                            add_issue(
+                                "ROLLBACK_WITHOUT_ERROR_PROPAGATION_IN_CURSOR_PROC",
+                                str(stmt.attributes.get("source_sql") or "ROLLBACK"),
+                                "ROLLBACK without THROW/RAISERROR in a REF CURSOR procedure cannot roll back the caller transaction in PostgreSQL without propagating an exception.",
+                                stmt.location,
+                            )
+                            stmt.metadata["transaction_action"] = "incompatible"
+                elif stmt.statement_type == StatementKind.EXCEPTION and stmt.attributes.get("handler_type") == "TRY_CATCH":
+                    catch_body = stmt.attributes.get("catch_body", [])
+                    had_catch_rollback = bool(stmt.metadata.get("catch_had_rollback")) or any(
+                        child.statement_type == StatementKind.TRANSACTION
+                        and child.metadata.get("transaction_action") == "omit_exception_rollback"
+                        for child in cls._walk_statements(catch_body)
+                    )
+                    if had_catch_rollback and not block_ends_with_throw_or_raise(catch_body):
+                        stmt.metadata["propagate_caller_rollback"] = True
+            if issues:
+                ownership = "incompatible"
+        elif ownership == "procedure_managed":
+            for stmt in cls._walk_statements(procedure.body):
+                if stmt.statement_type == StatementKind.TRANSACTION:
+                    action = stmt.metadata.get("transaction_action")
+                    if action == "pending_commit":
+                        stmt.metadata["transaction_action"] = "commit"
+                    elif action == "pending_dynamic_commit":
+                        stmt.metadata["transaction_action"] = "dynamic_commit"
+                    elif action == "pending_rollback":
+                        stmt.metadata["transaction_action"] = "rollback"
+
+        return {
+            "ownership": ownership,
+            "procedure_type": procedure_type,
+            "has_transactions": has_transactions,
+            "has_result_cursors": has_result_cursors,
+            "result_cursor_count": result_cursor_count,
+            "has_output_parameters": has_output_parameters,
+            "max_transaction_depth": state["max_depth"],
+            "has_nested_transactions": state["nested"],
+            "has_savepoints": bool(state["savepoints"]),
+            "savepoints": state["savepoints"],
+            "issues": issues,
+        }, issues
+
+    @classmethod
+    def _resolve_savepoints(
+        cls,
+        statements: list[Statement],
+        *,
+        tx_action_of,
+        sqlstate_prefix: str,
+        reason_code: str,
+        add_issue,
+    ) -> None:
+        """Analyze SAVE/ROLLBACK savepoint spans and wrap valid ones as TX_SUBTRANSACTION."""
+        prefix = re.sub(r"[^0-9A-Z]", "", (sqlstate_prefix or "PS").upper())
+        if len(prefix) < 2 or prefix.startswith("00"):
+            prefix = "PS"
+        prefix = prefix[:2]
+        seq = [1]
+
+        def alloc_sqlstate() -> str:
+            code = f"{prefix}{seq[0]:03d}"
+            seq[0] += 1
+            return code
+
+        def is_ignorable(stmt: Statement) -> bool:
+            if stmt.statement_type == StatementKind.DECLARE:
+                return True
+            if stmt.metadata.get("skip_generation"):
+                return True
+            if stmt.statement_type == StatementKind.TRANSACTION:
+                return stmt.metadata.get("transaction_action") in {
+                    "omit_unused_savepoint",
+                    "begin_savepoint_subtx",
+                }
+            if stmt.statement_type == StatementKind.BLOCK:
+                return all(is_ignorable(child) for child in stmt.body)
+            return False
+
+        def is_pure_rollback_container(stmt: Statement) -> bool:
+            if stmt.statement_type == StatementKind.TRANSACTION:
+                action, name, _ = tx_action_of(stmt)
+                return (
+                    (action == "ROLLBACK" and bool(name))
+                    or stmt.metadata.get("transaction_action") == "raise_savepoint_rollback"
+                )
+            if stmt.statement_type == StatementKind.IF:
+                has_rb = False
+                for branch in (stmt.body, stmt.else_body):
+                    for child in branch:
+                        if is_pure_rollback_container(child):
+                            has_rb = True
+                        elif not is_ignorable(child):
+                            return False
+                return has_rb
+            if stmt.statement_type == StatementKind.BLOCK:
+                return bool(stmt.body) and all(
+                    is_pure_rollback_container(child) or is_ignorable(child)
+                    for child in stmt.body
+                ) and any(is_pure_rollback_container(child) for child in stmt.body)
+            return False
+
+        def collect_branch_rollbacks(stmt: Statement) -> list[tuple[Statement, str, bool]]:
+            """Collect unresolved named ROLLBACKs reachable in BLOCK/IF without crossing LOOP/TRY."""
+            found: list[tuple[Statement, str, bool]] = []
+            if stmt.statement_type == StatementKind.TRANSACTION:
+                if not stmt.metadata.get("transaction_action"):
+                    action, name, _ = tx_action_of(stmt)
+                    if action == "ROLLBACK" and name:
+                        found.append((stmt, name, False))
+                return found
+            if stmt.statement_type in {StatementKind.BLOCK, StatementKind.IF}:
+                branches = (
+                    (stmt.body,)
+                    if stmt.statement_type == StatementKind.BLOCK
+                    else (stmt.body, stmt.else_body)
+                )
+                for branch in branches:
+                    for b_idx, child in enumerate(branch):
+                        child_hits = collect_branch_rollbacks(child)
+                        if not child_hits:
+                            continue
+                        tail = branch[b_idx + 1 :]
+                        trailing_work = any(not is_ignorable(item) for item in tail)
+                        for rb_stmt, rb_name, bad_trail in child_hits:
+                            found.append((rb_stmt, rb_name, bad_trail or trailing_work))
+            return found
+
+        def flag_unresolved_cross_boundary(items: list[Statement], boundary_label: str) -> None:
+            for item in cls._walk_statements(items):
+                if item.statement_type == StatementKind.TRANSACTION and not item.metadata.get("transaction_action"):
+                    action, name, _ = tx_action_of(item)
+                    if action == "ROLLBACK" and name:
+                        add_issue(
+                            reason_code,
+                            str(item.attributes.get("source_sql") or f"ROLLBACK TRANSACTION {name}"),
+                            f"ROLLBACK TRANSACTION {name} crosses a {boundary_label} boundary and cannot map cleanly to a PL/pgSQL BEGIN ... EXCEPTION subtransaction.",
+                            item.location,
+                        )
+                        item.metadata["transaction_action"] = "incompatible"
+
+        def resolve_block(stmts: list[Statement], outer_keys: set[str]) -> None:
+            active: dict[str, dict] = {}
+            finished: list[dict] = []
+
+            def finalize_entry(entry: dict) -> None:
+                if not entry["rollbacks"]:
+                    entry["save_stmt"].metadata["transaction_action"] = "omit_unused_savepoint"
+                    entry["save_stmt"].metadata["savepoint_name"] = entry["name"]
+                else:
+                    finished.append(entry)
+
+            for idx, stmt in enumerate(stmts):
+                visible_keys = outer_keys | set(active.keys())
+                if stmt.statement_type == StatementKind.BLOCK:
+                    resolve_block(stmt.body, visible_keys)
+                elif stmt.statement_type == StatementKind.IF:
+                    resolve_block(stmt.body, visible_keys)
+                    resolve_block(stmt.else_body, visible_keys)
+                elif stmt.statement_type == StatementKind.LOOP:
+                    resolve_block(stmt.body, set())
+                    flag_unresolved_cross_boundary(stmt.body, "loop")
+                elif (
+                    stmt.statement_type == StatementKind.EXCEPTION
+                    and stmt.attributes.get("handler_type") == "TRY_CATCH"
+                ):
+                    resolve_block(stmt.body, set())
+                    catch_body = stmt.attributes.get("catch_body", [])
+                    resolve_block(catch_body, set())
+                    flag_unresolved_cross_boundary(stmt.body, "TRY/CATCH")
+                    flag_unresolved_cross_boundary(catch_body, "TRY/CATCH")
+
+                if stmt.statement_type == StatementKind.TRANSACTION:
+                    action, name, _ = tx_action_of(stmt)
+                    if action == "SAVEPOINT":
+                        if not name:
+                            add_issue(
+                                reason_code,
+                                str(stmt.attributes.get("source_sql") or "SAVE TRANSACTION"),
+                                "Savepoint statement requires an explicit savepoint identifier.",
+                                stmt.location,
+                            )
+                            stmt.metadata["transaction_action"] = "incompatible"
+                            continue
+                        key = name.casefold()
+                        if key in active:
+                            finalize_entry(active.pop(key))
+                        active[key] = {
+                            "name": name,
+                            "save_idx": idx,
+                            "save_stmt": stmt,
+                            "sqlstate": alloc_sqlstate(),
+                            "rollbacks": [],
+                        }
+                        continue
+
+                hits = collect_branch_rollbacks(stmt)
+                for rb_stmt, rb_name, bad_trail in hits:
+                    key = rb_name.casefold()
+                    if key not in active:
+                        if key in outer_keys and stmt.statement_type != StatementKind.EXCEPTION:
+                            # Defined in an enclosing BLOCK/IF scope; keep unresolved so outer block matches it.
+                            if bad_trail:
+                                add_issue(
+                                    reason_code,
+                                    str(rb_stmt.attributes.get("source_sql") or f"ROLLBACK TRANSACTION {rb_name}"),
+                                    f"Conditional branch contains statements after ROLLBACK TRANSACTION {rb_name} that would be skipped by a PL/pgSQL subtransaction raise.",
+                                    rb_stmt.location,
+                                )
+                                rb_stmt.metadata["transaction_action"] = "incompatible"
+                            continue
+                        add_issue(
+                            reason_code,
+                            str(rb_stmt.attributes.get("source_sql") or f"ROLLBACK TRANSACTION {rb_name}"),
+                            f"ROLLBACK TRANSACTION {rb_name} has no matching preceding SAVE TRANSACTION in the same lexical scope.",
+                            rb_stmt.location,
+                        )
+                        rb_stmt.metadata["transaction_action"] = "incompatible"
+                        continue
+                    if bad_trail:
+                        add_issue(
+                            reason_code,
+                            str(rb_stmt.attributes.get("source_sql") or f"ROLLBACK TRANSACTION {rb_name}"),
+                            f"Conditional branch contains statements after ROLLBACK TRANSACTION {rb_name} that would be skipped by a PL/pgSQL subtransaction raise.",
+                            rb_stmt.location,
+                        )
+                        rb_stmt.metadata["transaction_action"] = "incompatible"
+                        continue
+                    entry = active[key]
+                    is_uncond = stmt is rb_stmt
+                    entry["rollbacks"].append((idx, is_uncond, rb_stmt))
+                    if is_uncond:
+                        inner_keys = [
+                            k
+                            for k, other in active.items()
+                            if other["save_idx"] > entry["save_idx"]
+                        ]
+                        for k in inner_keys:
+                            finalize_entry(active.pop(k))
+
+            for key in list(active.keys()):
+                finalize_entry(active.pop(key))
+
+            if not finished:
+                return
+
+            segments: list[dict] = []
+            for entry in finished:
+                rollbacks = entry["rollbacks"]
+                invalid_repeat = any(
+                    not is_uncond for _, is_uncond, _ in rollbacks[:-1]
+                )
+                if invalid_repeat:
+                    add_issue(
+                        reason_code,
+                        str(entry["save_stmt"].attributes.get("source_sql") or f"SAVE TRANSACTION {entry['name']}"),
+                        f"Conditional repeated rollback to savepoint {entry['name']} cannot preserve prior partial work across segments in PL/pgSQL.",
+                        entry["save_stmt"].location,
+                    )
+                    entry["save_stmt"].metadata["transaction_action"] = "incompatible"
+                    for _, _, rb_stmt in rollbacks:
+                        rb_stmt.metadata["transaction_action"] = "incompatible"
+                    continue
+
+                entry["save_stmt"].metadata["transaction_action"] = "begin_savepoint_subtx"
+                entry["save_stmt"].metadata["savepoint_name"] = entry["name"]
+                entry["save_stmt"].metadata["savepoint_sqlstate"] = entry["sqlstate"]
+                for rb_num, (rb_idx, is_uncond, rb_stmt) in enumerate(rollbacks):
+                    rb_stmt.metadata["transaction_action"] = "raise_savepoint_rollback"
+                    rb_stmt.metadata["savepoint_name"] = entry["name"]
+                    rb_stmt.metadata["savepoint_sqlstate"] = entry["sqlstate"]
+                    seg_start = (
+                        entry["save_idx"]
+                        if rb_num == 0
+                        else rollbacks[rb_num - 1][0] + 1
+                    )
+                    segments.append({
+                        "name": entry["name"],
+                        "sqlstate": entry["sqlstate"],
+                        "start": seg_start,
+                        "end": rb_idx,
+                        "rollbacks": [(rb_idx, is_uncond, rb_stmt)],
+                    })
+
+            if not segments:
+                return
+
+            changed = True
+            while changed:
+                changed = False
+                for outer in segments:
+                    for inner in segments:
+                        if outer is inner:
+                            continue
+                        if (
+                            outer["start"] < inner["start"]
+                            and inner["start"] <= outer["end"] < inner["end"]
+                            and any(
+                                inner["start"] <= rb_i <= inner["end"]
+                                for rb_i, _, _ in outer["rollbacks"]
+                            )
+                        ):
+                            outer["end"] = inner["end"]
+                            changed = True
+
+            for i, left in enumerate(segments):
+                for right in segments[i + 1 :]:
+                    l_s, l_e = left["start"], left["end"]
+                    r_s, r_e = right["start"], right["end"]
+                    if (l_s < r_s <= l_e < r_e) or (r_s < l_s <= r_e < l_e):
+                        add_issue(
+                            reason_code,
+                            f"SAVE TRANSACTION {left['name']}",
+                            f"Overlapping non-nested rollbacks between savepoints {left['name']} and {right['name']} cannot be mapped to PL/pgSQL subtransactions.",
+                            stmts[l_s].location,
+                        )
+                        return
+
+            for seg in segments:
+                s, e = seg["start"], seg["end"]
+                if any(
+                    statement_produces_result_cursor(node)
+                    for node in cls._walk_statements(stmts[s : e + 1])
+                ):
+                    add_issue(
+                        reason_code,
+                        f"SAVE TRANSACTION {seg['name']}",
+                        f"Opening a REF CURSOR inside savepoint {seg['name']} subtransaction that may roll back is unsafe in PostgreSQL.",
+                        stmts[s].location,
+                    )
+                    return
+                for rb_idx, is_uncond, rb_stmt in seg["rollbacks"]:
+                    if not is_uncond and any(
+                        not (is_ignorable(post) or is_pure_rollback_container(post))
+                        for post in stmts[rb_idx + 1 : e + 1]
+                    ):
+                        add_issue(
+                            reason_code,
+                            str(rb_stmt.attributes.get("source_sql") or f"ROLLBACK TRANSACTION {seg['name']}"),
+                            f"Statements follow conditional ROLLBACK TRANSACTION {seg['name']} inside an enclosing savepoint span and would be bypassed in PL/pgSQL.",
+                            rb_stmt.location,
+                        )
+                        return
+
+            segments_sorted = sorted(
+                segments, key=lambda item: (item["start"], -item["end"])
+            )
+
+            def build_wrapped(lo: int, hi: int, pool: list[dict]) -> list[Statement]:
+                top = [
+                    seg
+                    for seg in pool
+                    if seg["start"] >= lo
+                    and seg["end"] <= hi
+                    and not any(
+                        other is not seg
+                        and other["start"] >= lo
+                        and other["end"] <= hi
+                        and other["start"] <= seg["start"]
+                        and seg["end"] <= other["end"]
+                        for other in pool
+                    )
+                ]
+                out: list[Statement] = []
+                cursor = lo
+                for seg in top:
+                    if cursor < seg["start"]:
+                        out.extend(stmts[cursor : seg["start"]])
+                    children_pool = [
+                        other
+                        for other in pool
+                        if other is not seg
+                        and seg["start"] <= other["start"]
+                        and other["end"] <= seg["end"]
+                    ]
+                    wrapped_body = build_wrapped(seg["start"], seg["end"], children_pool)
+                    out.append(
+                        Statement(
+                            statement_type=StatementKind.EXCEPTION,
+                            attributes={
+                                "handler_type": "TX_SUBTRANSACTION",
+                                "sqlstate": seg["sqlstate"],
+                                "savepoint_name": seg["name"],
+                                "rollback_handler_action": "NULL",
+                            },
+                            body=wrapped_body,
+                            location=wrapped_body[0].location if wrapped_body else None,
+                        )
+                    )
+                    cursor = seg["end"] + 1
+                if cursor <= hi:
+                    out.extend(stmts[cursor : hi + 1])
+                return out
+
+            stmts[:] = build_wrapped(0, len(stmts) - 1, segments_sorted)
+
+        resolve_block(statements, set())
+
+    @classmethod
+    def _count_result_cursors(cls, statements: list[Statement]) -> int:
+        """Count statements that allocate/open REF CURSOR outputs."""
+        dynamic_results: dict[str, set[bool]] = {}
+        assign_pattern = re.compile(
+            r"(?is)^\s*(?P<variable>[A-Za-z_][\w$]*)\s*:=\s*'(?P<query>(?:''|[^'])*)'\s*;?\s*$"
+        )
+        for statement in cls._walk_statements(statements):
+            if statement.statement_type != StatementKind.ASSIGNMENT:
+                continue
+            sql = statement.metadata.get("postgres_sql")
+            if isinstance(sql, str):
+                m = assign_pattern.fullmatch(sql)
+                if m:
+                    q = m.group("query").replace("''", "'").lstrip()
+                    is_row_query = bool(re.match(r"^(?:SELECT|WITH)\b", q, re.IGNORECASE))
+                    dynamic_results.setdefault(m.group("variable").casefold(), set()).add(is_row_query)
+        known_dynamic = {
+            var: next(iter(vals)) for var, vals in dynamic_results.items() if len(vals) == 1
+        }
+        count = 0
+        for statement in cls._walk_statements(statements):
+            dyn_var = statement.attributes.get("dynamic_sql_variable")
+            dyn_ctx = statement.attributes.get("dynamic_sql_context")
+            dyn_rows = (
+                dyn_ctx.get("query_returns_rows")
+                if isinstance(dyn_ctx, dict) and isinstance(dyn_ctx.get("query_returns_rows"), bool)
+                else known_dynamic.get(f"p_{str(dyn_var).lower()}")
+                if isinstance(dyn_var, str)
+                else None
+            )
+            if statement_produces_result_cursor(statement, dyn_rows):
+                count += 1
+        return count
+
+    @classmethod
+    def _walk_statements(cls, statements: list[Statement]):
+        for statement in statements:
+            yield statement
+            yield from cls._walk_statements(statement.body)
+            yield from cls._walk_statements(statement.else_body)
+            yield from cls._walk_statements(statement.attributes.get("catch_body", []))
+
+    @classmethod
     def _collect_error_handling_constructs(
         cls, statements: list[Statement]
     ) -> set[str]:
@@ -1379,7 +2555,12 @@ class MSSQLProcedureConverter:
         warnings = []
         for statement in statements:
             if statement.metadata.get("postgres_sql") is None:
-                warnings.extend(cls._find_raw_expressions(statement.attributes))
+                attrs_without_catch = {
+                    key: value
+                    for key, value in statement.attributes.items()
+                    if key != "catch_body"
+                }
+                warnings.extend(cls._find_raw_expressions(attrs_without_catch))
             warnings.extend(cls._raw_expression_warnings(statement.body))
             warnings.extend(cls._raw_expression_warnings(statement.else_body))
             warnings.extend(

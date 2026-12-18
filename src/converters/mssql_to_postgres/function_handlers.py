@@ -1764,15 +1764,17 @@ def _string_escape(call: _FunctionCall):
 
 
 def _xact_state(call: _FunctionCall):
-    """No PostgreSQL transaction state is open inside a PL/pgSQL exception block.
+    """Reject non-guard XACT_STATE() usages instead of silently approximating with 0.
 
-    PostgreSQL has already rolled back the block's subtransaction before entering
-    its handler, and it forbids issuing ROLLBACK from that handler. Returning zero
-    makes the common SQL Server XACT_STATE() cleanup guard skip that rollback.
+    Pure CATCH rollback guards (IF XACT_STATE() = -1 / <> 0 ROLLBACK) are
+    handled structurally at procedure-IR level before expression conversion.
     """
     if call.arguments:
         raise FunctionHandlerError("XACT_STATE does not accept arguments.")
-    return call.exp.Literal.number(0)
+    raise FunctionHandlerError(
+        "XACT_STATE() tri-state transaction status cannot be safely translated "
+        "outside a pure CATCH rollback guard in PostgreSQL."
+    )
 
 
 def _string_split(call: _FunctionCall):

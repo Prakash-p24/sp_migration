@@ -934,7 +934,17 @@ MAPPINGS = [
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
     ('FUNCTION', 'STRING_ESCAPE()', 'JSON string escaping', 'PATTERN', 'string_escape_handler', 90, {}),
-    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {}),
+    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {
+        'handler_options': {
+            'catch_guard_patterns': [
+                r'\bXACT_STATE\s*\(\s*\)\s*(?:=\s*-1|<>\s*0|!=\s*0)',
+            ],
+            'unsupported_outside_guard_reason': (
+                'XACT_STATE() tri-state transaction status cannot be safely translated '
+                'outside a pure CATCH rollback guard in PostgreSQL.'
+            ),
+        },
+    }),
     ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
         'handler_options': {
             'target_function': 'DIGEST',
@@ -976,7 +986,29 @@ MAPPINGS = [
                     'type': 'remove_guarded_statement',
                     'scope': 'catch_body',
                     'guard_source': '@@TRANCOUNT',
+                    'guard_pattern': r'(?<![\w$@#])\(?\s*@@TRANCOUNT\s*\)?\s*(?:>\s*0|>=\s*1|<>\s*0|!=\s*0)',
                     'statement_keyword': 'ROLLBACK',
+                    'optional': True,
+                },
+                {
+                    'type': 'declare_variable',
+                    'name': '_trancount',
+                    'data_type': 'BIGINT',
+                    'initial_value': '0',
+                    'when': 'remaining_reference',
+                },
+                {
+                    'type': 'replace_source_value',
+                    'target_variable': '_trancount',
+                    'when': 'remaining_reference',
+                },
+                {
+                    'type': 'track_transaction_depth',
+                    'target_variable': '_trancount',
+                    'when': 'remaining_reference',
+                    'increment_template': '{target_variable} := {target_variable} + 1',
+                    'decrement_template': '{target_variable} := GREATEST({target_variable} - 1, 0)',
+                    'reset_template': '{target_variable} := 0',
                 },
             ],
         },
@@ -1049,12 +1081,65 @@ MAPPINGS = [
     ('DYNAMIC_SQL', 'dynamic literals', "format('%L', value)", 'PATTERN', 'dynamic_literal_handler', 90, {}),
     ('DYNAMIC_SQL', 'dynamic SQL concatenation', 'safe format/parameterization', 'PATTERN', 'dynamic_concat_handler', 100, {}),
     ('DYNAMIC_SQL', 'dynamic ORDER BY', 'validated identifier formatting', 'PATTERN', 'dynamic_order_handler', 90, {}),
-    ('TRANSACTION', 'BEGIN TRANSACTION', 'BEGIN', 'CONTEXT', 'transaction_begin_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'COMMIT TRANSACTION', 'COMMIT', 'CONTEXT', 'transaction_commit_conversion', 40, {'level': 4, 'auto_convert': False}),
-    ('TRANSACTION', 'ROLLBACK TRANSACTION', 'ROLLBACK', 'CONTEXT', 'transaction_rollback_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'SAVE TRANSACTION', 'SAVEPOINT', 'CONTEXT', 'savepoint_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'ROLLBACK TO SAVEPOINT', 'ROLLBACK TO SAVEPOINT', 'PATTERN', 'rollback_savepoint_handler', 90, {}),
-    ('TRANSACTION', 'nested transaction', 'savepoint-based rewrite', 'CONTEXT', 'nested_transaction_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL does not implement SQL Server nested transactions identically.'}),
+    ('TRANSACTION', 'BEGIN TRANSACTION', 'BEGIN', 'CONTEXT', 'transaction_begin_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'BEGIN',
+            'nested_mode': 'flatten_with_depth_counter',
+        },
+    }),
+    ('TRANSACTION', 'COMMIT TRANSACTION', 'COMMIT', 'CONTEXT', 'transaction_commit_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'COMMIT',
+            'nested_mode': 'decrement_counter_commit_at_zero',
+        },
+    }),
+    ('TRANSACTION', 'ROLLBACK TRANSACTION', 'ROLLBACK', 'CONTEXT', 'transaction_rollback_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'ROLLBACK',
+            'pre_cursor_subtransaction': True,
+            'subtransaction_sqlstate': 'PTX01',
+        },
+    }),
+    ('TRANSACTION', 'SAVE TRANSACTION', 'BEGIN ... EXCEPTION (lexical subtransaction)', 'CONTEXT', 'savepoint_conversion', 75, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'SAVEPOINT',
+            'supported': True,
+            'strategy': 'subtransaction_exception_block',
+            'sqlstate_prefix': 'PS',
+            'reason_code': 'SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL',
+        },
+    }),
+    ('TRANSACTION', 'ROLLBACK TO SAVEPOINT', 'RAISE SQLSTATE (subtransaction rollback)', 'PATTERN', 'rollback_savepoint_handler', 80, {
+        'handler_options': {
+            'tx_action': 'ROLLBACK_SAVEPOINT',
+            'supported': True,
+            'strategy': 'subtransaction_exception_block',
+            'sqlstate_prefix': 'PS',
+            'reason_code': 'SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL',
+        },
+    }),
+    ('TRANSACTION', 'nested transaction', 'flattened depth-tracked transaction', 'CONTEXT', 'nested_transaction_conversion', 75, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'supported': True,
+            'strategy': 'flatten_outer_commit_with_trancount',
+        },
+        'semantic_difference': 'Inner BEGIN/COMMIT track nesting depth via PostgreSQL transaction counter semantics without premature commit.',
+    }),
     ('TRANSACTION', 'distributed transaction', 'distributed transaction review', 'PATTERN', 'distributed_transaction_handler', 70, {}),
     ('TRANSACTION', 'implicit transaction mode', 'transaction mode review', 'PATTERN', 'implicit_transaction_handler', 80, {}),
     ('ERROR_HANDLING', 'TRY...CATCH', 'BEGIN...EXCEPTION', 'PATTERN', 'try_catch_handler', 100, {
