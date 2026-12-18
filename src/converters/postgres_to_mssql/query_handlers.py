@@ -11,41 +11,6 @@ class QueryHandlerError(ValueError):
     """Raised when a PostgreSQL query construct cannot be safely lowered to T-SQL."""
 
 
-_INTERVAL_UNIT_MAP = {
-    "year": "YEAR",
-    "years": "YEAR",
-    "yr": "YEAR",
-    "yrs": "YEAR",
-    "quarter": "QUARTER",
-    "quarters": "QUARTER",
-    "month": "MONTH",
-    "months": "MONTH",
-    "mon": "MONTH",
-    "mons": "MONTH",
-    "week": "WEEK",
-    "weeks": "WEEK",
-    "day": "DAY",
-    "days": "DAY",
-    "hour": "HOUR",
-    "hours": "HOUR",
-    "hr": "HOUR",
-    "hrs": "HOUR",
-    "minute": "MINUTE",
-    "minutes": "MINUTE",
-    "min": "MINUTE",
-    "mins": "MINUTE",
-    "second": "SECOND",
-    "seconds": "SECOND",
-    "sec": "SECOND",
-    "secs": "SECOND",
-    "millisecond": "MILLISECOND",
-    "milliseconds": "MILLISECOND",
-    "ms": "MILLISECOND",
-    "microsecond": "MICROSECOND",
-    "microseconds": "MICROSECOND",
-}
-
-
 def rewrite_postgres_ilike(expression, sqlglot):
     """Lower PostgreSQL `ILIKE` / `NOT ILIKE` to collation-independent `LOWER(...) LIKE LOWER(...)`."""
     exp = sqlglot.exp
@@ -101,33 +66,17 @@ def rewrite_postgres_regex_operators(expression, sqlglot):
     return expression.transform(rewrite)
 
 
-def rewrite_postgres_extract_and_datetime(expression, sqlglot):
+def rewrite_postgres_extract_and_datetime(
+    expression,
+    sqlglot,
+    function_handler_options: dict[str, dict] | None = None,
+):
     """Lower EXTRACT, CURRENT_DATE/TIME, and INTERVAL arithmetic to T-SQL."""
     exp = sqlglot.exp
-
-    datepart_map = {
-        "year": "YEAR",
-        "years": "YEAR",
-        "quarter": "QUARTER",
-        "quarters": "QUARTER",
-        "month": "MONTH",
-        "months": "MONTH",
-        "day": "DAY",
-        "days": "DAY",
-        "doy": "DAYOFYEAR",
-        "week": "ISO_WEEK",
-        "weeks": "ISO_WEEK",
-        "hour": "HOUR",
-        "hours": "HOUR",
-        "minute": "MINUTE",
-        "minutes": "MINUTE",
-        "second": "SECOND",
-        "seconds": "SECOND",
-        "millisecond": "MILLISECOND",
-        "milliseconds": "MILLISECOND",
-        "microsecond": "MICROSECOND",
-        "microseconds": "MICROSECOND",
-    }
+    date_part_options = (function_handler_options or {}).get("DATE_PART", {})
+    datepart_map = date_part_options.get("unit_map", {})
+    interval_unit_map = date_part_options.get("interval_unit_map", {})
+    special_unit_map = date_part_options.get("special_unit_map", {})
 
     def unwrap_paren(node):
         while isinstance(node, exp.Paren):
@@ -145,14 +94,20 @@ def rewrite_postgres_extract_and_datetime(expression, sqlglot):
                 if tokens:
                     result = []
                     for num, unit in tokens:
-                        tsql_unit = _INTERVAL_UNIT_MAP.get(unit.lower())
+                        tsql_unit = interval_unit_map.get(unit.lower())
                         if tsql_unit is None:
-                            return None
+                            raise QueryHandlerError(
+                                f"No configured T-SQL interval mapping exists for unit {unit!r}."
+                            )
                         result.append((tsql_unit, exp.Literal.number(int(num))))
                     return result
                 return None
-            tsql_unit = _INTERVAL_UNIT_MAP.get(unit_raw)
+            tsql_unit = interval_unit_map.get(unit_raw)
             if tsql_unit is None or value_node is None:
+                if value_node is not None:
+                    raise QueryHandlerError(
+                        f"No configured T-SQL interval mapping exists for unit {unit_raw!r}."
+                    )
                 return None
             if isinstance(value_node, exp.Literal) and value_node.is_string:
                 text = str(value_node.this).strip()
@@ -195,20 +150,37 @@ def rewrite_postgres_extract_and_datetime(expression, sqlglot):
         if isinstance(node, exp.Extract):
             field = str(getattr(node.this, "this", node.this) or "").strip().lower()
             dt = node.expression.copy()
-            if field == "epoch":
-                return sqlglot.parse_one(
-                    f"DATEDIFF_BIG(SECOND, '1970-01-01T00:00:00', CAST({dt.sql(dialect='tsql')} AS DATETIME2))",
-                    read="tsql",
-                )
-            if field == "dow":
-                return sqlglot.parse_one(
-                    f"((DATEPART(WEEKDAY, {dt.sql(dialect='tsql')}) + @@DATEFIRST - 1) % 7)",
-                    read="tsql",
-                )
-            if field == "isodow":
-                return sqlglot.parse_one(
-                    f"(((DATEPART(WEEKDAY, {dt.sql(dialect='tsql')}) + @@DATEFIRST - 2) % 7) + 1)",
-                    read="tsql",
+            special_template = special_unit_map.get(field)
+            if special_template:
+                # A special unit can provide templates for different AST shapes.
+                # EXTRACT(EPOCH FROM timestamp) and EXTRACT(EPOCH FROM timestamp
+                # difference) have different meanings, so use configured
+                # templates instead of treating both inputs as timestamps.
+                template_value = special_template
+                interval_expression = unwrap_paren(dt)
+                if isinstance(special_template, dict):
+                    template_value = special_template.get("value")
+                    if isinstance(interval_expression, exp.Sub):
+                        template_value = special_template.get("subtraction", template_value)
+                if not isinstance(template_value, str) or not template_value.strip():
+                    raise QueryHandlerError(
+                        f"EXTRACT field {field!r} has no usable configured T-SQL template."
+                    )
+
+                template = sqlglot.parse_one(template_value, read="tsql")
+                substitutions = {"__dt": dt}
+                if isinstance(interval_expression, exp.Sub):
+                    substitutions.update(
+                        {
+                            "__start": interval_expression.expression,
+                            "__end": interval_expression.this,
+                        }
+                    )
+                return template.transform(
+                    lambda child: substitutions[child.name].copy()
+                    if isinstance(child, exp.Column) and child.name in substitutions
+                    else child,
+                    copy=True,
                 )
             tsql_unit = datepart_map.get(field)
             if tsql_unit:
@@ -216,7 +188,9 @@ def rewrite_postgres_extract_and_datetime(expression, sqlglot):
                     this="DATEPART",
                     expressions=[exp.Var(this=tsql_unit), dt],
                 )
-            raise QueryHandlerError(f"Unsupported EXTRACT field {field!r} for T-SQL.")
+            raise QueryHandlerError(
+                f"No configured T-SQL mapping exists for EXTRACT field {field!r}."
+            )
 
         if isinstance(node, exp.CurrentDate):
             return sqlglot.parse_one("CAST(GETDATE() AS DATE)", read="tsql")
@@ -252,6 +226,59 @@ def rewrite_postgres_extract_and_datetime(expression, sqlglot):
     return expression.transform(rewrite)
 
 
+def rewrite_boolean_case_comparisons(expression, sqlglot):
+    """Collapse CASE 1/0 expressions compared to a Boolean integer into predicates."""
+    exp = sqlglot.exp
+
+    def numeric_literal(node, expected: str) -> bool:
+        return (
+            isinstance(node, exp.Literal)
+            and not node.is_string
+            and str(node.this) == expected
+        )
+
+    def boolean_case(node):
+        if not isinstance(node, exp.Case):
+            return None
+        branches = node.args.get("ifs") or []
+        default = node.args.get("default")
+        if (
+            len(branches) != 1
+            or not isinstance(branches[0], exp.If)
+            or not numeric_literal(branches[0].args.get("true"), "1")
+            or not numeric_literal(default, "0")
+        ):
+            return None
+        return branches[0].this
+
+    def rewrite(node):
+        if not isinstance(node, (exp.EQ, exp.NEQ)):
+            return node
+
+        for case_node, literal_node in (
+            (node.this, node.expression),
+            (node.expression, node.this),
+        ):
+            predicate = boolean_case(case_node)
+            if predicate is None or not (
+                numeric_literal(literal_node, "0")
+                or numeric_literal(literal_node, "1")
+            ):
+                continue
+
+            equals_true = isinstance(node, exp.EQ) == numeric_literal(
+                literal_node, "1"
+            )
+            return (
+                predicate.copy()
+                if equals_true
+                else exp.Not(this=predicate.copy())
+            )
+        return node
+
+    return expression.transform(rewrite)
+
+
 def rewrite_postgres_substring(expression, sqlglot):
     """Ensure T-SQL SUBSTRING always has 3 arguments and handle negative LEFT counts."""
     exp = sqlglot.exp
@@ -271,13 +298,32 @@ def rewrite_postgres_lateral_joins(expression, sqlglot):
     """Convert PostgreSQL CROSS/LEFT JOIN LATERAL into T-SQL CROSS/OUTER APPLY."""
     exp = sqlglot.exp
 
+    def is_true(node):
+        while isinstance(node, exp.Paren):
+            node = node.this
+        return isinstance(node, exp.Boolean) and bool(node.this)
+
+    def inner_filter_alias(root):
+        occupied = {
+            (table.alias or table.name).casefold()
+            for table in root.find_all(exp.Table)
+        }
+        occupied.update(
+            cte.alias_or_name.casefold() for cte in root.find_all(exp.CTE)
+        )
+        index = 1
+        alias = "__pg_lateral_filter"
+        while alias.casefold() in occupied:
+            alias = f"__pg_lateral_filter_{index}"
+            index += 1
+        return alias
+
     def rewrite(node):
         if not isinstance(node, exp.Join):
             return node
         if not isinstance(node.this, exp.Lateral):
             return node
         side = str(node.args.get("side") or "").upper()
-        kind = str(node.args.get("kind") or "").upper()
         lateral = node.this
         subquery = lateral.this.copy() if lateral.this is not None else None
         if subquery is None:
@@ -285,14 +331,68 @@ def rewrite_postgres_lateral_joins(expression, sqlglot):
         alias = lateral.args.get("alias")
         if isinstance(alias, exp.TableAlias):
             subquery.set("alias", alias.copy())
-        new_join = exp.Join(
+
+        on_condition = node.args.get("on")
+        if on_condition is not None and not is_true(on_condition):
+            if not isinstance(subquery, exp.Subquery) or not isinstance(
+                subquery.this, exp.Query
+            ):
+                raise QueryHandlerError(
+                    "A nontrivial JOIN LATERAL condition can only be preserved "
+                    "for a PostgreSQL lateral subquery."
+                )
+
+            lateral_alias = alias.name if isinstance(alias, exp.TableAlias) else ""
+            filter_alias = inner_filter_alias(expression)
+            inner_relation = subquery.copy()
+            inner_relation.set(
+                "alias", exp.TableAlias(this=exp.to_identifier(filter_alias))
+            )
+            condition = on_condition.copy()
+            if lateral_alias:
+                def remap_lateral_alias(column):
+                    if (
+                        isinstance(column, exp.Column)
+                        and (column.table or "").casefold()
+                        == lateral_alias.casefold()
+                    ):
+                        copied = column.copy()
+                        copied.set("table", exp.to_identifier(filter_alias))
+                        return copied
+                    return column
+
+                condition = condition.transform(remap_lateral_alias, copy=True)
+            filtered_query = exp.Select(
+                expressions=[exp.Star()],
+                **{
+                    "from_": exp.From(this=inner_relation),
+                    "where": exp.Where(this=condition),
+                },
+            )
+            subquery = exp.Subquery(this=filtered_query)
+            if isinstance(alias, exp.TableAlias):
+                subquery.set("alias", alias.copy())
+
+        apply_relation = exp.Lateral(
             this=subquery,
-            side="OUTER" if side in {"LEFT", "OUTER"} else "CROSS",
-            kind="APPLY",
+            cross_apply=side not in {"LEFT", "OUTER"},
         )
-        return new_join
+        return exp.Join(this=apply_relation)
 
     return expression.transform(rewrite)
+
+
+def reject_data_modifying_ctes(expression, sqlglot):
+    """Fail closed for data-modifying CTEs, which T-SQL cannot define as CTE queries."""
+    exp = sqlglot.exp
+    dml_types = (exp.Insert, exp.Update, exp.Delete, exp.Merge)
+    for cte in expression.find_all(exp.CTE):
+        if any(isinstance(node, dml_types) for node in cte.this.walk()):
+            raise QueryHandlerError(
+                "PostgreSQL data-modifying CTEs cannot be represented as T-SQL CTEs. "
+                "Capture DML OUTPUT into a table variable and select from it explicitly."
+            )
+    return expression
 
 
 def rewrite_postgres_join_using(expression, sqlglot):
@@ -630,6 +730,47 @@ def rewrite_postgres_returning(expression, sqlglot):
     return copied
 
 
+def rewrite_postgres_merge_returning(expression, sqlglot):
+    """Rewrite PostgreSQL MERGE RETURNING to T-SQL MERGE OUTPUT."""
+    exp = sqlglot.exp
+    if not isinstance(expression, exp.Merge):
+        return expression
+    returning = expression.args.get("returning")
+    if not isinstance(returning, exp.Returning):
+        return expression
+
+    target_alias = expression.this.alias
+    output_exprs = []
+    for item in returning.expressions:
+        inner = item.this if isinstance(item, exp.Alias) else item
+        if (
+            isinstance(inner, exp.Anonymous)
+            and inner.name.casefold() == "merge_action"
+        ):
+            rewritten = exp.Var(this="$action")
+        elif isinstance(inner, exp.Column):
+            rewritten = inner.copy()
+            if (
+                target_alias
+                and (inner.table or "").casefold() == target_alias.casefold()
+            ):
+                rewritten.set(
+                    "table", exp.to_identifier("INSERTED")
+                )
+            else:
+                return expression
+        else:
+            return expression
+
+        if isinstance(item, exp.Alias):
+            rewritten = exp.alias_(rewritten, item.alias)
+        output_exprs.append(rewritten)
+
+    copied = expression.copy()
+    copied.set("returning", exp.Returning(expressions=output_exprs))
+    return copied
+
+
 def rewrite_postgres_temp_tables(expression, sqlglot, temp_table_names: set[str]):
     """Prefix tracked PostgreSQL temporary table references with `#` for MSSQL."""
     if not temp_table_names:
@@ -673,25 +814,46 @@ def rewrite_postgres_datatype_nodes(
     return expression.transform(rewrite)
 
 
+def rewrite_redundant_same_type_casts(expression, sqlglot):
+    """Remove nested CASTs when both casts target the same data type."""
+    exp = sqlglot.exp
+
+    def rewrite(node):
+        if not isinstance(node, exp.Cast) or not isinstance(node.this, exp.Cast):
+            return node
+        if node.args.get("to") == node.this.args.get("to"):
+            return node.this
+        return node
+
+    return expression.transform(rewrite)
+
+
 def apply_postgres_query_handlers(
     expression,
     sqlglot,
     datatype_converter: PostgreSQLDataTypeConverter,
     temp_table_names: set[str] | None = None,
+    function_handler_options: dict[str, dict] | None = None,
 ):
     """Run all structural PostgreSQL-to-MSSQL query AST rewrites in safe order."""
     expression = rewrite_postgres_on_conflict(expression, sqlglot)
     expression = rewrite_postgres_joined_update(expression, sqlglot)
     expression = rewrite_postgres_joined_delete(expression, sqlglot)
+    expression = rewrite_postgres_merge_returning(expression, sqlglot)
     expression = rewrite_postgres_returning(expression, sqlglot)
     expression = rewrite_postgres_lateral_joins(expression, sqlglot)
     expression = rewrite_postgres_join_using(expression, sqlglot)
     expression = rewrite_postgres_ilike(expression, sqlglot)
     expression = rewrite_postgres_regex_operators(expression, sqlglot)
-    expression = rewrite_postgres_extract_and_datetime(expression, sqlglot)
+    expression = rewrite_postgres_extract_and_datetime(
+        expression, sqlglot, function_handler_options
+    )
+    expression = rewrite_boolean_case_comparisons(expression, sqlglot)
     expression = rewrite_postgres_substring(expression, sqlglot)
     expression = rewrite_postgres_null_ordering(expression, sqlglot)
     if temp_table_names:
         expression = rewrite_postgres_temp_tables(expression, sqlglot, temp_table_names)
     expression = rewrite_postgres_datatype_nodes(expression, sqlglot, datatype_converter)
+    expression = rewrite_redundant_same_type_casts(expression, sqlglot)
+    expression = reject_data_modifying_ctes(expression, sqlglot)
     return expression

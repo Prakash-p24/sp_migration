@@ -76,24 +76,48 @@ class PostgreSQLProcedureConverter:
         control_flow_keys = PostgreSQLControlFlowConverter.mapping_lookup_keys(
             converted.body
         )
+        diagnostics_keys = self._collect_diagnostics_items(converted.body)
         procedure_body_sql = self._collect_procedure_sql(converted)
         source_functions = {
             item.get("name", "")
             for item in node.metadata.get("source_function_calls", [])
             if item.get("name")
         }
+        # DATE_PART's seeded handler options also configure SQLGlot's special
+        # EXTRACT and INTERVAL AST rewrites. Load that rule even though EXTRACT
+        # is not represented as an ordinary function call by SQLGlot.
+        source_functions.add("DATE_PART")
 
+        mapping_request = {
+            "source_types": source_types,
+            "syntax_constructs": (),
+            "outputs": (),
+            "functions": source_functions,
+            "source_constructs": control_flow_keys | diagnostics_keys,
+            "source_sql": procedure_body_sql,
+            "direction": "reverse",
+        }
         loaded_mappings = load_procedure_mappings(
             node.header.source_dialect or "postgres",
             node.header.target_dialect or "mssql",
-            source_types=source_types,
-            syntax_constructs=(),
-            outputs=(),
-            functions=source_functions,
-            source_constructs=control_flow_keys,
-            source_sql=procedure_body_sql,
-            direction="reverse",
+            **mapping_request,
         )
+
+        # Function handlers can declare which literal arguments contain type
+        # names. Resolve those types from the same reverse DATA_TYPE mappings
+        # before constructing the datatype converter used by the handlers.
+        handler_argument_types = self._collect_handler_type_arguments(
+            converted, loaded_mappings.function_handler_options
+        )
+        additional_types = handler_argument_types - source_types
+        if additional_types:
+            source_types.update(additional_types)
+            mapping_request["source_types"] = source_types
+            loaded_mappings = load_procedure_mappings(
+                node.header.source_dialect or "postgres",
+                node.header.target_dialect or "mssql",
+                **mapping_request,
+            )
 
         # Build type mappings only from database reverse mappings and explicit overrides.
         type_mappings = {**loaded_mappings.data_types, **explicit_overrides}
@@ -480,6 +504,94 @@ class PostgreSQLProcedureConverter:
         return found
 
     @classmethod
+    def _collect_handler_type_arguments(
+        cls,
+        procedure: Procedure,
+        function_handler_options: dict[str, dict],
+    ) -> set[str]:
+        """Collect literal type arguments declared by database handler metadata."""
+        configured_indexes = {
+            str(function_name).strip().upper().removesuffix("()"): {
+                index
+                for index in options.get("type_argument_indexes", [])
+                if isinstance(index, int) and index >= 0
+            }
+            for function_name, options in function_handler_options.items()
+            if isinstance(options, dict)
+            and isinstance(options.get("type_argument_indexes", []), list)
+        }
+        configured_indexes = {
+            name: indexes for name, indexes in configured_indexes.items() if indexes
+        }
+        if not configured_indexes:
+            return set()
+
+        try:
+            import sqlglot
+            from sqlglot import exp
+        except ImportError:  # pragma: no cover - SQLGlot is a required dependency
+            return set()
+
+        types: set[str] = set()
+        pending = list(procedure.body)
+        while pending:
+            statement = pending.pop()
+            source_sql = str(
+                statement.original_sql
+                or statement.attributes.get("source_sql")
+                or ""
+            ).strip().rstrip(";").strip()
+            open_for = re.match(
+                r'(?is)^OPEN\s+(?:"(?:""|[^"])+"|[\w$]+)\s+FOR\s+(?P<query>[\s\S]+)$',
+                source_sql,
+            )
+            if open_for:
+                source_sql = open_for.group("query").strip()
+            if source_sql:
+                try:
+                    roots = sqlglot.parse(
+                        source_sql,
+                        read="postgres",
+                        error_level=sqlglot.errors.ErrorLevel.IGNORE,
+                    )
+                except Exception:
+                    roots = []
+                for root in roots:
+                    if root is None:
+                        continue
+                    for function in root.find_all(exp.Func):
+                        name = (
+                            str(function.this)
+                            if isinstance(function, exp.Anonymous)
+                            else str(function.sql_name() or "")
+                        ).strip().upper().removesuffix("()")
+                        indexes = configured_indexes.get(name, set())
+                        if not indexes:
+                            continue
+                        arguments = list(function.args.get("expressions") or [])
+                        this_arg = function.args.get("this")
+                        if this_arg is not None and not isinstance(
+                            function, exp.Anonymous
+                        ):
+                            arguments.insert(0, this_arg)
+                        for index in indexes:
+                            if index >= len(arguments):
+                                continue
+                            argument = arguments[index]
+                            if isinstance(argument, exp.Literal) and argument.is_string:
+                                value = str(argument.this).strip()
+                                if value:
+                                    types.add(value)
+            pending.extend(statement.body)
+            pending.extend(statement.else_body)
+            pending.extend(
+                child
+                for child in statement.attributes.get("catch_body", []) or []
+                if isinstance(child, Statement)
+            )
+        return types
+
+    @classmethod
     def _collect_procedure_sql(cls, procedure: Procedure) -> str:
         chunks: list[str] = []
 
@@ -496,6 +608,39 @@ class PostgreSQLProcedureConverter:
 
         visit(procedure.body)
         return "\n".join(chunks)
+
+    @classmethod
+    def _collect_diagnostics_items(cls, statements: list[Statement]) -> set[str]:
+        """Find PostgreSQL diagnostics names needed for reverse mapping lookup."""
+        items: set[str] = set()
+        pending = list(statements)
+        while pending:
+            statement = pending.pop()
+            source_sql = str(
+                statement.attributes.get("source_sql")
+                or statement.original_sql
+                or ""
+            )
+            match = re.match(
+                r"(?is)^GET\s+(?:(?:CURRENT|STACKED)\s+)?DIAGNOSTICS\s+(.+)$",
+                source_sql.strip().rstrip(";"),
+            )
+            if match:
+                items.update(
+                    item.upper()
+                    for item in re.findall(
+                        r"(?i)(?::=|=)\s*([A-Za-z_][A-Za-z0-9_]*)",
+                        match.group(1),
+                    )
+                )
+            pending.extend(statement.body)
+            pending.extend(statement.else_body)
+            pending.extend(
+                item
+                for item in statement.attributes.get("catch_body", []) or []
+                if isinstance(item, Statement)
+            )
+        return items
 
     @staticmethod
     def _warning(code: str, message: str, location) -> dict[str, str]:

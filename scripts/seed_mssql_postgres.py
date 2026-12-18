@@ -1108,6 +1108,44 @@ MAPPINGS = [
     ('ERROR_HANDLING', 'ERROR_MESSAGE()', 'SQLERRM', 'CONTEXT', 'error_message_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_NUMBER()', 'SQLSTATE / exception diagnostics', 'CONTEXT', 'error_number_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_LINE()', 'diagnostics / source tracking', 'CONTEXT', 'error_line_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('ERROR_HANDLING', '@@ROWCOUNT', 'ROW_COUNT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': '@@ROWCOUNT',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_MESSAGE', 'MESSAGE_TEXT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_MESSAGE()',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_SQLSTATE', 'RETURNED_SQLSTATE', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'CAST(ERROR_NUMBER() AS NVARCHAR(20))',
+        'requires_review': True,
+        'semantic_difference': 'SQL Server error numbers are not PostgreSQL SQLSTATE values.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_EXCEPTION_CONTEXT', 'PG_EXCEPTION_CONTEXT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_PROCEDURE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL ERROR_PROCEDURE() does not reproduce PostgreSQL exception context.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_CONTEXT', 'PG_CONTEXT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_PROCEDURE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL ERROR_PROCEDURE() does not reproduce PostgreSQL execution context.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_EXCEPTION_DETAIL', 'PG_EXCEPTION_DETAIL', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_MESSAGE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL does not expose PostgreSQL exception detail separately.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_EXCEPTION_HINT', 'PG_EXCEPTION_HINT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_MESSAGE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL does not expose PostgreSQL exception hint separately.',
+    }),
     ('ERROR_HANDLING', 'ERROR_PROCEDURE()', 'context tracking', 'PATTERN', 'error_procedure_handler', 90, {}),
     ('ERROR_HANDLING', 'XACT_STATE()', 'transaction state strategy', 'PATTERN', 'xact_state_handler', 90, {}),
     ('ERROR_HANDLING', 'SET XACT_ABORT ON', 'exception/transaction handling', 'PATTERN', 'xact_abort_handler', 90, {'skip_generation': True}),
@@ -1336,15 +1374,15 @@ MAPPINGS = [
     ('AGGREGATE', 'VAR', 'var_samp', 'EXACT', 'aggregate_sample_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'VARP', 'var_pop', 'EXACT', 'aggregate_population_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'CHECKSUM_AGG', 'custom aggregate / review', 'CONTEXT', 'checksum_agg_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'No equivalent checksum aggregate; define validation-specific replacement.'}),
-    ('OPERATOR', '!<', '>=', 'EXACT', None, 100, {}),
-    ('OPERATOR', '!>', '<=', 'EXACT', None, 100, {}),
-    ('OPERATOR', '!=', '<>', 'EXACT', None, 100, {}),
+    ('OPERATOR', '!<', '>=', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '>='}),
+    ('OPERATOR', '!>', '<=', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '<='}),
+    ('OPERATOR', '!=', '<>', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '<>'}),
     ('OPERATOR', '+=', 'x := x + value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'T-SQL compound assignment must be rewritten as an assignment expression/statement.'}),
     ('OPERATOR', '-=', 'x := x - value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '*=', 'x := x * value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '/=', 'x := x / value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '%', '%', 'EXACT', None, 100, {}),
-    ('OPERATOR', '^', '#', 'EXACT', None, 100, {}),
+    ('OPERATOR', '^', '#', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '^'}),
     ('OPERATOR', '%=', 'x := x % value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '&=', 'x := x & value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '|=', 'x := x | value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1613,6 +1651,9 @@ _POSTGRES_MSSQL_FUNCTION_HANDLERS = [
     ('CURRENT_SCHEMA', 'current_schema_handler'),
 ]
 _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
+    'PG_INPUT_IS_VALID': {
+        'type_argument_indexes': [1],
+    },
     'DATE_PART': {
         'unit_map': {
             'year': 'YEAR', 'years': 'YEAR', 'yr': 'YEAR', 'y': 'YEAR',
@@ -1627,10 +1668,25 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
             'millisecond': 'MILLISECOND', 'milliseconds': 'MILLISECOND', 'ms': 'MILLISECOND',
             'microsecond': 'MICROSECOND', 'microseconds': 'MICROSECOND', 'us': 'MICROSECOND',
         },
+        'interval_unit_map': {
+            'year': 'YEAR', 'years': 'YEAR', 'yr': 'YEAR', 'yrs': 'YEAR',
+            'quarter': 'QUARTER', 'quarters': 'QUARTER',
+            'month': 'MONTH', 'months': 'MONTH', 'mon': 'MONTH', 'mons': 'MONTH',
+            'week': 'WEEK', 'weeks': 'WEEK',
+            'day': 'DAY', 'days': 'DAY',
+            'hour': 'HOUR', 'hours': 'HOUR', 'hr': 'HOUR', 'hrs': 'HOUR',
+            'minute': 'MINUTE', 'minutes': 'MINUTE', 'min': 'MINUTE', 'mins': 'MINUTE',
+            'second': 'SECOND', 'seconds': 'SECOND', 'sec': 'SECOND', 'secs': 'SECOND',
+            'millisecond': 'MILLISECOND', 'milliseconds': 'MILLISECOND', 'ms': 'MILLISECOND',
+            'microsecond': 'MICROSECOND', 'microseconds': 'MICROSECOND',
+        },
         'special_unit_map': {
             'dow': '((DATEPART(WEEKDAY, __dt) + @@DATEFIRST - 1) % 7)',
             'isodow': '(((DATEPART(WEEKDAY, __dt) + @@DATEFIRST - 2) % 7) + 1)',
-            'epoch': "DATEDIFF_BIG(SECOND, '1970-01-01T00:00:00', CAST(__dt AS DATETIME2))",
+            'epoch': {
+                'value': "DATEDIFF_BIG(SECOND, '1970-01-01T00:00:00', CAST(__dt AS DATETIME2))",
+                'subtraction': "DATEDIFF_BIG(SECOND, __start, __end)",
+            },
         },
     },
     'DATE_TRUNC': {
@@ -1757,12 +1813,7 @@ def _with_reverse_support_metadata(mapping):
         if supported:
             # Reverse outputs are canonical PostgreSQL/T-SQL operators; never
             # emit SQL Server's deprecated !< / !> aliases from PostgreSQL.
-            meta.setdefault(
-                "reverse_target",
-                {"!<": ">=", "!>": "<=", "!=": "<>", "^": "^"}.get(
-                    source, source
-                ),
-            )
+            meta.setdefault("reverse_target", source)
     elif category == "CONTROL_FLOW":
         supported = "tsql_expression" in meta
     elif category == "ERROR_HANDLING":

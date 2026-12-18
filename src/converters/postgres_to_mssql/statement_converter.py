@@ -487,7 +487,9 @@ class PostgreSQLStatementConverter:
         # 2. GET [CURRENT|STACKED] DIAGNOSTICS
         if re.match(r"(?is)^GET\s+(?:(?:CURRENT|STACKED)\s+)?DIAGNOSTICS\b", source_sql):
             diag_sql, diag_warnings = convert_get_diagnostics(
-                source_sql, self.variable_names
+                source_sql,
+                self.variable_names,
+                self.control_flow_mappings,
             )
             for w in diag_warnings:
                 self.warnings.append(
@@ -877,11 +879,15 @@ class PostgreSQLStatementConverter:
                 or parameter_mode not in {"OUT", "INOUT"}
             ):
                 return None
-            query = self._translate_sql(
-                open_for.group("query"),
-                location,
-                feature="cursor query",
+            query = self._convert_data_modifying_cte_cursor_query(
+                open_for.group("query"), location
             )
+            if query is None:
+                query = self._translate_sql(
+                    open_for.group("query"),
+                    location,
+                    feature="cursor query",
+                )
             if query is None:
                 return None
             query = query.strip().rstrip(";")
@@ -927,6 +933,135 @@ class PostgreSQLStatementConverter:
             ]
             result += " INTO " + ", ".join(rendered)
         return result, None
+
+    def _convert_data_modifying_cte_cursor_query(
+        self, source: str, location
+    ) -> str | None:
+        """Lower a cursor query with DML CTEs to table-variable OUTPUT capture."""
+        try:
+            expression = sqlglot.parse_one(source.strip().rstrip(";"), read="postgres")
+        except sqlglot.errors.ParseError:
+            return None
+
+        if not isinstance(expression, exp.Select):
+            return None
+        with_clause = expression.args.get("with_")
+        if not isinstance(with_clause, exp.With):
+            return None
+
+        dml_types = (exp.Merge, exp.Insert, exp.Update, exp.Delete)
+        ctes = with_clause.expressions
+        dml_ctes = [
+            cte for cte in ctes if isinstance(cte.this, dml_types)
+        ]
+        if not dml_ctes:
+            return None
+
+        regular_ctes = [
+            cte for cte in ctes if not isinstance(cte.this, dml_types)
+        ]
+        regular_cte_names = {
+            str(cte.alias).casefold() for cte in regular_ctes if cte.alias
+        }
+        dml_cte_table_vars: dict[str, str] = {}
+        declarations: list[str] = []
+        dml_statements: list[str] = []
+
+        for cte in dml_ctes:
+            cte_name = str(cte.alias).casefold()
+            if not cte_name:
+                return None
+
+            dml = cte.this
+            returning = dml.args.get("returning")
+            if not isinstance(returning, exp.Returning):
+                return None
+
+            output_columns: list[str] = []
+            for item in returning.expressions:
+                if isinstance(item, exp.Star):
+                    return None
+                name = item.alias_or_name
+                if not name or name == "*":
+                    return None
+                output_columns.append(str(name))
+            if len(output_columns) != len(
+                {name.casefold() for name in output_columns}
+            ):
+                return None
+
+            self._temp_counter[0] += 1
+            table_var = f"__pg_dml_out_{self._temp_counter[0]}"
+            dml_cte_table_vars[cte_name] = table_var
+
+            dml_copy = dml.copy()
+            for table in dml_copy.find_all(exp.Table):
+                prior_var = dml_cte_table_vars.get(table.name.casefold())
+                if prior_var is not None:
+                    table.set("this", exp.to_identifier(prior_var))
+                elif table.name.casefold() in regular_cte_names:
+                    return None
+
+            dml_sql = dml_copy.sql(dialect="postgres")
+            translated_dml = self._translate_sql(
+                dml_sql,
+                location,
+                feature="cursor query",
+            )
+            if translated_dml is None:
+                return None
+            try:
+                dml_tsql = sqlglot.parse_one(translated_dml, read="tsql")
+            except sqlglot.errors.ParseError:
+                return None
+            translated_returning = dml_tsql.args.get("returning")
+            if not isinstance(translated_returning, exp.Returning):
+                return None
+            translated_returning.set("into", exp.Var(this=f"@{table_var}"))
+
+            column_declarations = ", ".join(
+                f"{self._quote_mssql_identifier(name)} SQL_VARIANT"
+                for name in output_columns
+            )
+            declarations.append(
+                f"DECLARE @{table_var} TABLE ({column_declarations})"
+            )
+            dml_statements.append(dml_tsql.sql(dialect="tsql"))
+
+        outer_expression = expression.copy()
+        if regular_ctes:
+            with_clause = outer_expression.args["with_"]
+            with_clause.set("expressions", regular_ctes)
+        else:
+            outer_expression.set("with_", None)
+
+        placeholder_to_table_var = {
+            table_var: table_var for table_var in dml_cte_table_vars.values()
+        }
+        for table in outer_expression.find_all(exp.Table):
+            table_var = dml_cte_table_vars.get(table.name.casefold())
+            if table_var is not None:
+                table.set("this", exp.to_identifier(table_var))
+
+        outer_tsql = self._translate_sql(
+            outer_expression.sql(dialect="postgres"),
+            location,
+            feature="cursor query",
+        )
+        if outer_tsql is None:
+            return None
+        try:
+            outer_tsql_ast = sqlglot.parse_one(outer_tsql, read="tsql")
+        except sqlglot.errors.ParseError:
+            return None
+        for table in outer_tsql_ast.find_all(exp.Table):
+            if table.name in placeholder_to_table_var:
+                table.set("this", exp.Var(this=f"@{table.name}"))
+
+        statements = declarations + dml_statements + [
+            outer_tsql_ast.sql(dialect="tsql")
+        ]
+        return ";\n".join(statements)
 
     def _convert_cursor_statement(self, source: str, location) -> str | None:
         result = self._convert_cursor_statement_details(source, location)

@@ -97,6 +97,7 @@ def transpile_postgres_statement_to_tsql(
             sqlglot,
             converter,
             temp_table_names=temp_table_names,
+            function_handler_options=function_handler_options,
         )
 
         matched_handlers: set[str] = set()
@@ -190,7 +191,12 @@ def transpile_postgres_expression_to_tsql(
         expr = parsed.expressions[0]
         expr = _replace_variable_references(expr, variable_names or {}, exp)
         expr = rewrite_postgres_json_expressions(expr, sqlglot)
-        expr = apply_postgres_query_handlers(expr, sqlglot, converter)
+        expr = apply_postgres_query_handlers(
+            expr,
+            sqlglot,
+            converter,
+            function_handler_options=function_handler_options,
+        )
         matched_handlers: set[str] = set()
         expr = expr.transform(
             lambda node: _apply_handler_node(

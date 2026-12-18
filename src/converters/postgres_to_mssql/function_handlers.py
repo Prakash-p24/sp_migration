@@ -144,9 +144,29 @@ def _date_part(call: _FunctionCall):
         raise FunctionHandlerError("DATE_PART special_unit_map must be an object in handler metadata.")
     special_template = special_unit_map.get(unit_key)
     if special_template:
+        template_value = special_template
+        if isinstance(special_template, dict):
+            template_value = special_template.get("value")
+            interval_expression = args[1]
+            while isinstance(interval_expression, exp.Paren):
+                interval_expression = interval_expression.this
+            if isinstance(interval_expression, exp.Sub):
+                template_value = special_template.get("subtraction", template_value)
+        if not isinstance(template_value, str) or not template_value.strip():
+            raise FunctionHandlerError(
+                f"DATE_PART field {raw_unit!r} has no usable configured T-SQL template."
+            )
+        substitutions = {"__dt": args[1]}
+        if isinstance(special_template, dict) and isinstance(interval_expression, exp.Sub):
+            substitutions.update(
+                {
+                    "__start": interval_expression.expression,
+                    "__end": interval_expression.this,
+                }
+            )
         return _substitute(
-            _parse_tsql(str(special_template), sqlglot),
-            {"__dt": args[1]},
+            _parse_tsql(template_value, sqlglot),
+            substitutions,
             exp,
         )
     unit_map = call.options.get("unit_map")
@@ -578,29 +598,29 @@ def _pg_input_is_valid(call: _FunctionCall):
         raise FunctionHandlerError("PG_INPUT_IS_VALID requires a literal type name.")
     normalized = target_type_name.strip().upper()
     if normalized in {"JSON", "JSONB"}:
-        return exp.Anonymous(this="ISJSON", expressions=[args[0].copy()])
-    if normalized in {"NUMERIC", "DECIMAL", "INT", "INTEGER", "BIGINT", "SMALLINT", "FLOAT", "REAL"}:
-        mapped_type, found = call.datatype_converter.convert_with_status(normalized)
-        tsql_type = mapped_type if found else "FLOAT"
-        return _substitute(
-            _parse_tsql(
-                f"CASE WHEN TRY_CAST(__val AS {tsql_type}) IS NOT NULL THEN 1 ELSE 0 END",
-                sqlglot,
-            ),
+        return exp.EQ(
+            this=exp.Anonymous(this="ISJSON", expressions=[args[0].copy()]),
+            expression=exp.Literal.number(1),
+        )
+
+    def try_cast_predicate(target_type: str):
+        cast_expression = _substitute(
+            _parse_tsql("TRY_CAST(__val AS " + target_type + ")", sqlglot),
             {"__val": args[0]},
             exp,
         )
+        return exp.Is(
+            this=cast_expression,
+            expression=exp.Null(),
+            negate=True,
+        )
+
     mapped_type, found = call.datatype_converter.convert_with_status(normalized)
     if not found:
-        raise FunctionHandlerError(f"PG_INPUT_IS_VALID type {target_type_name!r} has no T-SQL mapping.")
-    return _substitute(
-        _parse_tsql(
-            f"CASE WHEN TRY_CAST(__val AS {mapped_type}) IS NOT NULL THEN 1 ELSE 0 END",
-            sqlglot,
-        ),
-        {"__val": args[0]},
-        exp,
-    )
+        raise FunctionHandlerError(
+            f"PG_INPUT_IS_VALID type {target_type_name!r} has no configured T-SQL mapping."
+        )
+    return try_cast_predicate(mapped_type)
 
 
 def _build_json_path_from_args(path_args: list[Any], exp) -> str:

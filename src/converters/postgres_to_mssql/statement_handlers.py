@@ -20,6 +20,7 @@ from src.ir.procedure import VariableDeclaration
 def convert_get_diagnostics(
     source_sql: str,
     variable_names: dict[str, str],
+    mapping_rules: dict[str, dict[str, dict]] | None = None,
 ) -> tuple[str | None, list[dict[str, str]]]:
     """Convert PL/pgSQL `GET [CURRENT | STACKED] DIAGNOSTICS var = item` to T-SQL."""
     cleaned = " ".join(source_sql.strip().rstrip(";").split())
@@ -30,15 +31,6 @@ def convert_get_diagnostics(
     if not match:
         return None, []
 
-    item_map = {
-        "ROW_COUNT": "@@ROWCOUNT",
-        "MESSAGE_TEXT": "ERROR_MESSAGE()",
-        "RETURNED_SQLSTATE": "CAST(ERROR_NUMBER() AS NVARCHAR(20))",
-        "PG_EXCEPTION_CONTEXT": "ERROR_PROCEDURE()",
-        "PG_CONTEXT": "ERROR_PROCEDURE()",
-        "PG_EXCEPTION_DETAIL": "ERROR_MESSAGE()",
-        "PG_EXCEPTION_HINT": "ERROR_MESSAGE()",
-    }
     assignments: list[str] = []
     warnings: list[dict[str, str]] = []
     for part in split_sql_commas(match.group("items")):
@@ -51,13 +43,30 @@ def convert_get_diagnostics(
         var_raw = assign_match.group("var").strip().strip('"')
         diag_item = assign_match.group("item").upper()
         target_var = variable_names.get(var_raw.casefold(), "@" + var_raw.lstrip("@"))
-        tsql_expr = item_map.get(diag_item)
+        rule = (mapping_rules or {}).get("ERROR_HANDLING", {}).get(diag_item, {})
+        metadata = rule.get("metadata", {}) if isinstance(rule, dict) else {}
+        configured_expr = (
+            metadata.get("tsql_expression")
+            if isinstance(metadata, dict)
+            else None
+        )
+        tsql_expr = configured_expr or (
+            rule.get("target") if isinstance(rule, dict) else None
+        )
         if tsql_expr is None:
             warnings.append({
                 "code": "POSTGRES_DIAGNOSTICS_REQUIRES_REVIEW",
-                "message": f"PostgreSQL diagnostics item {diag_item!r} has no direct T-SQL equivalent.",
+                "message": f"PostgreSQL diagnostics item {diag_item!r} has no configured MSSQL mapping.",
             })
             return None, warnings
+        if isinstance(metadata, dict) and metadata.get("requires_review"):
+            warnings.append({
+                "code": "POSTGRES_DIAGNOSTICS_SEMANTIC_DIFFERENCE",
+                "message": str(
+                    metadata.get("semantic_difference")
+                    or f"PostgreSQL diagnostics item {diag_item!r} differs from the configured MSSQL expression."
+                ),
+            })
         assignments.append(f"SET {target_var} = {tsql_expr}")
 
     return ";\n".join(assignments), warnings
@@ -538,10 +547,19 @@ def convert_temp_table_or_ddl(
     if create_match:
         raw_name = create_match.group("name").strip().strip('"')
         is_temp = bool(create_match.group("temp"))
+        name_parts = [part.strip().strip('"') for part in raw_name.split(".")]
+        if is_temp and len(name_parts) > 1 and name_parts[0].casefold() == "pg_temp":
+            raw_name = name_parts[-1]
         if is_temp:
             temp_table_names.add(raw_name)
+        target_name = f"#{raw_name}" if is_temp else raw_name
+        # Parse the intermediate statement as PostgreSQL. An unquoted # name
+        # is tokenized as an operator there, so quote the temp identifier;
+        # SQLGlot renders it as a quoted T-SQL temp-table name.
+        escaped_target_name = target_name.replace('"', '""')
+        parse_target_name = f'"{escaped_target_name}"' if is_temp else target_name
         target_sql = (
-            f"CREATE TABLE #{raw_name} ({create_match.group('cols')})"
+            f"CREATE TABLE {parse_target_name} ({create_match.group('cols')})"
             if is_temp
             else f"CREATE TABLE {raw_name} ({create_match.group('cols')})"
         )
@@ -574,8 +592,16 @@ def convert_temp_table_or_ddl(
     )
     if drop_match:
         raw_name = drop_match.group("name").strip().strip('"')
-        is_temp = raw_name.casefold() in {t.casefold() for t in temp_table_names}
-        target = f"#{raw_name}" if is_temp else ".".join(
+        name_parts = [part.strip().strip('"') for part in raw_name.split(".")]
+        bare_name = name_parts[-1]
+        is_pg_temp = len(name_parts) > 1 and name_parts[0].casefold() == "pg_temp"
+        known_temp_names = {name.casefold() for name in temp_table_names}
+        if is_pg_temp:
+            temp_table_names.add(bare_name)
+        is_temp = raw_name.casefold() in known_temp_names or (
+            is_pg_temp or bare_name.casefold() in known_temp_names
+        )
+        target = f"#{bare_name}" if is_temp else ".".join(
             f"[{p.strip().strip('\"')}]" for p in raw_name.split(".")
         )
         if drop_match.group("cascade"):
@@ -595,8 +621,16 @@ def convert_temp_table_or_ddl(
     )
     if trunc_match:
         raw_name = trunc_match.group("name").strip().strip('"')
-        is_temp = raw_name.casefold() in {t.casefold() for t in temp_table_names}
-        target = f"#{raw_name}" if is_temp else ".".join(
+        name_parts = [part.strip().strip('"') for part in raw_name.split(".")]
+        bare_name = name_parts[-1]
+        is_pg_temp = len(name_parts) > 1 and name_parts[0].casefold() == "pg_temp"
+        known_temp_names = {name.casefold() for name in temp_table_names}
+        if is_pg_temp:
+            temp_table_names.add(bare_name)
+        is_temp = raw_name.casefold() in known_temp_names or (
+            is_pg_temp or bare_name.casefold() in known_temp_names
+        )
+        target = f"#{bare_name}" if is_temp else ".".join(
             f"[{p.strip().strip('\"')}]" for p in raw_name.split(".")
         )
         opts = (trunc_match.group("opts") or "").upper()
