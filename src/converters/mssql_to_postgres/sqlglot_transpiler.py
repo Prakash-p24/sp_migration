@@ -296,6 +296,14 @@ def transpile_tsql_statement_to_postgres(
             if item is not None
         ]
         matched_handlers: set[str] = set()
+        error_number_options = (function_handler_options or {}).get("ERROR_NUMBER", {})
+        if isinstance(error_number_options, dict):
+            expressions = [
+                _rewrite_error_number_comparisons(
+                    item, function_aliases, error_number_options, matched_handlers, sqlglot.exp
+                )
+                for item in expressions
+            ]
         expressions = [
             item.transform(
                 lambda node: _apply_function_handler(
@@ -1050,6 +1058,64 @@ def _apply_data_type_mapping(node, datatype_converter, sqlglot):
     if not found:
         return node
     return sqlglot.exp.DataType.build(target_type, dialect="postgres")
+
+
+def _rewrite_error_number_comparisons(expression, aliases, options, matched, exp):
+    """Rewrite ERROR_NUMBER() = n to a metadata-backed SQLSTATE predicate."""
+    mappings = options.get("error_code_mappings")
+    if not isinstance(mappings, list):
+        return expression
+
+    def replace(node):
+        if not isinstance(node, (exp.EQ, exp.NEQ, exp.In)):
+            return node
+        left = node.this
+
+        def is_error_number(value):
+            return (
+                isinstance(value, exp.Anonymous)
+                and aliases.get(str(value.this).upper()) == "ERROR_NUMBER"
+                and not value.expressions
+            )
+
+        if isinstance(node, exp.In):
+            if not is_error_number(left):
+                return node
+            raw_literals = node.expressions
+            negate = bool(node.args.get("not"))
+        else:
+            right = node.expression
+            call, literal = (left, right) if is_error_number(left) else (right, left)
+            if call is None or not is_error_number(call):
+                return node
+            raw_literals = [literal]
+            negate = isinstance(node, exp.NEQ)
+        if any(not isinstance(item, exp.Literal) or item.is_string for item in raw_literals):
+            return node
+        try:
+            source_codes = {int(str(item.this)) for item in raw_literals}
+        except (TypeError, ValueError):
+            return node
+        states = sorted({
+            str(item.get("sqlstate", "")).upper()
+            for item in mappings
+            if isinstance(item, dict)
+            and source_codes.intersection(item.get("mssql_codes", []))
+            and re.fullmatch(r"[0-9A-Z]{5}", str(item.get("sqlstate", "")).upper())
+        })
+        matched.add("ERROR_NUMBER")
+        state_column = exp.Column(this=exp.to_identifier("SQLSTATE"))
+        predicate = (
+            exp.In(
+                this=state_column,
+                expressions=[exp.Literal.string(state) for state in states],
+            )
+            if states
+            else exp.Boolean(this=False)
+        )
+        return exp.Not(this=predicate) if negate else predicate
+
+    return expression.transform(replace)
 
 
 def _apply_function_handler(

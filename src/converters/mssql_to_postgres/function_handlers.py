@@ -136,6 +136,67 @@ def _configured_function_name(call: _FunctionCall, option_name: str) -> str:
     return function_name
 
 
+def _error_number(call: _FunctionCall):
+    """Translate ERROR_NUMBER using the SQLSTATE/code table loaded from metadata."""
+    mappings = call.options.get("error_code_mappings")
+    if not isinstance(mappings, list) or not mappings:
+        raise FunctionHandlerError(
+            "ERROR_NUMBER requires error_code_mappings in database handler metadata."
+        )
+    cases = []
+    seen = set()
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            continue
+        state = str(mapping.get("sqlstate", "")).upper()
+        codes = mapping.get("mssql_codes", [])
+        if not re.fullmatch(r"[0-9A-Z]{5}", state) or not isinstance(codes, list):
+            continue
+        # SQLSTATE can represent multiple SQL Server numbers. The source number
+        # is not recoverable uniquely; choose the configured canonical number.
+        code = next((item for item in codes if isinstance(item, int) and not isinstance(item, bool)), None)
+        if code is None or state in seen:
+            continue
+        seen.add(state)
+        cases.append(f"WHEN '{state}' THEN {code}")
+    if not cases:
+        raise FunctionHandlerError("No valid error_code_mappings were configured.")
+    return _parse("CASE SQLSTATE " + " ".join(cases) + " ELSE NULL END", call.sqlglot)
+
+
+def _error_message(call: _FunctionCall):
+    return _parse("SQLERRM", call.sqlglot)
+
+
+def _error_context(call: _FunctionCall):
+    name = call.options.get("context_variable")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", name):
+        raise FunctionHandlerError(
+            f"{call.source_name} requires context_variable in handler metadata."
+        )
+    context = call.exp.Column(this=call.exp.to_identifier(name))
+    extraction = call.options.get("extract")
+    if extraction == "line_number":
+        expression = _parse(
+            "CAST(substring(__context FROM 'line ([0-9]+)') AS INTEGER)",
+            call.sqlglot,
+        )
+        return _substitute(expression, {"__context": context}, call.exp)
+    if extraction == "procedure_name":
+        expression = _parse(
+            "substring(__context FROM 'PL/pgSQL function ([^ ]+)')",
+            call.sqlglot,
+        )
+        return _substitute(expression, {"__context": context}, call.exp)
+    return context
+
+
+def _unavailable_error_value(call: _FunctionCall):
+    """SQL Server-only caught-error fields become typed NULL on PostgreSQL."""
+    data_type = call.options.get("target_type", "integer")
+    return call.exp.Cast(this=call.exp.Null(), to=call.exp.DataType.build(data_type))
+
+
 def _dateadd(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) != 3:
@@ -2171,6 +2232,10 @@ def _hashbytes(call: _FunctionCall):
 
 _Handler = Callable[[_FunctionCall], object]
 _HANDLER_REGISTRY: dict[str, _Handler | str] = {
+    "error_number_handler": _error_number,
+    "error_message_handler": _error_message,
+    "error_context_handler": _error_context,
+    "unavailable_error_value_handler": _unavailable_error_value,
     "dateadd_handler": _dateadd,
     "switchoffset_handler": _switchoffset,
     "todatetimeoffset_handler": _todatetimeoffset,
