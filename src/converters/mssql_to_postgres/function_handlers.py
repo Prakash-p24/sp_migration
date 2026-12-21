@@ -1771,10 +1771,13 @@ def _xact_state(call: _FunctionCall):
     """
     if call.arguments:
         raise FunctionHandlerError("XACT_STATE does not accept arguments.")
-    raise FunctionHandlerError(
-        "XACT_STATE() tri-state transaction status cannot be safely translated "
-        "outside a pure CATCH rollback guard in PostgreSQL."
-    )
+    reason = call.options.get("unsupported_outside_guard_reason")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = (
+            "XACT_STATE() tri-state transaction status cannot be safely "
+            "translated outside a pure CATCH rollback guard in PostgreSQL."
+        )
+    raise FunctionHandlerError(reason)
 
 
 def _string_split(call: _FunctionCall):

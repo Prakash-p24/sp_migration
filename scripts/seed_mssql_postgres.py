@@ -990,26 +990,6 @@ MAPPINGS = [
                     'statement_keyword': 'ROLLBACK',
                     'optional': True,
                 },
-                {
-                    'type': 'declare_variable',
-                    'name': '_trancount',
-                    'data_type': 'BIGINT',
-                    'initial_value': '0',
-                    'when': 'remaining_reference',
-                },
-                {
-                    'type': 'replace_source_value',
-                    'target_variable': '_trancount',
-                    'when': 'remaining_reference',
-                },
-                {
-                    'type': 'track_transaction_depth',
-                    'target_variable': '_trancount',
-                    'when': 'remaining_reference',
-                    'increment_template': '{target_variable} := {target_variable} + 1',
-                    'decrement_template': '{target_variable} := GREATEST({target_variable} - 1, 0)',
-                    'reset_template': '{target_variable} := 0',
-                },
             ],
         },
     }),
@@ -1087,7 +1067,7 @@ MAPPINGS = [
         'requires_review': False,
         'handler_options': {
             'tx_action': 'BEGIN',
-            'nested_mode': 'flatten_with_depth_counter',
+            'nested_mode': 'flatten_nested_transaction',
         },
     }),
     ('TRANSACTION', 'COMMIT TRANSACTION', 'COMMIT', 'CONTEXT', 'transaction_commit_conversion', 80, {
@@ -1096,7 +1076,7 @@ MAPPINGS = [
         'requires_review': False,
         'handler_options': {
             'tx_action': 'COMMIT',
-            'nested_mode': 'decrement_counter_commit_at_zero',
+            'nested_mode': 'commit_outermost_only',
         },
     }),
     ('TRANSACTION', 'ROLLBACK TRANSACTION', 'ROLLBACK', 'CONTEXT', 'transaction_rollback_conversion', 80, {
@@ -1130,15 +1110,15 @@ MAPPINGS = [
             'reason_code': 'SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL',
         },
     }),
-    ('TRANSACTION', 'nested transaction', 'flattened depth-tracked transaction', 'CONTEXT', 'nested_transaction_conversion', 75, {
+    ('TRANSACTION', 'nested transaction', 'flattened outermost-commit transaction', 'CONTEXT', 'nested_transaction_conversion', 75, {
         'level': 3,
         'auto_convert': True,
         'requires_review': False,
         'handler_options': {
             'supported': True,
-            'strategy': 'flatten_outer_commit_with_trancount',
+            'strategy': 'flatten_nested_transaction',
         },
-        'semantic_difference': 'Inner BEGIN/COMMIT track nesting depth via PostgreSQL transaction counter semantics without premature commit.',
+        'semantic_difference': 'Inner BEGIN/COMMIT are flattened into PostgreSQL outer transaction scope without premature commit.',
     }),
     ('TRANSACTION', 'distributed transaction', 'distributed transaction review', 'PATTERN', 'distributed_transaction_handler', 70, {}),
     ('TRANSACTION', 'implicit transaction mode', 'transaction mode review', 'PATTERN', 'implicit_transaction_handler', 80, {}),
@@ -1180,6 +1160,7 @@ MAPPINGS = [
     ('TRIGGER', 'TRIGGER_NESTLEVEL()', 'trigger depth strategy', 'PATTERN', 'trigger_nestlevel_handler', 80, {}),
     ('TEMP_TABLE', '#local_temp', 'CREATE TEMP TABLE', 'PATTERN', 'local_temp_handler', 100, {
         'on_commit': 'DROP',
+        'drop_before_create': True,
         'message_lines': [
             'Converted SQL Server local temp table #{name} to a PostgreSQL temp table.',
             'It is dropped at transaction commit.',
@@ -1187,6 +1168,7 @@ MAPPINGS = [
     }),
     ('TEMP_TABLE', '##global_temp', 'CREATE TEMP TABLE', 'PATTERN', 'global_temp_handler', 80, {
         'on_commit': 'DROP',
+        'drop_before_create': True,
         'message_lines': [
             'PostgreSQL does not support SQL Server global temp tables.',
             'Converted ##{name} to session-local temp table {name}.',
@@ -1195,7 +1177,7 @@ MAPPINGS = [
     }),
     ('TEMP_TABLE', '@table_variable', 'CREATE TEMP TABLE', 'PATTERN', 'table_variable_handler', 90, {
         'on_commit': 'DROP',
-        'drop_before_create': False,
+        'drop_before_create': True,
     }),
     ('TEMP_TABLE', 'temp table index', 'temporary index', 'PATTERN', 'temp_index_handler', 90, {}),
     ('TEMP_TABLE', 'temp table scope', 'session/transaction lifecycle', 'PATTERN', 'temp_scope_handler', 90, {}),
@@ -1554,7 +1536,6 @@ MAPPINGS = [
         {'mssql_codes': [2714], 'sqlstate': '42P07', 'condition': 'duplicate_table'},
         {'mssql_codes': [229], 'sqlstate': '42501', 'condition': 'insufficient_privilege'},
         {'mssql_codes': [102], 'sqlstate': '42601', 'condition': 'syntax_error'},
-        {'mssql_codes': [50000], 'sqlstate': 'P0001', 'condition': 'raise_exception'},
     ]}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
     ('FUNCTION_CONVERSION', 'ERROR_MESSAGE()', 'SQLERRM', 'PATTERN', 'error_message_handler', 100, {'handler_options': {}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
     ('FUNCTION_CONVERSION', 'ERROR_STATE()', 'NULL::INTEGER', 'PATTERN', 'unavailable_error_value_handler', 100, {'handler_options': {'target_type': 'INTEGER'}, 'level': 1, 'auto_convert': True, 'requires_review': False}),

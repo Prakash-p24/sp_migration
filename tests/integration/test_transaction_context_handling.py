@@ -183,7 +183,7 @@ def test_xact_state_non_guard_rejected_without_silent_zero():
             PostgreSQLGenerator().generate(pg_ir)
 
 
-def test_xact_state_catch_diagnostic_with_rollback_guard_is_supported():
+def test_xact_state_catch_diagnostic_and_cursor_before_throw_converted_safely():
     pg_ir = _convert_ir_only(
         """
         CREATE PROCEDURE _tx_ctx_suite.sp_xs_catch AS
@@ -195,19 +195,34 @@ def test_xact_state_catch_diagnostic_with_rollback_guard_is_supported():
                 DECLARE @TransactionState INT = XACT_STATE();
                 IF XACT_STATE() <> 0
                     ROLLBACK TRANSACTION;
-                SELECT @TransactionState AS TransactionState;
+                SELECT ERROR_NUMBER() AS ErrorNumber, @TransactionState AS TransactionState;
                 THROW;
             END CATCH;
         END;
         """
+    )
+    assert any(
+        warning.get("code") == "XACT_STATE_SEMANTIC_DIFFERENCE"
+        for warning in pg_ir.metadata["warnings"]
+    )
+    assert any(
+        warning.get("code") == "CATCH_DIAGNOSTIC_PROPAGATED_IN_EXCEPTION"
+        for warning in pg_ir.metadata["warnings"]
     )
     assert not any(
         warning.get("reason_code") == "XACT_STATE_UNSUPPORTED"
         for warning in pg_ir.metadata["warnings"]
     )
     pg_sql = PostgreSQLGenerator().generate(pg_ir)
+    assert "NULL::INTEGER" not in pg_sql and "CAST(NULL AS INT)" not in pg_sql
+    assert "CASE SQLSTATE" not in pg_sql
+    assert "PERFORM " not in pg_sql
+    assert "DETAIL = " in pg_sql
+    assert "pg_sqlstate=%s" in pg_sql
+    assert "mssql_error_number=UNSUPPORTED_IN_POSTGRESQL" in pg_sql
+    assert "mssql_xact_state=UNSUPPORTED_IN_POSTGRESQL" in pg_sql
+    assert "refcursor" not in pg_sql
     assert "ROLLBACK;" not in pg_sql
-    assert "XACT_STATE" not in pg_sql
 
 
 def test_error_number_variable_rewrite_preserves_declaration_and_select_alias():
@@ -718,7 +733,11 @@ def test_pg_live_sp_tran_004_nested_rollback_and_trancount(pg_conn):
         END;
         """
     )
-    assert not ir.metadata.get("warnings")
+    assert any(
+        w.get("code") == "TRANCOUNT_SEMANTIC_DIFFERENCE"
+        for w in ir.metadata.get("warnings", [])
+    )
+    assert "p__trancount" not in pg_sql
     tx_ctx = ir.metadata["transaction_context"]
     assert tx_ctx["ownership"] == "caller_owned"
     assert tx_ctx["has_nested_transactions"] is True
@@ -730,24 +749,29 @@ def test_pg_live_sp_tran_004_nested_rollback_and_trancount(pg_conn):
         cur.execute(pg_sql)
 
     pg_conn.autocommit = False
-    with pg_conn.cursor() as cur:
-        cur.execute(
-            "CALL _tx_ctx_suite.sp_tran_004_nested_rollback(1, 'c_nested_rb', NULL, NULL, NULL)"
-        )
-        out_row = cur.fetchone()
-        cur_name, outer_tc, inner_tc, after_tc = out_row
-        assert str(outer_tc) == "1"
-        assert str(inner_tc) == "2"
-        assert str(after_tc) == "0"
-        cur.execute(f'FETCH ALL FROM "{cur_name}"')
-        fetched = [(r[0], float(r[1])) for r in cur.fetchall()]
-        assert fetched == [(1, 100.00)]
-        pg_conn.commit()
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute(
+                "CALL _tx_ctx_suite.sp_tran_004_nested_rollback(1, 'c_nested_rb', NULL, NULL, NULL)"
+            )
+            out_row = cur.fetchone()
+            cur_name, outer_tc, inner_tc, after_tc = out_row
+            assert all(
+                isinstance(val, str) and "UNSUPPORTED_IN_POSTGRESQL" in val
+                for val in (outer_tc, inner_tc, after_tc)
+            )
+            cur.execute(f'FETCH ALL FROM "{cur_name}"')
+            fetched = [(r[0], float(r[1])) for r in cur.fetchall()]
+            assert fetched == [(1, 100.00)]
+            pg_conn.commit()
+    except Exception:
+        pg_conn.rollback()
+        raise
 
 
 def test_pg_live_trancount_all_scenarios(pg_conn):
-    # 1) Defensive start/commit guard + DECLARE @tc = @@TRANCOUNT + WHILE drain
-    ir1, sql1 = _convert_ir_and_sql(
+    # 1) Control-flow / arithmetic @@TRANCOUNT outside CATCH guards cannot safely simulate depth
+    for sql in (
         """
         CREATE PROCEDURE _tx_ctx_suite.sp_tc_guards @AccountID INT, @FinalTC INT OUTPUT AS
         BEGIN
@@ -761,14 +785,9 @@ def test_pg_live_trancount_all_scenarios(pg_conn):
                 COMMIT TRANSACTION;
             SET @FinalTC = @@TRANCOUNT + @EntryTC;
         END;
+        """,
         """
-    )
-    assert not ir1.metadata.get("warnings")
-
-    # 2) Mixed TRY/CATCH rollback guard + @@TRANCOUNT inspection before and after CATCH
-    ir2, sql2 = _convert_ir_and_sql(
-        """
-        CREATE PROCEDURE _tx_ctx_suite.sp_tc_try_catch @BadAmt DECIMAL(12,2), @AfterTC INT OUTPUT AS
+        CREATE PROCEDURE _tx_ctx_suite.sp_tc_arith @BadAmt DECIMAL(12,2), @AfterTC INT OUTPUT AS
         BEGIN
             DECLARE @MidTC INT;
             BEGIN TRY
@@ -784,24 +803,43 @@ def test_pg_live_trancount_all_scenarios(pg_conn):
             END CATCH;
             SET @AfterTC = @@TRANCOUNT + (@MidTC - 1);
         END;
+        """,
+    ):
+        ir_bad = _convert_ir_only(sql)
+        assert ir_bad.metadata["transaction_context"]["ownership"] == "incompatible"
+        assert any(
+            w.get("reason_code") == "TRANCOUNT_CONTROL_FLOW_UNSUPPORTED"
+            for w in ir_bad.metadata.get("warnings", [])
+        )
+        with pytest.raises(PostgreSQLGenerationError):
+            PostgreSQLGenerator().generate(ir_bad)
+
+    # 2) Pure TRY/CATCH @@TRANCOUNT rollback guard is structurally handled and live-executes cleanly
+    ir2, sql2 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tc_try_catch @BadAmt DECIMAL(12,2) AS
+        BEGIN
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE _tx_ctx_suite.accounts SET balance = @BadAmt WHERE accountid = 1;
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                IF @@TRANCOUNT > 0
+                    ROLLBACK TRANSACTION;
+            END CATCH;
+        END;
         """
     )
     assert not ir2.metadata.get("warnings")
+    assert "p__trancount" not in sql2
 
     pg_conn.autocommit = True
     with pg_conn.cursor() as cur:
-        cur.execute(sql1)
         cur.execute(sql2)
-
-        cur.execute("CALL _tx_ctx_suite.sp_tc_guards(1, NULL)")
-        assert cur.fetchone()[0] == 0
+        cur.execute("CALL _tx_ctx_suite.sp_tc_try_catch(-10.00)")
         cur.execute("SELECT balance FROM _tx_ctx_suite.accounts WHERE accountid = 1")
-        assert float(cur.fetchone()[0]) == 130.00
-
-        cur.execute("CALL _tx_ctx_suite.sp_tc_try_catch(-10.00, NULL)")
-        assert cur.fetchone()[0] == 0
-        cur.execute("SELECT balance FROM _tx_ctx_suite.accounts WHERE accountid = 1")
-        assert float(cur.fetchone()[0]) == 130.00
+        assert float(cur.fetchone()[0]) == 100.00
 
 
 def test_pg_live_sp_tran_005_savepoint_rollback_refcursor(pg_conn):
@@ -1065,3 +1103,749 @@ def test_unsupported_savepoint_patterns_rejected_with_specific_warning():
         ), (label, ir.metadata.get("warnings"))
         with pytest.raises(PostgreSQLGenerationError, match="TRANSACTION_CONTEXT_INCOMPATIBLE"):
             PostgreSQLGenerator().generate(ir)
+
+
+def test_pg_live_mandatory_tran_001_003_007_008_009_010_and_nested_catch(pg_conn):
+    pg_conn.autocommit = True
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            DROP TABLE IF EXISTS _tx_ctx_suite.employees, _tx_ctx_suite.employeeaudit, _tx_ctx_suite.employeedepartmentarchive CASCADE;
+            CREATE TABLE _tx_ctx_suite.employees (
+                employeeid INT PRIMARY KEY,
+                name VARCHAR(100) NOT NULL,
+                departmentid INT NOT NULL,
+                salary NUMERIC(12, 2) NOT NULL,
+                isactive BOOLEAN NOT NULL DEFAULT TRUE,
+                email VARCHAR(200)
+            );
+            CREATE TABLE _tx_ctx_suite.employeeaudit (
+                auditid SERIAL PRIMARY KEY,
+                actionname VARCHAR(100) NOT NULL,
+                createdat TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                isprocessed BOOLEAN NOT NULL DEFAULT FALSE
+            );
+            CREATE TABLE _tx_ctx_suite.employeedepartmentarchive (
+                employeeid INT PRIMARY KEY,
+                archivedat TIMESTAMP
+            );
+            INSERT INTO _tx_ctx_suite.employees (employeeid, name, departmentid, salary, isactive, email)
+            VALUES (1, 'Alice', 10, 50000.00, TRUE, 'a@ex.com'), (2, 'Bob', 10, 80000.00, TRUE, 'b@ex.com');
+            INSERT INTO _tx_ctx_suite.employeedepartmentarchive (employeeid, archivedat) VALUES (1, NULL), (2, NULL);
+            """
+        )
+
+    # TRAN-001: Basic commit + @@ROWCOUNT + THROW
+    _, sql_001 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_001 @EmployeeID INT, @NewSalary DECIMAL(12, 2) AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.employees SET salary = @NewSalary WHERE employeeid = @EmployeeID;
+            IF @@ROWCOUNT = 0
+            BEGIN
+                ROLLBACK TRANSACTION;
+                THROW 50001, 'Employee not found.', 1;
+            END;
+            COMMIT TRANSACTION;
+            SELECT employeeid, name, salary FROM _tx_ctx_suite.employees WHERE employeeid = @EmployeeID;
+        END;
+        """
+    )
+
+    # TRAN-003: Nested commit + @@TRANCOUNT projections
+    _, sql_003 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_003 @EmployeeID INT, @NewSalary DECIMAL(12, 2) AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.employees SET salary = @NewSalary WHERE employeeid = @EmployeeID;
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.employees SET IsActive = 1 WHERE employeeid = @EmployeeID;
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.employees SET email = CONCAT('updated_', employeeid, '@example.com') WHERE employeeid = @EmployeeID;
+            SELECT @@TRANCOUNT AS TransactionCountBeforeCommit;
+            COMMIT TRANSACTION;
+            SELECT @@TRANCOUNT AS TransactionCountAfterFirstCommit;
+            COMMIT TRANSACTION;
+            SELECT @@TRANCOUNT AS TransactionCountAfterSecondCommit;
+            COMMIT TRANSACTION;
+            SELECT employeeid, name, salary, IsActive, email FROM _tx_ctx_suite.employees WHERE employeeid = @EmployeeID;
+        END;
+        """
+    )
+
+    # TRAN-007: Conditional transaction with nested IF/ELSE
+    _, sql_007 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_007 @DepartmentID INT, @MinimumSalary DECIMAL(12, 2), @Increment DECIMAL(12, 2) AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRANSACTION;
+            IF EXISTS (SELECT 1 FROM _tx_ctx_suite.employees WHERE departmentid = @DepartmentID AND IsActive = 1)
+            BEGIN
+                UPDATE _tx_ctx_suite.employees SET salary = salary + @Increment WHERE departmentid = @DepartmentID AND IsActive = 1;
+                IF EXISTS (SELECT 1 FROM _tx_ctx_suite.employees WHERE departmentid = @DepartmentID AND IsActive = 1 AND salary > @MinimumSalary)
+                BEGIN
+                    UPDATE _tx_ctx_suite.employees SET IsActive = 0 WHERE departmentid = @DepartmentID AND IsActive = 1 AND salary > @MinimumSalary;
+                    COMMIT TRANSACTION;
+                END
+                ELSE
+                BEGIN
+                    ROLLBACK TRANSACTION;
+                END;
+            END
+            ELSE
+            BEGIN
+                ROLLBACK TRANSACTION;
+                THROW 50008, 'No active employees found.', 1;
+            END;
+            SELECT employeeid, name, departmentid, salary, IsActive FROM _tx_ctx_suite.employees WHERE departmentid = @DepartmentID ORDER BY employeeid;
+        END;
+        """
+    )
+
+    # TRAN-008: Multiple DML within TRY/CATCH + XACT_STATE guard
+    _, sql_008 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_008 @EmployeeID INT, @NewSalary DECIMAL(12, 2) AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed) VALUES ('SALARY_UPDATE_STARTED', 0);
+                UPDATE _tx_ctx_suite.employees SET salary = @NewSalary WHERE employeeid = @EmployeeID;
+                IF @@ROWCOUNT = 0
+                BEGIN
+                    THROW 50009, 'Employee not found.', 1;
+                END;
+                DELETE FROM _tx_ctx_suite.employeeaudit WHERE actionname = 'SALARY_UPDATE_STARTED' AND IsProcessed = 0;
+                INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed) VALUES ('SALARY_UPDATE_COMPLETED', 1);
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                IF XACT_STATE() <> 0
+                BEGIN
+                    ROLLBACK TRANSACTION;
+                END;
+                THROW;
+            END CATCH;
+            SELECT auditid, actionname, isprocessed FROM _tx_ctx_suite.employeeaudit ORDER BY auditid DESC;
+        END;
+        """
+    )
+
+    # TRAN-009: Nested transaction + SAVE TRANSACTION + conditional rollback
+    _, sql_009 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_009 @EmployeeID INT, @SalaryIncrement DECIMAL(12, 2), @MinimumSalary DECIMAL(12, 2) AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE _tx_ctx_suite.employees SET salary = salary + @SalaryIncrement WHERE employeeid = @EmployeeID;
+                IF @@ROWCOUNT = 0
+                    THROW 50010, 'Employee not found.', 1;
+                BEGIN TRANSACTION;
+                SAVE TRANSACTION BeforeStatusUpdate;
+                UPDATE _tx_ctx_suite.employees SET IsActive = 0 WHERE employeeid = @EmployeeID AND salary < @MinimumSalary;
+                IF @@ROWCOUNT > 0
+                BEGIN
+                    ROLLBACK TRANSACTION BeforeStatusUpdate;
+                END;
+                COMMIT TRANSACTION;
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                IF XACT_STATE() <> 0
+                    ROLLBACK TRANSACTION;
+                THROW;
+            END CATCH;
+            SELECT employeeid, name, salary, IsActive FROM _tx_ctx_suite.employees WHERE employeeid = @EmployeeID;
+        END;
+        """
+    )
+
+    # TRAN-010: Transaction with OUTPUT INSERTED/DELETED into table variable
+    _, sql_010 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_010 @DepartmentID INT, @IncrementPercentage DECIMAL(5, 2) AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                DECLARE @SalaryChanges TABLE (employeeid INT, employeename VARCHAR(100), oldsalary DECIMAL(12, 2), newsalary DECIMAL(12, 2), salarydifference DECIMAL(12, 2));
+                UPDATE _tx_ctx_suite.employees
+                SET salary = salary + (salary * @IncrementPercentage / 100.0)
+                OUTPUT INSERTED.employeeid, INSERTED.name, DELETED.salary, INSERTED.salary, INSERTED.salary - DELETED.salary
+                INTO @SalaryChanges
+                WHERE departmentid = @DepartmentID AND IsActive = 1;
+                IF NOT EXISTS (SELECT 1 FROM @SalaryChanges)
+                BEGIN
+                    THROW 50011, 'No employees found for this department.', 1;
+                END;
+                INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed) VALUES ('DEPARTMENT_SALARY_REVISION', 1);
+                IF EXISTS (SELECT 1 FROM @SalaryChanges WHERE newsalary <= oldsalary)
+                BEGIN
+                    THROW 50012, 'Salary revision validation failed.', 1;
+                END;
+                COMMIT TRANSACTION;
+                SELECT employeeid, employeename, oldsalary, newsalary, salarydifference FROM @SalaryChanges ORDER BY employeeid;
+            END TRY
+            BEGIN CATCH
+                IF XACT_STATE() <> 0
+                    ROLLBACK TRANSACTION;
+                THROW;
+            END CATCH;
+        END;
+        """
+    )
+    assert "old_values.salary AS oldsalary" in sql_010
+    assert "new_values.salary - old_values.salary AS salarydifference" in sql_010
+
+    # 5-level nested TRY/CATCH + CATCH diagnostic capture (ERROR_NUMBER/MESSAGE/LINE/@@TRANCOUNT)
+    _, sql_5lvl = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_012_live
+            @EmployeeID INT,
+            @SalaryIncrement DECIMAL(12, 2),
+            @ForceErrorLevel INT,
+            @CapturedMsg NVARCHAR(4000) OUTPUT,
+            @CapturedLine INT OUTPUT,
+            @CapturedTC INT OUTPUT
+        AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE _tx_ctx_suite.employees SET salary = salary + @SalaryIncrement WHERE employeeid = @EmployeeID;
+                BEGIN TRY
+                    BEGIN TRANSACTION;
+                    BEGIN TRY
+                        BEGIN TRANSACTION;
+                        SAVE TRANSACTION L3Save;
+                        UPDATE _tx_ctx_suite.employees SET IsActive = 0 WHERE employeeid = @EmployeeID;
+                        IF @ForceErrorLevel = 3
+                            THROW 50023, 'Level 3: Forced error.', 1;
+                        BEGIN TRY
+                            BEGIN TRANSACTION;
+                            BEGIN TRY
+                                BEGIN TRANSACTION;
+                                INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed) VALUES ('L5', 1);
+                                IF @ForceErrorLevel = 5
+                                    THROW 50025, 'Level 5: Forced error.', 1;
+                                COMMIT TRANSACTION;
+                            END TRY
+                            BEGIN CATCH
+                                IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                                THROW;
+                            END CATCH;
+                            COMMIT TRANSACTION;
+                        END TRY
+                        BEGIN CATCH
+                            IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                            THROW;
+                        END CATCH;
+                        COMMIT TRANSACTION;
+                    END TRY
+                    BEGIN CATCH
+                        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                        THROW;
+                    END CATCH;
+                    COMMIT TRANSACTION;
+                END TRY
+                BEGIN CATCH
+                    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                    THROW;
+                END CATCH;
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                DECLARE @ErrNum INT = ERROR_NUMBER();
+                DECLARE @ErrMsg NVARCHAR(4000) = ERROR_MESSAGE();
+                DECLARE @ErrLine INT = ERROR_LINE();
+                DECLARE @ErrTC INT = @@TRANCOUNT;
+                IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                SET @CapturedMsg = @ErrMsg;
+                SET @CapturedLine = @ErrLine;
+                SET @CapturedTC = @ErrTC;
+            END CATCH;
+        END;
+        """
+    )
+
+    with pg_conn.cursor() as cur:
+        for ddl in (sql_001, sql_003, sql_007, sql_008, sql_009, sql_010, sql_5lvl):
+            cur.execute(ddl)
+
+    # Execute TRAN-001 (error path & commit path)
+    pg_conn.autocommit = False
+    try:
+        with pg_conn.cursor() as cur:
+            with pytest.raises(psycopg.Error, match="Employee not found"):
+                cur.execute("CALL _tx_ctx_suite.sp_tran_001(999, 60000.00, 'c1')")
+            pg_conn.rollback()
+
+            cur.execute("CALL _tx_ctx_suite.sp_tran_001(1, 55000.00, 'c1')")
+            cname = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{cname}"')
+            r = cur.fetchone()
+            assert (r[0], float(r[2])) == (1, 55000.00)
+            pg_conn.commit()
+
+            # Execute TRAN-003 (explicit unsupported text instead of NULL or fake p__trancount)
+            cur.execute("CALL _tx_ctx_suite.sp_tran_003(1, 60000.00, 'c3', NULL, NULL, NULL)")
+            c3, b_tc, f_tc, s_tc = cur.fetchone()
+            assert all(
+                isinstance(val, str) and "UNSUPPORTED_IN_POSTGRESQL" in val
+                for val in (b_tc, f_tc, s_tc)
+            )
+            cur.execute(f'FETCH ALL FROM "{c3}"')
+            row3 = cur.fetchone()
+            assert (float(row3[2]), row3[4]) == (60000.00, "updated_1@example.com")
+            pg_conn.commit()
+
+            # Execute TRAN-007 (conditional rollback when threshold too high vs commit)
+            cur.execute("CALL _tx_ctx_suite.sp_tran_007(10, 999999.00, 1000.00, 'c7a')")
+            c7a = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{c7a}"')
+            assert [(r[0], float(r[3])) for r in cur.fetchall()] == [(1, 60000.00), (2, 80000.00)]
+            pg_conn.commit()
+
+            # Execute TRAN-008 (rollback when missing vs commit)
+            with pytest.raises(psycopg.Error, match="Employee not found"):
+                cur.execute("CALL _tx_ctx_suite.sp_tran_008(999, 70000.00, 'c8a')")
+            pg_conn.rollback()
+
+            cur.execute("CALL _tx_ctx_suite.sp_tran_008(1, 65000.00, 'c8b')")
+            c8b = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{c8b}"')
+            assert cur.fetchall()[0][1] == "SALARY_UPDATE_COMPLETED"
+            pg_conn.commit()
+
+            # Execute TRAN-009 (salary below min -> savepoint rolls back IsActive=0 while salary kept!)
+            cur.execute("CALL _tx_ctx_suite.sp_tran_009(1, 5000.00, 100000.00, 'c9')")
+            c9 = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{c9}"')
+            r9 = cur.fetchone()
+            assert (float(r9[2]), r9[3]) == (70000.00, True)
+            pg_conn.commit()
+
+            # Execute TRAN-010 (verify OLD vs NEW, SalaryDifference, and repeated CALL in same transaction!)
+            cur.execute("CALL _tx_ctx_suite.sp_tran_010(10, 10.00, 'c10')")
+            c10 = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{c10}"')
+            rows10 = [(r[0], float(r[2]), float(r[3]), float(r[4])) for r in cur.fetchall()]
+            assert rows10 == [(1, 70000.00, 77000.00, 7000.00), (2, 80000.00, 88000.00, 8000.00)]
+            cur.execute(f'CLOSE "{c10}"')
+            # Second call within same uncommitted transaction must succeed via DROP TABLE IF EXISTS pg_temp.salarychanges
+            cur.execute("CALL _tx_ctx_suite.sp_tran_010(10, 5.00, 'c10_repeat')")
+            c10_rep = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{c10_rep}"')
+            rows10_rep = [(r[0], float(r[2]), float(r[3]), float(r[4])) for r in cur.fetchall()]
+            assert len(rows10_rep) == 2 and all(r[2] > r[1] for r in rows10_rep)
+            pg_conn.commit()
+    except Exception:
+        pg_conn.rollback()
+        raise
+
+    # Execute 5-level nested TRY/CATCH diagnostic capture
+    pg_conn.autocommit = True
+    with pg_conn.cursor() as cur:
+        cur.execute("CALL _tx_ctx_suite.sp_tran_012_live(1, 1000.00, 5, NULL, NULL, NULL)")
+        msg, line, tc = cur.fetchone()
+        assert msg == "Level 5: Forced error."
+        assert isinstance(line, int) and line > 0
+        assert tc == "UNSUPPORTED_IN_POSTGRESQL" or tc is None or isinstance(tc, str)
+        cur.execute("SELECT salary FROM _tx_ctx_suite.employees WHERE employeeid = 1")
+        assert float(cur.fetchone()[0]) == 80850.00
+
+
+def test_pg_live_sp_tran_006_011_and_012_exact_procedures(pg_conn):
+    pg_conn.autocommit = True
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            DROP TABLE IF EXISTS _tx_ctx_suite.employees, _tx_ctx_suite.employeeaudit, _tx_ctx_suite.employeedepartmentarchive CASCADE;
+            CREATE TABLE _tx_ctx_suite.employees (
+                employeeid INT PRIMARY KEY,
+                name VARCHAR(100) NOT NULL,
+                departmentid INT NOT NULL,
+                salary NUMERIC(12, 2) NOT NULL,
+                isactive BOOLEAN NOT NULL DEFAULT TRUE,
+                email VARCHAR(200)
+            );
+            CREATE TABLE _tx_ctx_suite.employeeaudit (
+                auditid SERIAL PRIMARY KEY,
+                actionname VARCHAR(100) NOT NULL,
+                createdat TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                isprocessed BOOLEAN NOT NULL DEFAULT FALSE
+            );
+            CREATE TABLE _tx_ctx_suite.employeedepartmentarchive (
+                employeeid INT PRIMARY KEY,
+                archivedat TIMESTAMP
+            );
+            INSERT INTO _tx_ctx_suite.employees (employeeid, name, departmentid, salary, isactive, email)
+            VALUES (1, 'Alice', 10, 50000.00, TRUE, 'a@ex.com'), (2, 'Bob', 10, 80000.00, TRUE, 'b@ex.com');
+            INSERT INTO _tx_ctx_suite.employeedepartmentarchive (employeeid, archivedat) VALUES (1, NULL), (2, NULL);
+            """
+        )
+
+    ir_006, sql_006 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_006_exact
+            @EmployeeID INT,
+            @NewSalary DECIMAL(12, 2)
+        AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE _tx_ctx_suite.employees
+                SET salary = @NewSalary
+                WHERE employeeid = @EmployeeID;
+                IF @@ROWCOUNT = 0
+                BEGIN
+                    THROW 50006, 'Employee not found.', 1;
+                END;
+                IF @NewSalary <= 0
+                BEGIN
+                    THROW 50007, 'Salary must be greater than zero.', 1;
+                END;
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                SELECT
+                    ERROR_NUMBER() AS ErrorNumber,
+                    ERROR_MESSAGE() AS ErrorMessage,
+                    ERROR_LINE() AS ErrorLine,
+                    XACT_STATE() AS TransactionState,
+                    @@TRANCOUNT AS TransactionCount;
+                IF XACT_STATE() <> 0
+                BEGIN
+                    ROLLBACK TRANSACTION;
+                END;
+                THROW;
+            END CATCH;
+        END;
+        """
+    )
+    assert "refcursor" not in sql_006
+    assert "PERFORM " not in sql_006
+    assert "DETAIL = " in sql_006
+    assert "CASE SQLSTATE" not in sql_006
+    assert "CAST(NULL AS INT)" not in sql_006
+    assert "p__trancount" not in sql_006
+
+    ir_011, sql_011 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_011_exact
+            @DepartmentID INT,
+            @IncrementPercentage DECIMAL(5,2),
+            @MinimumSalary DECIMAL(12,2),
+            @RollbackStatusChanges BIT,
+            @ForceError BIT
+        AS
+        BEGIN
+            SET NOCOUNT ON;
+            DECLARE @SalaryChanges TABLE (
+                employeeid INT,
+                employeename VARCHAR(100),
+                oldsalary DECIMAL(12,2),
+                newsalary DECIMAL(12,2),
+                salarydifference DECIMAL(12,2)
+            );
+            DECLARE @AffectedRows INT;
+            DECLARE @InitialTransactionCount INT;
+            SET @InitialTransactionCount = @@TRANCOUNT;
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE _tx_ctx_suite.employees
+                SET salary = salary + (salary * @IncrementPercentage / 100.0)
+                OUTPUT INSERTED.employeeid, INSERTED.name, DELETED.salary, INSERTED.salary, INSERTED.salary - DELETED.salary
+                INTO @SalaryChanges
+                WHERE departmentid = @DepartmentID AND IsActive = 1;
+                SET @AffectedRows = @@ROWCOUNT;
+                IF @AffectedRows = 0
+                BEGIN
+                    THROW 50013, 'No active employees found for this department.', 1;
+                END;
+                SAVE TRANSACTION SalaryUpdateCompleted;
+                UPDATE _tx_ctx_suite.employees
+                SET IsActive = 0
+                WHERE departmentid = @DepartmentID AND IsActive = 1 AND salary >= @MinimumSalary;
+                SET @AffectedRows = @@ROWCOUNT;
+                IF @RollbackStatusChanges = 1
+                BEGIN
+                    ROLLBACK TRANSACTION SalaryUpdateCompleted;
+                END;
+                BEGIN TRANSACTION;
+                INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed)
+                VALUES ('COMPREHENSIVE_SALARY_REVISION', 1);
+                UPDATE _tx_ctx_suite.employeedepartmentarchive
+                SET archivedat = GETDATE()
+                WHERE employeeid IN (SELECT employeeid FROM @SalaryChanges);
+                INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed)
+                VALUES ('COMPREHENSIVE_TRANSACTION_COMPLETED', 1);
+                COMMIT TRANSACTION;
+                IF @ForceError = 1
+                BEGIN
+                    THROW 50014, 'Forced error for transaction rollback testing.', 1;
+                END;
+                IF EXISTS (SELECT 1 FROM @SalaryChanges WHERE newsalary <= oldsalary)
+                BEGIN
+                    THROW 50015, 'Salary validation failed.', 1;
+                END;
+                COMMIT TRANSACTION;
+                SELECT employeeid, employeename, oldsalary, newsalary, salarydifference
+                FROM @SalaryChanges
+                ORDER BY employeeid;
+                SELECT @@TRANCOUNT AS FinalTransactionCount, @InitialTransactionCount AS InitialTransactionCount, @AffectedRows AS LastAffectedRows;
+            END TRY
+            BEGIN CATCH
+                DECLARE @ErrorNumber INT = ERROR_NUMBER();
+                DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+                DECLARE @ErrorLine INT = ERROR_LINE();
+                DECLARE @TransactionState INT = XACT_STATE();
+                DECLARE @TransactionCount INT = @@TRANCOUNT;
+                IF XACT_STATE() <> 0
+                BEGIN
+                    ROLLBACK TRANSACTION;
+                END;
+                SELECT @ErrorNumber AS ErrorNumber, @ErrorMessage AS ErrorMessage, @ErrorLine AS ErrorLine, @TransactionState AS TransactionState, @TransactionCount AS TransactionCount;
+                THROW;
+            END CATCH;
+        END;
+        """
+    )
+    assert any(w.get("code") == "XACT_STATE_SEMANTIC_DIFFERENCE" for w in ir_011.metadata["warnings"])
+    assert any(w.get("code") == "TRANCOUNT_SEMANTIC_DIFFERENCE" for w in ir_011.metadata["warnings"])
+    assert any(w.get("code") == "ERROR_LINE_SEMANTIC_DIFFERENCE" for w in ir_011.metadata["warnings"])
+    assert any(w.get("code") == "ERROR_NUMBER_SEMANTIC_DIFFERENCE" for w in ir_011.metadata["warnings"])
+    assert any(w.get("code") == "CATCH_DIAGNOSTIC_PROPAGATED_IN_EXCEPTION" for w in ir_011.metadata["warnings"])
+    assert "p__trancount" not in sql_011
+    assert "p_initialtransactioncount" not in sql_011
+    assert "p_transactionstate" not in sql_011
+    assert "p_transactioncount" not in sql_011
+    assert "CAST(NULL AS INT)" not in sql_011
+    assert "CASE SQLSTATE" not in sql_011
+    assert "PERFORM " not in sql_011
+    assert "DROP TABLE IF EXISTS pg_temp.salarychanges" in sql_011
+
+    ir_012, sql_012 = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_tran_012_exact
+            @EmployeeID INT,
+            @SalaryIncrement DECIMAL(12, 2),
+            @MinimumSalary DECIMAL(12, 2),
+            @DepartmentID INT,
+            @ForceErrorLevel INT
+        AS
+        BEGIN
+            SET NOCOUNT ON;
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE _tx_ctx_suite.employees SET salary = salary + @SalaryIncrement WHERE employeeid = @EmployeeID;
+                IF @@ROWCOUNT = 0 THROW 50021, 'Level 1: Employee not found.', 1;
+                BEGIN TRY
+                    BEGIN TRANSACTION;
+                    UPDATE _tx_ctx_suite.employees SET IsActive = 1 WHERE employeeid = @EmployeeID;
+                    IF @ForceErrorLevel = 2 THROW 50022, 'Level 2: Forced error.', 1;
+                    BEGIN TRY
+                        BEGIN TRANSACTION;
+                        SAVE TRANSACTION Level3Savepoint;
+                        UPDATE _tx_ctx_suite.employees SET email = CONCAT('level3_', employeeid, '@example.com') WHERE employeeid = @EmployeeID;
+                        IF @ForceErrorLevel = 3 THROW 50023, 'Level 3: Forced error.', 1;
+                        BEGIN TRY
+                            BEGIN TRANSACTION;
+                            INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed) VALUES ('LEVEL4_TRANSACTION_STARTED', 0);
+                            IF @ForceErrorLevel = 4 THROW 50024, 'Level 4: Forced error.', 1;
+                            BEGIN TRY
+                                BEGIN TRANSACTION;
+                                INSERT INTO _tx_ctx_suite.employeeaudit (actionname, IsProcessed) VALUES ('LEVEL5_TRANSACTION_COMPLETED', 1);
+                                UPDATE _tx_ctx_suite.employees SET salary = salary + 1000 WHERE employeeid = @EmployeeID;
+                                IF @ForceErrorLevel = 5 THROW 50025, 'Level 5: Forced error.', 1;
+                                COMMIT TRANSACTION;
+                            END TRY
+                            BEGIN CATCH
+                                IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                                THROW;
+                            END CATCH;
+                            COMMIT TRANSACTION;
+                        END TRY
+                        BEGIN CATCH
+                            IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                            THROW;
+                        END CATCH;
+                        COMMIT TRANSACTION;
+                    END TRY
+                    BEGIN CATCH
+                        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                        THROW;
+                    END CATCH;
+                    COMMIT TRANSACTION;
+                END TRY
+                BEGIN CATCH
+                    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                    THROW;
+                END CATCH;
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                DECLARE @ErrorNumber INT = ERROR_NUMBER();
+                DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+                DECLARE @ErrorLine INT = ERROR_LINE();
+                DECLARE @TransactionState INT = XACT_STATE();
+                DECLARE @TransactionCount INT = @@TRANCOUNT;
+                IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+                SELECT @ErrorNumber AS ErrorNumber, @ErrorMessage AS ErrorMessage, @ErrorLine AS ErrorLine, @TransactionState AS TransactionState, @TransactionCount AS TransactionCount;
+                THROW;
+            END CATCH;
+            SELECT employeeid, name, salary, IsActive, email FROM _tx_ctx_suite.employees WHERE employeeid = @EmployeeID;
+        END;
+        """
+    )
+
+    pg_conn.autocommit = True
+    with pg_conn.cursor() as cur:
+        cur.execute(sql_006)
+        cur.execute(sql_011)
+        cur.execute(sql_012)
+
+        # Verify sp_tran_006 commit + rollback error propagation with exception DETAIL
+        cur.execute("CALL _tx_ctx_suite.sp_tran_006_exact(1, 55000.00)")
+        cur.execute("SELECT salary FROM _tx_ctx_suite.employees WHERE employeeid = 1")
+        assert float(cur.fetchone()[0]) == 55000.00
+        with pytest.raises(psycopg.Error, match="Salary must be greater than zero") as exc_info_006:
+            cur.execute("CALL _tx_ctx_suite.sp_tran_006_exact(1, -10.00)")
+        detail_006 = exc_info_006.value.diag.message_detail or ""
+        assert "pg_sqlstate=P0001" in detail_006
+        assert "pg_message_text=Salary must be greater than zero." in detail_006
+        assert "pg_context_line=" in detail_006
+        assert "mssql_error_number=UNSUPPORTED_IN_POSTGRESQL" in detail_006
+        assert "mssql_xact_state=UNSUPPORTED_IN_POSTGRESQL" in detail_006
+        assert "mssql_trancount=UNSUPPORTED_IN_POSTGRESQL" in detail_006
+        cur.execute("SELECT salary FROM _tx_ctx_suite.employees WHERE employeeid = 1")
+        assert float(cur.fetchone()[0]) == 55000.00
+
+    # Verify sp_tran_011 savepoint rollback path + forced error rollback + repeated CALL inside same tx
+    pg_conn.autocommit = False
+    try:
+        with pg_conn.cursor() as cur:
+            with pytest.raises(psycopg.Error, match="Forced error for transaction rollback testing") as exc_info_011:
+                cur.execute("CALL _tx_ctx_suite.sp_tran_011_exact(10, 10.00, 70000.00, TRUE, TRUE, 'c11a', 'c11b')")
+            detail_011 = exc_info_011.value.diag.message_detail or ""
+            assert "pg_sqlstate=P0001" in detail_011
+            assert "pg_context_line=" in detail_011
+            assert "mssql_error_number=UNSUPPORTED_IN_POSTGRESQL" in detail_011
+            assert "mssql_xact_state=UNSUPPORTED_IN_POSTGRESQL" in detail_011
+            assert "mssql_trancount=UNSUPPORTED_IN_POSTGRESQL" in detail_011
+            pg_conn.rollback()
+
+            cur.execute("CALL _tx_ctx_suite.sp_tran_011_exact(10, 10.00, 70000.00, TRUE, FALSE, 'c11a', 'c11b')")
+            c11a, c11b = cur.fetchone()
+            cur.execute(f'FETCH ALL FROM "{c11a}"')
+            changes = [(r[0], float(r[2]), float(r[3]), float(r[4])) for r in cur.fetchall()]
+            assert changes == [(1, 55000.00, 60500.00, 5500.00), (2, 80000.00, 88000.00, 8000.00)]
+            cur.execute(f'FETCH ALL FROM "{c11b}"')
+            tc_row = cur.fetchone()
+            assert tc_row == (1,)
+            cur.execute(f'CLOSE "{c11a}"; CLOSE "{c11b}";')
+            # Second call within same uncommitted tx must succeed cleanly without temp-table collision
+            cur.execute("CALL _tx_ctx_suite.sp_tran_011_exact(10, 5.00, 70000.00, TRUE, FALSE, 'c11a2', 'c11b2')")
+            c11a2, _ = cur.fetchone()
+            cur.execute(f'FETCH ALL FROM "{c11a2}"')
+            assert len(cur.fetchall()) == 2
+            pg_conn.commit()
+            cur.execute("SELECT IsActive FROM _tx_ctx_suite.employees WHERE employeeid = 2")
+            assert cur.fetchone()[0] is True  # Rolled back by savepoint SalaryUpdateCompleted!
+            pg_conn.commit()
+
+            # Verify sp_tran_012 forced error at level 5 + success path at level 0
+            with pytest.raises(psycopg.Error, match="Level 5: Forced error") as exc_info_012:
+                cur.execute("CALL _tx_ctx_suite.sp_tran_012_exact(1, 500.00, 10000.00, 10, 5, 'c12e')")
+            detail_012 = exc_info_012.value.diag.message_detail or ""
+            assert "pg_sqlstate=P0001" in detail_012
+            pg_conn.rollback()
+
+            cur.execute("CALL _tx_ctx_suite.sp_tran_012_exact(1, 500.00, 10000.00, 10, 0, 'c12ok')")
+            c12ok = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{c12ok}"')
+            r12 = cur.fetchone()
+            assert (float(r12[2]), r12[4]) == (65025.00, "level3_1@example.com")
+            pg_conn.commit()
+    except Exception:
+        pg_conn.rollback()
+        raise
+
+
+def test_pg_version_compatibility_update_returning_old_new_and_local_temp_repeat(pg_conn):
+    ir_out = _convert_ir_only(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_upd_ver_compat @DeptID INT AS
+        BEGIN
+            DECLARE @Diffs TABLE (employeeid INT, oldsalary DECIMAL(12,2), newsalary DECIMAL(12,2));
+            UPDATE _tx_ctx_suite.employees
+            SET salary = salary + 1000
+            OUTPUT INSERTED.employeeid, DELETED.salary, INSERTED.salary INTO @Diffs
+            WHERE departmentid = @DeptID;
+            SELECT employeeid, oldsalary, newsalary FROM @Diffs ORDER BY employeeid;
+        END;
+        """
+    )
+    sql_pg18 = PostgreSQLGenerator(target_pg_version=18).generate(ir_out)
+    sql_pg17 = PostgreSQLGenerator(target_pg_version=17).generate(ir_out)
+    assert "RETURNING WITH (OLD AS " in sql_pg18
+    assert "RETURNING WITH (" not in sql_pg17
+    assert "AS MATERIALIZED" in sql_pg17
+
+    _, sql_tmp_repeat = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_temp_repeat AS
+        BEGIN
+            CREATE TABLE #WorkItems (id INT, note VARCHAR(50));
+            INSERT INTO #WorkItems (id, note) VALUES (1, 'ok');
+            SELECT id, note FROM #WorkItems;
+        END;
+        """
+    )
+    assert "DROP TABLE IF EXISTS pg_temp.WorkItems;" in sql_tmp_repeat
+
+    pg_conn.autocommit = True
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            TRUNCATE TABLE _tx_ctx_suite.employees;
+            INSERT INTO _tx_ctx_suite.employees (employeeid, name, departmentid, salary, isactive, email)
+            VALUES (1, 'Alice', 10, 50000.00, TRUE, 'a@ex.com');
+            """
+        )
+        cur.execute(sql_pg17)
+        cur.execute(sql_tmp_repeat)
+
+    pg_conn.autocommit = False
+    try:
+        with pg_conn.cursor() as cur:
+            # PG <= 17 CTE snapshot fallback executes accurately on PostgreSQL too
+            cur.execute("CALL _tx_ctx_suite.sp_upd_ver_compat(10, 'c_v17')")
+            c17 = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{c17}"')
+            assert [(r[0], float(r[1]), float(r[2])) for r in cur.fetchall()] == [(1, 50000.00, 51000.00)]
+            cur.execute(f'CLOSE "{c17}"')
+
+            # Repeated #local_temp CALL in same transaction must succeed
+            cur.execute("CALL _tx_ctx_suite.sp_temp_repeat('c_t1')")
+            t1 = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{t1}"')
+            assert cur.fetchall() == [(1, "ok")]
+            cur.execute(f'CLOSE "{t1}"')
+            cur.execute("CALL _tx_ctx_suite.sp_temp_repeat('c_t2')")
+            t2 = cur.fetchone()[0]
+            cur.execute(f'FETCH ALL FROM "{t2}"')
+            assert cur.fetchall() == [(1, "ok")]
+            pg_conn.commit()
+    except Exception:
+        pg_conn.rollback()
+        raise

@@ -552,6 +552,11 @@ def statement_produces_result_cursor(
     dynamic_query_returns_rows: bool | None = None,
 ) -> bool:
     """Return True when a statement opens/returns a PostgreSQL REF CURSOR result set."""
+    if (
+        statement.metadata.get("catch_before_throw_cursor_suppressed")
+        or statement.metadata.get("catch_before_throw_diagnostic_folded")
+    ):
+        return False
     if statement.statement_type == StatementKind.SELECT and (
         statement.intent or statement.attributes.get("intent")
     ) == SelectIntent.RESULT_SET.value:
@@ -595,94 +600,374 @@ def remove_xact_state_catch_guards(statements):
     )
 
 
-def normalize_xact_state_catch_diagnostics(statements, declarations=None):
-    """Map CATCH-only XACT_STATE() diagnostic declarations to NULL.
+def _col_expression_text(col: dict) -> str:
+    if col.get("kind") == "COLUMN":
+        base = f"{col['table']}.{col['name']}" if col.get("table") else str(col.get("name", ""))
+    else:
+        base = str(col.get("source_text", ""))
+    alias = col.get("alias")
+    return f"{base} AS {alias}" if alias else base
 
-    PostgreSQL exception handlers have no SQL Server tri-state transaction
-    status.  This is applied only to declarations inside a CATCH that also
-    contains a supported pure XACT_STATE() rollback guard.  Other usages retain
-    the existing unsupported-construct validation.
+
+def _replace_select_projection(sql: str, new_projection: str) -> str:
+    """Replace the column projection list in a SELECT SQL string safely."""
+    prefix_match = re.match(r"^(\s*SELECT\s+(?:DISTINCT\s+)?)", sql, re.IGNORECASE)
+    if not prefix_match:
+        return f"SELECT {new_projection}"
+    start = prefix_match.end()
+    depth = 0
+    in_single = False
+    in_double = False
+    in_bracket = False
+    i = start
+    end = len(sql)
+    stop_kw = re.compile(r"^(?:FROM|WHERE|GROUP|HAVING|ORDER|OPTION|FOR)\b", re.IGNORECASE)
+    while i < len(sql):
+        ch = sql[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < len(sql) and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < len(sql) and sql[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        elif in_bracket:
+            if ch == "]":
+                in_bracket = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "[":
+                in_bracket = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif ch == ";":
+                end = i
+                break
+            elif depth == 0 and (i == start or not sql[i - 1].isalnum() and sql[i - 1] != "_"):
+                if stop_kw.match(sql[i:]):
+                    end = i
+                    break
+        i += 1
+    tail = sql[end:].lstrip()
+    if tail and not tail.startswith(";"):
+        return f"{sql[:start]}{new_projection} {tail}"
+    return f"{sql[:start]}{new_projection}{tail}"
+
+
+def handle_unsupported_transaction_metadata(statements, declarations=None) -> dict[str, bool]:
+    """Handle unsupported @@TRANCOUNT and CATCH-only XACT_STATE() metadata explicitly.
+
+    Instead of inventing fake transaction counters or assigning NULL to
+    represent SQL Server transaction metadata, omits unsupported assignments,
+    marks unsupported diagnostic projections cleanly, preserves PostgreSQL-native
+    error context metadata, and records diagnostic role flags for warnings.
     """
-    rewritten_names = set()
-    normalized = False
+    trancount_re = re.compile(r"(?<![\w$@#])@@TRANCOUNT(?![\w$])", re.IGNORECASE)
+    xact_re = re.compile(r"\bXACT_STATE\s*\(\s*\)", re.IGNORECASE)
+    err_num_re = re.compile(r"\bERROR_NUMBER\s*\(\s*\)", re.IGNORECASE)
+    err_line_re = re.compile(r"\bERROR_LINE\s*\(\s*\)", re.IGNORECASE)
+    err_msg_re = re.compile(r"\bERROR_MESSAGE\s*\(\s*\)", re.IGNORECASE)
+    assign_re = re.compile(
+        r"^\s*SET\s+@([A-Za-z_][\w$]*)\s*=\s*(.+?)\s*;?\s*$",
+        re.IGNORECASE | re.DOTALL,
+    )
 
-    def catch_declares_xact_state(catch_body):
-        for statement in catch_body:
-            if statement.statement_type == StatementKind.DECLARE:
-                for declaration in statement.attributes.get("declarations", []):
-                    initial_value = getattr(declaration, "initial_value", None)
-                    if isinstance(initial_value, str) and re.fullmatch(
-                        r"\s*XACT_STATE\s*\(\s*\)\s*",
-                        initial_value,
-                        re.IGNORECASE,
-                    ):
-                        yield declaration
+    unsupported_tx_vars: dict[str, str] = {}
+    error_line_vars: set[str] = set()
+    error_message_vars: set[str] = set()
+    report = {
+        "has_trancount_metadata": False,
+        "has_catch_xact_state_metadata": False,
+        "has_error_line": False,
+        "has_catch_error_number": False,
+    }
 
-    def has_supported_guard(catch_body):
-        for statement in _walk_handler_statements(catch_body):
-            if statement.statement_type == StatementKind.IF:
-                condition = str(
-                    statement.attributes.get("condition")
-                    or statement.original_sql
-                    or ""
-                )
-                if _XACT_STATE_ROLLBACK_GUARD.search(condition):
-                    return True
-        return False
+    def match_tx_construct(expr: str, in_catch: bool) -> str | None:
+        cleaned = expr.strip().rstrip(";").strip()
+        if re.fullmatch(r"@@TRANCOUNT", cleaned, re.IGNORECASE):
+            return "@@TRANCOUNT"
+        if in_catch and re.fullmatch(r"XACT_STATE\s*\(\s*\)", cleaned, re.IGNORECASE):
+            return "XACT_STATE()"
+        return None
 
-    def visit(items):
-        nonlocal normalized
-        for statement in items:
-            if statement.attributes.get("handler_type") == "TRY_CATCH":
-                catch_body = statement.attributes.get("catch_body", [])
-                if has_supported_guard(catch_body):
-                    for declaration in catch_declares_xact_state(catch_body):
-                        declaration.initial_value = "NULL"
-                        declaration.metadata = {
-                            **declaration.metadata,
-                            "xact_state_catch_diagnostic": True,
+    def expr_unsupported_construct(expr: str, in_catch: bool) -> str | None:
+        direct = match_tx_construct(expr, in_catch)
+        if direct:
+            return direct
+        if trancount_re.search(expr):
+            return "@@TRANCOUNT"
+        if in_catch and xact_re.search(expr):
+            return "XACT_STATE()"
+        var_match = re.fullmatch(r"@([A-Za-z_][\w$]*)", expr.strip())
+        if var_match:
+            return unsupported_tx_vars.get(var_match.group(1).casefold())
+        return None
+
+    # Pass 1: inspect top-level procedure declarations & collect pure initializers
+    for decl in declarations or ():
+        if not isinstance(decl, VariableDeclaration):
+            continue
+        init_val = getattr(decl, "initial_value", None)
+        if not isinstance(init_val, str):
+            continue
+        construct = match_tx_construct(init_val, in_catch=False)
+        if construct:
+            clean = str(decl.name).removeprefix("@").casefold()
+            unsupported_tx_vars[clean] = construct
+            decl.initial_value = None
+            report["has_trancount_metadata"] = True
+
+    # Pass 2: walk statements tracking CATCH scope and folded pre-THROW SELECTs
+    def process_list(items: list[Statement], *, in_catch: bool, before_throw: bool = False) -> None:
+        for stmt in items:
+            if stmt.statement_type == StatementKind.DECLARE:
+                for decl in stmt.attributes.get("declarations", []):
+                    if not isinstance(decl, VariableDeclaration):
+                        continue
+                    init_val = getattr(decl, "initial_value", None)
+                    if not isinstance(init_val, str):
+                        continue
+                    construct = match_tx_construct(init_val, in_catch=in_catch)
+                    if construct:
+                        clean = str(decl.name).removeprefix("@").casefold()
+                        unsupported_tx_vars[clean] = construct
+                        decl.initial_value = None
+                        if construct == "@@TRANCOUNT":
+                            report["has_trancount_metadata"] = True
+                        else:
+                            report["has_catch_xact_state_metadata"] = True
+                continue
+
+            if stmt.statement_type == StatementKind.ASSIGNMENT:
+                src = str(stmt.attributes.get("source_sql") or stmt.original_sql or "")
+                m = assign_re.fullmatch(src)
+                if m:
+                    var_name = m.group(1)
+                    rhs = m.group(2).strip()
+                    construct = match_tx_construct(rhs, in_catch=in_catch)
+                    if construct:
+                        unsupported_tx_vars[var_name.casefold()] = construct
+                        stmt.metadata = {
+                            **stmt.metadata,
+                            "omitted_tx_metadata_comment": (
+                                f"-- Unsupported SQL Server {construct} assignment "
+                                f"(@{var_name} := {construct}) omitted: PostgreSQL has no equivalent."
+                            ),
+                            "postgres_sql": "",
                         }
-                        rewritten_names.add(
-                            str(declaration.name).removeprefix("@").casefold()
+                        if construct == "@@TRANCOUNT":
+                            report["has_trancount_metadata"] = True
+                        else:
+                            report["has_catch_xact_state_metadata"] = True
+                        continue
+                    if in_catch and err_line_re.search(rhs):
+                        error_line_vars.add(var_name.casefold())
+                        report["has_error_line"] = True
+                        stmt.metadata = {
+                            **stmt.metadata,
+                            "pg_context_line_comment": True,
+                        }
+                    if in_catch and err_msg_re.search(rhs):
+                        error_message_vars.add(var_name.casefold())
+
+            if stmt.statement_type == StatementKind.SELECT:
+                cols = stmt.attributes.get("columns", [])
+                kept_cols = []
+                omitted_labels = []
+                all_rewritten_cols = []
+                has_unsupported_col = False
+
+                for col in cols:
+                    if not isinstance(col, dict):
+                        kept_cols.append(col)
+                        continue
+                    raw_expr = (
+                        str(col.get("source_text", ""))
+                        if col.get("kind") == "EXPRESSION"
+                        else f"@{col['name']}" if str(col.get("name", "")).startswith("@") else ""
+                    )
+                    # Tag diagnostic role when inside CATCH
+                    if in_catch:
+                        stripped = raw_expr.strip()
+                        var_ref = stripped[1:].casefold() if stripped.startswith("@") and not stripped.startswith("@@") else None
+                        if err_num_re.search(stripped):
+                            col["diag_role"] = "error_number"
+                            if before_throw:
+                                report["has_catch_error_number"] = True
+                        elif err_line_re.search(stripped) or (var_ref and var_ref in error_line_vars):
+                            col["diag_role"] = "error_line"
+                            report["has_error_line"] = True
+                        elif err_msg_re.search(stripped) or (var_ref and var_ref in error_message_vars):
+                            col["diag_role"] = "error_message"
+
+                    construct = expr_unsupported_construct(raw_expr, in_catch) if raw_expr else None
+                    if construct:
+                        has_unsupported_col = True
+                        col["unsupported_tx_metadata"] = construct
+                        if construct == "@@TRANCOUNT":
+                            report["has_trancount_metadata"] = True
+                        else:
+                            report["has_catch_xact_state_metadata"] = True
+                        label = str(col.get("alias") or raw_expr)
+                        omitted_labels.append(f"{label} ({construct})")
+                        notice = (
+                            f"'UNSUPPORTED_IN_POSTGRESQL: SQL Server {construct} "
+                            f"has no PostgreSQL equivalent'::TEXT"
                         )
-                        normalized = True
-                visit(catch_body)
-            visit(statement.body)
-            visit(statement.else_body)
-            if "catch_body" in statement.attributes:
-                visit(statement.attributes["catch_body"])
+                        rewritten = dict(col)
+                        rewritten["kind"] = "EXPRESSION"
+                        rewritten["source_text"] = notice
+                        all_rewritten_cols.append(rewritten)
+                    else:
+                        kept_cols.append(col)
+                        all_rewritten_cols.append(col)
 
-    def _walk_handler_statements(items):
-        for item in items:
-            yield item
-            yield from _walk_handler_statements(item.body)
-            yield from _walk_handler_statements(item.else_body)
-            yield from _walk_handler_statements(
-                item.attributes.get("catch_body", [])
-            )
+                if before_throw:
+                    stmt.metadata = {
+                        **stmt.metadata,
+                        "skip_sqlglot_for_folded_catch_select": True,
+                    }
+                elif has_unsupported_col:
+                    if kept_cols:
+                        stmt.attributes["columns"] = kept_cols
+                        stmt.metadata = {
+                            **stmt.metadata,
+                            "omitted_tx_metadata_columns": omitted_labels,
+                        }
+                        if isinstance(stmt.original_sql, str):
+                            stmt.original_sql = _replace_select_projection(
+                                stmt.original_sql,
+                                ", ".join(_col_expression_text(c) for c in kept_cols),
+                            )
+                    else:
+                        stmt.attributes["columns"] = all_rewritten_cols
+                        if isinstance(stmt.original_sql, str):
+                            stmt.original_sql = _replace_select_projection(
+                                stmt.original_sql,
+                                ", ".join(_col_expression_text(c) for c in all_rewritten_cols),
+                            )
 
-    visit(statements)
+            if (
+                stmt.statement_type == StatementKind.EXCEPTION
+                and stmt.attributes.get("handler_type") == "TRY_CATCH"
+            ):
+                process_list(stmt.body, in_catch=in_catch, before_throw=False)
+                c_body = stmt.attributes.get("catch_body", [])
+                throw_seen = False
+                before_throw_indices: set[int] = set()
+                for rev_idx in range(len(c_body) - 1, -1, -1):
+                    c_stmt = c_body[rev_idx]
+                    if (
+                        c_stmt.statement_type == StatementKind.EXCEPTION
+                        and getattr(c_stmt, "parser_rule", None)
+                        in {"Throw_statementContext", "Raiseerror_statementContext"}
+                    ):
+                        throw_seen = True
+                    elif throw_seen:
+                        before_throw_indices.add(rev_idx)
+                for idx_c, c_stmt in enumerate(c_body):
+                    process_list([c_stmt], in_catch=True, before_throw=(idx_c in before_throw_indices))
+                continue
 
-    for declaration in declarations or []:
-        name = str(getattr(declaration, "name", "")).removeprefix("@").casefold()
-        initial_value = getattr(declaration, "initial_value", None)
-        if (
-            name in rewritten_names
-            and isinstance(initial_value, str)
-            and re.fullmatch(
-                r"\s*XACT_STATE\s*\(\s*\)\s*",
-                initial_value,
-                re.IGNORECASE,
-            )
-        ):
-            declaration.initial_value = "NULL"
-            declaration.metadata = {
-                **declaration.metadata,
-                "xact_state_catch_diagnostic": True,
-            }
-            normalized = True
+            if stmt.body:
+                process_list(stmt.body, in_catch=in_catch, before_throw=before_throw)
+            if stmt.else_body:
+                process_list(stmt.else_body, in_catch=in_catch, before_throw=before_throw)
 
-    return normalized
+    process_list(statements, in_catch=False, before_throw=False)
+
+    # Pass 3: prune declarations of unsupported_tx_vars that are no longer referenced anywhere active
+    if unsupported_tx_vars and declarations is not None:
+        referenced_vars: set[str] = set()
+        var_ref_re = re.compile(r"(?<![\w$@#])@([A-Za-z_][\w$]*)(?![\w$])")
+
+        def collect_active_refs(stmts: list[Statement]) -> None:
+            for st in stmts:
+                if (
+                    st.metadata.get("omitted_tx_metadata_comment")
+                    or st.metadata.get("skip_sqlglot_for_folded_catch_select")
+                ):
+                    continue
+                if st.statement_type == StatementKind.DECLARE:
+                    continue
+                if st.statement_type not in {
+                    StatementKind.BLOCK,
+                    StatementKind.EXCEPTION,
+                    StatementKind.IF,
+                    StatementKind.LOOP,
+                }:
+                    for text_val in (
+                        st.original_sql,
+                        st.attributes.get("source_sql"),
+                    ):
+                        if isinstance(text_val, str):
+                            for m in var_ref_re.finditer(text_val):
+                                referenced_vars.add(m.group(1).casefold())
+                else:
+                    cond = st.attributes.get("condition")
+                    if isinstance(cond, str):
+                        for m in var_ref_re.finditer(cond):
+                            referenced_vars.add(m.group(1).casefold())
+                for col in st.attributes.get("columns", []) or []:
+                    if isinstance(col, dict):
+                        for key in ("source_text", "name"):
+                            val = col.get(key)
+                            if isinstance(val, str):
+                                for m in var_ref_re.finditer(val):
+                                    referenced_vars.add(m.group(1).casefold())
+                if st.body:
+                    collect_active_refs(st.body)
+                if st.else_body:
+                    collect_active_refs(st.else_body)
+                if "catch_body" in st.attributes:
+                    collect_active_refs(st.attributes["catch_body"])
+
+        collect_active_refs(statements)
+        dead_vars = {
+            v for v in unsupported_tx_vars if v not in referenced_vars
+        }
+        if dead_vars:
+            declarations[:] = [
+                d
+                for d in declarations
+                if not (
+                    isinstance(d, VariableDeclaration)
+                    and str(d.name).removeprefix("@").casefold() in dead_vars
+                )
+            ]
+
+            def prune_declare_stmts(stmts: list[Statement]) -> None:
+                for st in stmts:
+                    if st.statement_type == StatementKind.DECLARE:
+                        decls = st.attributes.get("declarations", [])
+                        st.attributes["declarations"] = [
+                            d
+                            for d in decls
+                            if not (
+                                isinstance(d, VariableDeclaration)
+                                and str(d.name).removeprefix("@").casefold() in dead_vars
+                            )
+                        ]
+                    if st.body:
+                        prune_declare_stmts(st.body)
+                    if st.else_body:
+                        prune_declare_stmts(st.else_body)
+                    if "catch_body" in st.attributes:
+                        prune_declare_stmts(st.attributes["catch_body"])
+
+            prune_declare_stmts(statements)
+
+    return report
 
 
 def _remove_catch_guarded_statements(
@@ -698,12 +983,15 @@ def _remove_catch_guarded_statements(
         attrs = statement.attributes
         if attrs.get("handler_type") == "TRY_CATCH":
             catch_body = attrs.get("catch_body", [])
-            rewritten, removed = _rewrite_guard_list(
+            rewritten, removed, removed_index = _rewrite_guard_list_with_position(
                 catch_body, matcher, statement_keyword
             )
             attrs["catch_body"] = rewritten
             if removed:
-                statement.metadata = {**statement.metadata, "catch_had_rollback": True}
+                meta = {**statement.metadata, "catch_had_rollback": True}
+                if removed_index is not None and "catch_rollback_index" not in meta:
+                    meta["catch_rollback_index"] = removed_index
+                statement.metadata = meta
             removed_any = removed_any or removed
         statement.body, removed = _remove_catch_guarded_statements(
             statement.body, guard_source, statement_keyword, guard_matcher=matcher
@@ -718,8 +1006,16 @@ def _remove_catch_guarded_statements(
 
 
 def _rewrite_guard_list(statements, matcher, statement_keyword):
+    rewritten, removed, _ = _rewrite_guard_list_with_position(
+        statements, matcher, statement_keyword
+    )
+    return rewritten, removed
+
+
+def _rewrite_guard_list_with_position(statements, matcher, statement_keyword):
     result = []
     removed_any = False
+    first_removed_index = None
     for statement in statements:
         condition = str(
             statement.attributes.get("condition") or statement.original_sql or ""
@@ -732,29 +1028,33 @@ def _rewrite_guard_list(statements, matcher, statement_keyword):
         ):
             if all(_is_statement_only(item, statement_keyword) for item in statement.body):
                 removed_any = True
+                if first_removed_index is None:
+                    first_removed_index = len(result)
                 continue
             stripped_body, stripped = _strip_leading_matching_statements(
                 statement.body, statement_keyword
             )
             if stripped and stripped_body:
                 removed_any = True
+                if first_removed_index is None:
+                    first_removed_index = len(result)
                 result.extend(stripped_body)
                 continue
-        statement.body, removed = _rewrite_guard_list(
+        statement.body, removed, _ = _rewrite_guard_list_with_position(
             statement.body, matcher, statement_keyword
         )
         removed_any = removed_any or removed
-        statement.else_body, removed = _rewrite_guard_list(
+        statement.else_body, removed, _ = _rewrite_guard_list_with_position(
             statement.else_body, matcher, statement_keyword
         )
         removed_any = removed_any or removed
         if "catch_body" in statement.attributes:
-            statement.attributes["catch_body"], removed = _rewrite_guard_list(
+            statement.attributes["catch_body"], removed, _ = _rewrite_guard_list_with_position(
                 statement.attributes["catch_body"], matcher, statement_keyword
             )
             removed_any = removed_any or removed
         result.append(statement)
-    return result, removed_any
+    return result, removed_any, first_removed_index
 
 
 def _strip_leading_matching_statements(statements, keyword):

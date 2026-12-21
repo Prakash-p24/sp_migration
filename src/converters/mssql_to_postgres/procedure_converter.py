@@ -16,8 +16,8 @@ from src.converters.mssql_to_postgres.statement_handlers import (
     apply_identity_mapping,
     get_identity_mapping_rules,
     get_sequence_value_config,
+    handle_unsupported_transaction_metadata,
     match_identity_mapping_rule,
-    normalize_xact_state_catch_diagnostics,
     prepare_mapping_actions,
     remove_xact_state_catch_guards,
     statement_produces_result_cursor,
@@ -165,10 +165,6 @@ class MSSQLProcedureConverter:
         operator_mappings = loaded_mappings.operator_mappings
 
         converted = deepcopy(node)
-        normalize_xact_state_catch_diagnostics(
-            converted.body,
-            converted.declarations,
-        )
         if context_declaration is not None:
             converted.declarations.append(context_declaration)
         if object_id_cleanup_only:
@@ -188,6 +184,12 @@ class MSSQLProcedureConverter:
         json_document_variables = self._prepare_json_document_cache(converted)
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         variable_names = build_variable_name_map(converted.parameters, converted.declarations)
+        if context_declaration is not None:
+            mapped_context_name = variable_names[context_name.casefold()]
+            for function_name in context_functions:
+                function_handler_options.setdefault(function_name, {})[
+                    "context_variable"
+                ] = mapped_context_name
         source_variable_types = build_variable_type_map(
             converted.parameters, converted.declarations, variable_names
         )
@@ -329,6 +331,9 @@ class MSSQLProcedureConverter:
                     loaded_mappings.typed_default_mappings,
                 )
 
+        self._hoist_catch_diagnostic_assignments(
+            converted.body, converted.declarations
+        )
         apply_declaration_replacements(converted.declarations, action_plan)
         for declaration in converted.declarations:
             if not hasattr(declaration, "data_type"):
@@ -382,12 +387,24 @@ class MSSQLProcedureConverter:
                     "location": self._location_text(declaration.location),
                 })
             if getattr(declaration, "initial_value", None):
-                declaration.initial_value = _map_typed_default(
-                    declaration.initial_value,
-                    declaration.data_type,
-                    statement_converter.expression_converter,
-                    loaded_mappings.typed_default_mappings,
-                )
+                if (
+                    not re.search(
+                        r"\bXACT_STATE\s*\(",
+                        declaration.initial_value,
+                        re.IGNORECASE,
+                    )
+                    and not re.search(
+                        r"(?<![\w$@#])@@TRANCOUNT(?![\w$])",
+                        declaration.initial_value,
+                        re.IGNORECASE,
+                    )
+                ):
+                    declaration.initial_value = _map_typed_default(
+                        declaration.initial_value,
+                        declaration.data_type,
+                        statement_converter.expression_converter,
+                        loaded_mappings.typed_default_mappings,
+                    )
             if getattr(declaration, "query", None):
                 declaration.query = statement_converter.expression_converter._map_text(
                     declaration.query
@@ -405,11 +422,56 @@ class MSSQLProcedureConverter:
         source_exception_handlers, _ = remove_xact_state_catch_guards(
             source_exception_handlers
         )
+        tx_metadata_report = handle_unsupported_transaction_metadata(
+            source_body, converted.declarations
+        )
+        if tx_metadata_report.get("has_trancount_metadata"):
+            warnings.append({
+                "code": "TRANCOUNT_SEMANTIC_DIFFERENCE",
+                "construct": "@@TRANCOUNT",
+                "category": "TRANSACTION",
+                "message": (
+                    "SQL Server @@TRANCOUNT has no PostgreSQL equivalent (no NULL or fake "
+                    "counter values were generated); unsupported transaction metadata was "
+                    "omitted or explicitly flagged."
+                ),
+            })
 
         if xact_guard_removed:
             # All pure CATCH rollback guards on XACT_STATE() were resolved structurally;
             # drop function-call warning unless another non-guard XACT_STATE() remains.
             converted.metadata = deepcopy(converted.metadata)
+        if tx_metadata_report.get("has_catch_xact_state_metadata"):
+            warnings.append({
+                "code": "XACT_STATE_SEMANTIC_DIFFERENCE",
+                "construct": "XACT_STATE()",
+                "category": "ERROR_HANDLING",
+                "message": (
+                    "SQL Server XACT_STATE() has no PostgreSQL equivalent (no NULL or fake "
+                    "transaction state values were generated); unsupported transaction metadata "
+                    "was omitted or explicitly flagged."
+                ),
+            })
+        if tx_metadata_report.get("has_error_line"):
+            warnings.append({
+                "code": "ERROR_LINE_SEMANTIC_DIFFERENCE",
+                "construct": "ERROR_LINE()",
+                "category": "ERROR_HANDLING",
+                "message": (
+                    "PostgreSQL PG_EXCEPTION_CONTEXT reports the PL/pgSQL runtime line "
+                    "(pg_context_line) rather than the original SQL Server ERROR_LINE()."
+                ),
+            })
+        if tx_metadata_report.get("has_catch_error_number"):
+            warnings.append({
+                "code": "ERROR_NUMBER_SEMANTIC_DIFFERENCE",
+                "construct": "ERROR_NUMBER()",
+                "category": "ERROR_HANDLING",
+                "message": (
+                    "PostgreSQL has no SQL Server integer ERROR_NUMBER(); authentic "
+                    "RETURNED_SQLSTATE is preserved in pg_sqlstate without hardcoded CASE mappings."
+                ),
+            })
         for guard_source in action_plan.unapplied_required_guards:
             warnings.append({
                 "code": "DATABASE_MAPPING_REQUIRES_REVIEW",
@@ -671,6 +733,74 @@ class MSSQLProcedureConverter:
                 in error_number_variables
             )
         ]
+
+    @classmethod
+    def _hoist_catch_diagnostic_assignments(
+        cls,
+        statements: list[Statement],
+        declarations: list[VariableDeclaration],
+    ) -> None:
+        """Move CATCH-local diagnostic/TRANCOUNT initializers from DECLARE into catch_body."""
+        diag_pattern = re.compile(
+            r"\b(?:ERROR_MESSAGE|ERROR_LINE|ERROR_PROCEDURE|ERROR_SEVERITY|ERROR_STATE|XACT_STATE)\s*\(\s*\)"
+            r"|(?<![\w$@#])@@TRANCOUNT(?![\w$])",
+            re.IGNORECASE,
+        )
+        cleared_names: set[str] = set()
+
+        def rewrite_catch_list(items: list[Statement]) -> list[Statement]:
+            rewritten: list[Statement] = []
+            for item in items:
+                if item.statement_type == StatementKind.DECLARE:
+                    decls = item.attributes.get("declarations", [])
+                    deferred: list[Statement] = []
+                    for decl in decls:
+                        if not isinstance(decl, VariableDeclaration):
+                            continue
+                        init_val = getattr(decl, "initial_value", None)
+                        if isinstance(init_val, str) and diag_pattern.search(init_val):
+                            clean = str(decl.name).removeprefix("@").strip()
+                            expr = init_val.strip().rstrip(";")
+                            deferred.append(
+                                Statement(
+                                    statement_type=StatementKind.ASSIGNMENT,
+                                    attributes={
+                                        "source_sql": f"SET @{clean} = {expr};"
+                                    },
+                                    original_sql=f"SET @{clean} = {expr};",
+                                    location=decl.location,
+                                )
+                            )
+                            decl.initial_value = None
+                            cleared_names.add(clean.casefold())
+                    rewritten.append(item)
+                    rewritten.extend(deferred)
+                    continue
+                if item.body:
+                    item.body = rewrite_catch_list(item.body)
+                if item.else_body:
+                    item.else_body = rewrite_catch_list(item.else_body)
+                rewritten.append(item)
+            return rewritten
+
+        def visit(items: list[Statement]) -> None:
+            for statement in items:
+                if statement.attributes.get("handler_type") == "TRY_CATCH":
+                    catch_body = statement.attributes.get("catch_body", [])
+                    statement.attributes["catch_body"] = rewrite_catch_list(catch_body)
+                visit(statement.body)
+                visit(statement.else_body)
+                if statement.attributes.get("handler_type") != "TRY_CATCH":
+                    visit(statement.attributes.get("catch_body", []))
+
+        visit(statements)
+        if cleared_names:
+            for decl in declarations:
+                if (
+                    isinstance(decl, VariableDeclaration)
+                    and str(decl.name).removeprefix("@").casefold() in cleared_names
+                ):
+                    decl.initial_value = None
 
     @classmethod
     def _prepare_json_document_cache(cls, procedure: Procedure) -> dict[str, str]:
@@ -1487,6 +1617,58 @@ class MSSQLProcedureConverter:
                 ),
             }
         procedure_type = (procedure.header.procedure_type or "PROCEDURE").upper()
+        semantic_warnings: list[dict[str, str]] = []
+
+        def _suppress_catch_cursors_before_throw(stmts: list[Statement]) -> None:
+            for item in stmts:
+                if (
+                    item.statement_type == StatementKind.EXCEPTION
+                    and item.attributes.get("handler_type") == "TRY_CATCH"
+                ):
+                    c_body = item.attributes.get("catch_body", [])
+                    first_throw = None
+                    for c in reversed(c_body):
+                        if (
+                            c.statement_type == StatementKind.EXCEPTION
+                            and getattr(c, "parser_rule", None)
+                            in {"Throw_statementContext", "Raiseerror_statementContext"}
+                        ):
+                            first_throw = c
+                        elif first_throw is not None:
+                            folded_selects = first_throw.metadata.setdefault(
+                                "catch_diagnostic_selects", []
+                            )
+                            for inner in cls._walk_statements([c]):
+                                if (
+                                    inner.statement_type == StatementKind.SELECT
+                                    and (inner.intent or inner.attributes.get("intent"))
+                                    == "RESULT_SET"
+                                    and not inner.metadata.get(
+                                        "catch_before_throw_diagnostic_folded"
+                                    )
+                                ):
+                                    inner.metadata[
+                                        "catch_before_throw_diagnostic_folded"
+                                    ] = True
+                                    folded_selects.insert(0, inner)
+                                    semantic_warnings.append({
+                                        "code": "CATCH_DIAGNOSTIC_PROPAGATED_IN_EXCEPTION",
+                                        "construct": "SELECT / THROW",
+                                        "category": "TRANSACTION",
+                                        "message": (
+                                            "Diagnostic SELECT inside CATCH before THROW/RAISERROR "
+                                            "cannot return a REFCURSOR across an uncaught RAISE in PostgreSQL; "
+                                            "error metadata is propagated via exception DETAIL instead of PERFORM."
+                                        ),
+                                        "location": cls._location_text(inner.location),
+                                    })
+                    _suppress_catch_cursors_before_throw(c_body)
+                if item.body:
+                    _suppress_catch_cursors_before_throw(item.body)
+                if item.else_body:
+                    _suppress_catch_cursors_before_throw(item.else_body)
+
+        _suppress_catch_cursors_before_throw(procedure.body)
         result_cursor_count = cls._count_result_cursors(procedure.body)
         has_result_cursors = result_cursor_count > 0
         has_output_parameters = any(
@@ -1566,6 +1748,10 @@ class MSSQLProcedureConverter:
                     break
             return False
 
+        protected_re = re.compile(
+            r"('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\r\n]*|/\*[\s\S]*?\*/)"
+        )
+
         def has_remaining_xact_state(value) -> list[Statement]:
             matches: list[Statement] = []
             pattern = re.compile(r"\bXACT_STATE\s*\(", re.IGNORECASE)
@@ -1578,9 +1764,16 @@ class MSSQLProcedureConverter:
             for stmt in cls._walk_statements(value):
                 if stmt.statement_type == StatementKind.DECLARE:
                     continue
+                if (
+                    stmt.metadata.get("omitted_tx_metadata_comment")
+                    or stmt.metadata.get("skip_sqlglot_for_folded_catch_select")
+                ):
+                    continue
                 if stmt.statement_type in {StatementKind.IF, StatementKind.LOOP}:
                     cond = stmt.attributes.get("condition", "")
-                    if isinstance(cond, str) and pattern.search(cond):
+                    if isinstance(cond, str) and pattern.search(
+                        " ".join(protected_re.split(cond)[::2])
+                    ):
                         matches.append(stmt)
                     continue
                 if stmt.statement_type in container_kinds and getattr(
@@ -1591,13 +1784,23 @@ class MSSQLProcedureConverter:
                     stmt.attributes.get("source_sql", ""),
                     stmt.original_sql or "",
                 ):
-                    if isinstance(text, str) and pattern.search(text):
+                    if isinstance(text, str) and pattern.search(
+                        " ".join(protected_re.split(text)[::2])
+                    ):
                         matches.append(stmt)
                         break
             return matches
 
         remaining_xact_stmts = has_remaining_xact_state(procedure.body)
-        for decl in procedure.declarations:
+        xact_state_declarations = list(procedure.declarations)
+        xact_state_declarations.extend(
+            declaration
+            for statement in cls._walk_statements(procedure.body)
+            if statement.statement_type == StatementKind.DECLARE
+            for declaration in statement.attributes.get("declarations", [])
+            if isinstance(declaration, VariableDeclaration)
+        )
+        for decl in xact_state_declarations:
             init_val = getattr(decl, "initial_value", None)
             if isinstance(init_val, str) and re.search(
                 r"\bXACT_STATE\s*\(", init_val, re.IGNORECASE
@@ -1614,6 +1817,44 @@ class MSSQLProcedureConverter:
                 "XACT_STATE()",
                 "XACT_STATE() cannot be safely translated outside a pure CATCH rollback guard in PostgreSQL.",
                 xstmt.location,
+            )
+
+        remaining_trancount_stmts: list[Statement] = []
+        trancount_call_re = re.compile(r"(?<![\w$@#])@@TRANCOUNT(?![\w$])", re.IGNORECASE)
+        def _has_unquoted_trancount(val) -> bool:
+            if not isinstance(val, str):
+                return False
+            parts = protected_re.split(val)
+            return any(trancount_call_re.search(parts[i]) for i in range(0, len(parts), 2))
+
+        for stmt in cls._walk_statements(procedure.body):
+            if stmt.statement_type == StatementKind.DECLARE:
+                continue
+            if (
+                stmt.metadata.get("omitted_tx_metadata_comment")
+                or stmt.metadata.get("skip_sqlglot_for_folded_catch_select")
+            ):
+                continue
+            if stmt.statement_type in {StatementKind.IF, StatementKind.LOOP}:
+                if _has_unquoted_trancount(stmt.attributes.get("condition", "")):
+                    remaining_trancount_stmts.append(stmt)
+                continue
+            if stmt.statement_type in {StatementKind.BLOCK, StatementKind.EXCEPTION}:
+                continue
+            for text_val in (
+                stmt.attributes.get("source_sql", ""),
+                stmt.original_sql or "",
+                stmt.metadata.get("postgres_sql", ""),
+            ):
+                if _has_unquoted_trancount(text_val):
+                    remaining_trancount_stmts.append(stmt)
+                    break
+        for tstmt in remaining_trancount_stmts:
+            add_issue(
+                "TRANCOUNT_CONTROL_FLOW_UNSUPPORTED",
+                "@@TRANCOUNT",
+                "SQL Server @@TRANCOUNT control-flow or arithmetic logic cannot be safely translated because PostgreSQL does not track SQL Server transaction depth.",
+                tstmt.location,
             )
 
         state = {
@@ -1677,7 +1918,9 @@ class MSSQLProcedureConverter:
                         stmt.metadata["transaction_action"] = "incompatible"
                         continue
                     if action == "SAVEPOINT" or (action == "ROLLBACK" and name):
-                        state["savepoints"].append(name or "savepoint")
+                        sp_name = name or "savepoint"
+                        if sp_name not in state["savepoints"]:
+                            state["savepoints"].append(sp_name)
                         tx_action = stmt.metadata.get("transaction_action")
                         if tx_action not in {
                             "begin_savepoint_subtx",
@@ -1792,8 +2035,6 @@ class MSSQLProcedureConverter:
                         and tx_action_of(child)[0] == "ROLLBACK"
                         for child in cls._walk_statements(catch_body)
                     )
-                    if tracker_meta is not None and had_catch_rollback:
-                        stmt.metadata["transaction_depth_tracker"] = tracker_meta
                     walk_scope(catch_body, cur_depth, True, True, cur_dml)
                     propagates = block_ends_with_throw_or_raise(catch_body)
                     if cur_dml and had_catch_rollback and not propagates:
@@ -1882,6 +2123,7 @@ class MSSQLProcedureConverter:
         has_transactions = bool(
             tx_statements
             or remaining_xact_stmts
+            or issues
             or any(
                 s.metadata.get("catch_had_rollback")
                 for s in cls._walk_statements(procedure.body)
@@ -2088,7 +2330,7 @@ class MSSQLProcedureConverter:
             "has_savepoints": bool(state["savepoints"]),
             "savepoints": state["savepoints"],
             "issues": issues,
-        }, issues
+        }, [*issues, *semantic_warnings]
 
     @classmethod
     def _resolve_savepoints(
@@ -2513,12 +2755,14 @@ class MSSQLProcedureConverter:
         warnings = []
         for statement in statements:
             if statement.metadata.get("semantic_function_translation_failed"):
-                warnings.append({
-                    "code": "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
-                    "statement_type": statement.statement_type.value,
-                    "reason": statement.metadata.get("sqlglot_fallback_reason", ""),
-                    "location": cls._location_text(statement.location),
-                })
+                reason = statement.metadata.get("sqlglot_fallback_reason", "")
+                if "XACT_STATE" not in reason.upper():
+                    warnings.append({
+                        "code": "FUNCTION_SEMANTIC_TRANSLATION_FAILED",
+                        "statement_type": statement.statement_type.value,
+                        "reason": reason,
+                        "location": cls._location_text(statement.location),
+                    })
             if (
                 isinstance(statement, UnsupportedStatement)
                 and statement.metadata.get("postgres_sql") is None

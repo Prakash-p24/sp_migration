@@ -229,6 +229,19 @@ class MSSQLStatementConverter:
                     "conversion_status": "unsupported",
                 }
         else:
+            if node.metadata.get("omitted_tx_metadata_comment"):
+                converted.attributes = deepcopy(node.attributes)
+                converted.metadata = {
+                    **converted.metadata,
+                    "conversion_status": "mapped_by_transaction_metadata_handler",
+                    "postgres_sql": "",
+                }
+                return converted
+            if node.metadata.get("skip_sqlglot_for_folded_catch_select"):
+                converted.attributes = deepcopy(node.attributes)
+                converted.body = [self.convert(item) for item in node.body]
+                converted.else_body = [self.convert(item) for item in node.else_body]
+                return converted
             mapped_output = self._map_output_statement(node, converted)
             if not mapped_output:
                 is_dynamic_sql = (
@@ -595,15 +608,17 @@ class MSSQLStatementConverter:
         dynamic_sql = self._translate_dynamic_sql_literal(
             match.group("value"), dynamic_context
         ) if dynamic_context else None
-        value = (
-            "'" + dynamic_sql.replace("'", "''") + "'"
-            if dynamic_sql is not None
-            else self._translate_expression_with_handlers(
-                rewrite_temp_table_references_in_literals(match.group("value"))
-                if dynamic_context
-                else match.group("value")
-            )
-        )
+        if dynamic_sql is not None:
+            value = "'" + dynamic_sql.replace("'", "''") + "'"
+        else:
+            try:
+                value = self._translate_expression_with_handlers(
+                    rewrite_temp_table_references_in_literals(match.group("value"))
+                    if dynamic_context
+                    else match.group("value")
+                )
+            except SQLFragmentTranslationError:
+                return False
         if dynamic_context:
             value = self._map_dynamic_identifiers(
                 value, dynamic_context.get("source_column_mapping", {})
