@@ -114,6 +114,8 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                     if kind == StatementKind.CALL and "SP_EXECUTESQL" in sql.upper():
                         kind = StatementKind.DYNAMIC_SQL
                     attributes = {"source_sql": sql}
+                    if kind == StatementKind.TRANSACTION:
+                        attributes.update(self._transaction_attributes(context))
                     if kind in {StatementKind.CALL, StatementKind.DYNAMIC_SQL}:
                         call = self._execute_call_attributes(context)
                         if call is not None:
@@ -352,6 +354,27 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             (TSqlParser.Raiseerror_statementContext,),
         ) else StatementKind.OTHER
         return self._unsupported(node, type(node).__name__, kind=kind)
+
+    def _transaction_attributes(
+        self, context: TSqlParser.Transaction_statementContext
+    ) -> dict:
+        """Extract dialect-neutral transaction action and optional identifier from ANTLR."""
+        if context.SAVE():
+            action = "SAVEPOINT"
+        elif context.BEGIN():
+            action = "BEGIN"
+        elif context.COMMIT():
+            action = "COMMIT"
+        elif context.ROLLBACK():
+            action = "ROLLBACK"
+        else:
+            action = "OTHER"
+        name_node = context.id_() or context.LOCAL_ID()
+        return {
+            "tx_action": action,
+            "tx_name": self._source_text(name_node).strip() if name_node else None,
+            "distributed": bool(context.DISTRIBUTED()),
+        }
 
     def _execute_call_attributes(self, execute_context) -> dict | None:
         """Preserve static EXEC arguments and their OUTPUT markers in the IR."""

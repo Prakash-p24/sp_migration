@@ -934,7 +934,17 @@ MAPPINGS = [
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
     ('FUNCTION', 'STRING_ESCAPE()', 'JSON string escaping', 'PATTERN', 'string_escape_handler', 90, {}),
-    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {}),
+    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {
+        'handler_options': {
+            'catch_guard_patterns': [
+                r'\bXACT_STATE\s*\(\s*\)\s*(?:=\s*-1|<>\s*0|!=\s*0)',
+            ],
+            'unsupported_outside_guard_reason': (
+                'XACT_STATE() tri-state transaction status cannot be safely translated '
+                'outside a pure CATCH rollback guard in PostgreSQL.'
+            ),
+        },
+    }),
     ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
         'handler_options': {
             'target_function': 'DIGEST',
@@ -976,7 +986,9 @@ MAPPINGS = [
                     'type': 'remove_guarded_statement',
                     'scope': 'catch_body',
                     'guard_source': '@@TRANCOUNT',
+                    'guard_pattern': r'(?<![\w$@#])\(?\s*@@TRANCOUNT\s*\)?\s*(?:>\s*0|>=\s*1|<>\s*0|!=\s*0)',
                     'statement_keyword': 'ROLLBACK',
+                    'optional': True,
                 },
             ],
         },
@@ -1049,12 +1061,65 @@ MAPPINGS = [
     ('DYNAMIC_SQL', 'dynamic literals', "format('%L', value)", 'PATTERN', 'dynamic_literal_handler', 90, {}),
     ('DYNAMIC_SQL', 'dynamic SQL concatenation', 'safe format/parameterization', 'PATTERN', 'dynamic_concat_handler', 100, {}),
     ('DYNAMIC_SQL', 'dynamic ORDER BY', 'validated identifier formatting', 'PATTERN', 'dynamic_order_handler', 90, {}),
-    ('TRANSACTION', 'BEGIN TRANSACTION', 'BEGIN', 'CONTEXT', 'transaction_begin_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'COMMIT TRANSACTION', 'COMMIT', 'CONTEXT', 'transaction_commit_conversion', 40, {'level': 4, 'auto_convert': False}),
-    ('TRANSACTION', 'ROLLBACK TRANSACTION', 'ROLLBACK', 'CONTEXT', 'transaction_rollback_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'SAVE TRANSACTION', 'SAVEPOINT', 'CONTEXT', 'savepoint_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'ROLLBACK TO SAVEPOINT', 'ROLLBACK TO SAVEPOINT', 'PATTERN', 'rollback_savepoint_handler', 90, {}),
-    ('TRANSACTION', 'nested transaction', 'savepoint-based rewrite', 'CONTEXT', 'nested_transaction_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL does not implement SQL Server nested transactions identically.'}),
+    ('TRANSACTION', 'BEGIN TRANSACTION', 'BEGIN', 'CONTEXT', 'transaction_begin_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'BEGIN',
+            'nested_mode': 'flatten_nested_transaction',
+        },
+    }),
+    ('TRANSACTION', 'COMMIT TRANSACTION', 'COMMIT', 'CONTEXT', 'transaction_commit_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'COMMIT',
+            'nested_mode': 'commit_outermost_only',
+        },
+    }),
+    ('TRANSACTION', 'ROLLBACK TRANSACTION', 'ROLLBACK', 'CONTEXT', 'transaction_rollback_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'ROLLBACK',
+            'pre_cursor_subtransaction': True,
+            'subtransaction_sqlstate': 'PTX01',
+        },
+    }),
+    ('TRANSACTION', 'SAVE TRANSACTION', 'BEGIN ... EXCEPTION (lexical subtransaction)', 'CONTEXT', 'savepoint_conversion', 75, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'SAVEPOINT',
+            'supported': True,
+            'strategy': 'subtransaction_exception_block',
+            'sqlstate_prefix': 'PS',
+            'reason_code': 'SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL',
+        },
+    }),
+    ('TRANSACTION', 'ROLLBACK TO SAVEPOINT', 'RAISE SQLSTATE (subtransaction rollback)', 'PATTERN', 'rollback_savepoint_handler', 80, {
+        'handler_options': {
+            'tx_action': 'ROLLBACK_SAVEPOINT',
+            'supported': True,
+            'strategy': 'subtransaction_exception_block',
+            'sqlstate_prefix': 'PS',
+            'reason_code': 'SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL',
+        },
+    }),
+    ('TRANSACTION', 'nested transaction', 'flattened outermost-commit transaction', 'CONTEXT', 'nested_transaction_conversion', 75, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'supported': True,
+            'strategy': 'flatten_nested_transaction',
+        },
+        'semantic_difference': 'Inner BEGIN/COMMIT are flattened into PostgreSQL outer transaction scope without premature commit.',
+    }),
     ('TRANSACTION', 'distributed transaction', 'distributed transaction review', 'PATTERN', 'distributed_transaction_handler', 70, {}),
     ('TRANSACTION', 'implicit transaction mode', 'transaction mode review', 'PATTERN', 'implicit_transaction_handler', 80, {}),
     ('ERROR_HANDLING', 'TRY...CATCH', 'BEGIN...EXCEPTION', 'PATTERN', 'try_catch_handler', 100, {
@@ -1095,6 +1160,7 @@ MAPPINGS = [
     ('TRIGGER', 'TRIGGER_NESTLEVEL()', 'trigger depth strategy', 'PATTERN', 'trigger_nestlevel_handler', 80, {}),
     ('TEMP_TABLE', '#local_temp', 'CREATE TEMP TABLE', 'PATTERN', 'local_temp_handler', 100, {
         'on_commit': 'DROP',
+        'drop_before_create': True,
         'message_lines': [
             'Converted SQL Server local temp table #{name} to a PostgreSQL temp table.',
             'It is dropped at transaction commit.',
@@ -1102,6 +1168,7 @@ MAPPINGS = [
     }),
     ('TEMP_TABLE', '##global_temp', 'CREATE TEMP TABLE', 'PATTERN', 'global_temp_handler', 80, {
         'on_commit': 'DROP',
+        'drop_before_create': True,
         'message_lines': [
             'PostgreSQL does not support SQL Server global temp tables.',
             'Converted ##{name} to session-local temp table {name}.',
@@ -1110,7 +1177,7 @@ MAPPINGS = [
     }),
     ('TEMP_TABLE', '@table_variable', 'CREATE TEMP TABLE', 'PATTERN', 'table_variable_handler', 90, {
         'on_commit': 'DROP',
-        'drop_before_create': False,
+        'drop_before_create': True,
     }),
     ('TEMP_TABLE', 'temp table index', 'temporary index', 'PATTERN', 'temp_index_handler', 90, {}),
     ('TEMP_TABLE', 'temp table scope', 'session/transaction lifecycle', 'PATTERN', 'temp_scope_handler', 90, {}),
@@ -1469,7 +1536,6 @@ MAPPINGS = [
         {'mssql_codes': [2714], 'sqlstate': '42P07', 'condition': 'duplicate_table'},
         {'mssql_codes': [229], 'sqlstate': '42501', 'condition': 'insufficient_privilege'},
         {'mssql_codes': [102], 'sqlstate': '42601', 'condition': 'syntax_error'},
-        {'mssql_codes': [50000], 'sqlstate': 'P0001', 'condition': 'raise_exception'},
     ]}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
     ('FUNCTION_CONVERSION', 'ERROR_MESSAGE()', 'SQLERRM', 'PATTERN', 'error_message_handler', 100, {'handler_options': {}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
     ('FUNCTION_CONVERSION', 'ERROR_STATE()', 'NULL::INTEGER', 'PATTERN', 'unavailable_error_value_handler', 100, {'handler_options': {'target_type': 'INTEGER'}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
