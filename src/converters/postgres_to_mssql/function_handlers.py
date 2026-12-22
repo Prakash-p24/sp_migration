@@ -102,15 +102,6 @@ def _extract_literal_string(node, exp) -> str | None:
     return None
 
 
-def _zero_arg_function(target: str) -> Callable[[_FunctionCall], Any]:
-    def handler(call: _FunctionCall):
-        if call.arguments:
-            raise FunctionHandlerError(f"{call.source_name} does not accept arguments.")
-        return _parse_tsql(target, call.sqlglot)
-
-    return handler
-
-
 def _date_trunc(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) != 2:
@@ -247,15 +238,13 @@ def _make_timestamptz(call: _FunctionCall):
 
 
 def _translate_pg_datetime_format_to_dotnet(
-    pg_format: str, token_map: list[list[str]] | list[tuple[str, str]]
+    pg_format: str, token_mappings: list[dict[str, Any]]
 ) -> str:
-    if any(
-        not isinstance(token, (list, tuple))
-        or len(token) != 2
-        or not all(isinstance(part, str) and part for part in token)
-        for token in token_map
-    ):
-        raise FunctionHandlerError("TO_CHAR token_map entries must be non-empty string pairs.")
+    mappings = [
+        mapping
+        for mapping in token_mappings
+        if mapping["transform_type"].upper() == "FORMAT"
+    ]
     result = []
     index = 0
     while index < len(pg_format):
@@ -266,13 +255,18 @@ def _translate_pg_datetime_format_to_dotnet(
                 index = end + 1
                 continue
         matched = False
-        for pg_tok, dotnet_tok in token_map:
-            if pg_format.startswith(pg_tok, index):
-                result.append(dotnet_tok)
-                index += len(pg_tok)
+        for mapping in mappings:
+            source_token = mapping["source_token"]
+            if pg_format.startswith(source_token, index):
+                result.append(mapping["target_token"])
+                index += len(source_token)
                 matched = True
                 break
         if not matched:
+            if pg_format[index].isalpha():
+                raise FunctionHandlerError(
+                    f"TO_CHAR format token at {pg_format[index:]!r} has no active database mapping."
+                )
             result.append(pg_format[index])
             index += 1
     return "".join(result)
@@ -284,24 +278,67 @@ def _to_char(call: _FunctionCall):
         raise FunctionHandlerError("TO_CHAR requires a value and a format pattern.")
     fmt_str = _extract_literal_string(args[1], exp)
     if fmt_str is None:
-        return exp.Anonymous(this="FORMAT", expressions=[args[0].copy(), args[1].copy()])
-    normalized = " ".join(fmt_str.strip().split())
-    style_map = call.options.get("style_map")
-    token_map = call.options.get("token_map")
-    if (
-        not isinstance(style_map, dict)
-        or not isinstance(token_map, list)
-        or not all(isinstance(key, str) for key in style_map)
-    ):
         raise FunctionHandlerError(
-            "TO_CHAR requires style_map and token_map in database handler metadata."
+            "TO_CHAR requires a literal format pattern to apply database token mappings."
         )
-    style = style_map.get(normalized.upper())
-    if style is not None:
-        return _substitute(
-            _parse_tsql(f"CONVERT(NVARCHAR(30), __val, {style})", sqlglot),
-            {"__val": args[0]},
-            exp,
+    normalized = " ".join(fmt_str.strip().split())
+    raw_mappings = call.options.get("format_token_mappings")
+    if not isinstance(raw_mappings, list):
+        raise FunctionHandlerError(
+            "TO_CHAR requires format_token_mappings in database handler metadata."
+        )
+    token_mappings = []
+    for mapping in raw_mappings:
+        if not isinstance(mapping, dict):
+            raise FunctionHandlerError("TO_CHAR format token mappings must be objects.")
+        source_token = mapping.get("source_token")
+        target_token = mapping.get("target_token")
+        transform_type = mapping.get("transform_type")
+        priority = mapping.get("priority")
+        active = mapping.get("is_active")
+        if (
+            not isinstance(source_token, str)
+            or not source_token
+            or not isinstance(target_token, str)
+            or not target_token
+            or not isinstance(transform_type, str)
+            or transform_type.upper() not in {"DATENAME", "FORMAT"}
+            or not isinstance(priority, int)
+            or not isinstance(active, bool)
+        ):
+            raise FunctionHandlerError("TO_CHAR has an invalid database format token mapping.")
+        if active:
+            token_mappings.append(
+                {
+                    "source_token": source_token,
+                    "target_token": target_token,
+                    "transform_type": transform_type.upper(),
+                    "priority": priority,
+                }
+            )
+    token_mappings.sort(
+        key=lambda mapping: (
+            -mapping["priority"],
+            -len(mapping["source_token"]),
+            mapping["source_token"],
+        )
+    )
+    if not token_mappings:
+        raise FunctionHandlerError("TO_CHAR has no active database format token mappings.")
+
+    datename_mapping = next(
+        (
+            mapping
+            for mapping in token_mappings
+            if mapping["transform_type"] == "DATENAME"
+            and mapping["source_token"] == normalized
+        ),
+        None,
+    )
+    if datename_mapping is not None:
+        return exp.Anonymous(
+            this="DATENAME",
+            expressions=[exp.Var(this=datename_mapping["target_token"]), args[0].copy()],
         )
     # Check simple numeric format like FM999,999.00 or 999.00
     if re.fullmatch(r"(?:FM|L)?[90G,D.]+(?:EEEE|%)?", normalized, re.IGNORECASE):
@@ -320,7 +357,7 @@ def _to_char(call: _FunctionCall):
             exp,
         )
 
-    dotnet_fmt = _translate_pg_datetime_format_to_dotnet(fmt_str, token_map)
+    dotnet_fmt = _translate_pg_datetime_format_to_dotnet(fmt_str, token_mappings)
     return exp.Anonymous(
         this="FORMAT",
         expressions=[args[0].copy(), exp.Literal.string(dotnet_fmt)],
@@ -815,18 +852,7 @@ def _nextval(call: _FunctionCall):
     return _parse_tsql(f"NEXT VALUE FOR {quoted}", sqlglot)
 
 
-def _coalesce(call: _FunctionCall):
-    return call.exp.Coalesce(
-        this=call.arguments[0].copy(),
-        expressions=[a.copy() for a in call.arguments[1:]],
-    ) if call.arguments else call.exp.Null()
-
-
 _HANDLER_REGISTRY: dict[str, Callable[[_FunctionCall], Any] | str] = {
-    "now_handler": _zero_arg_function("GETDATE()"),
-    "clock_timestamp_handler": _zero_arg_function("SYSDATETIME()"),
-    "current_date_handler": _zero_arg_function("CAST(GETDATE() AS DATE)"),
-    "current_time_handler": _zero_arg_function("CAST(GETDATE() AS TIME)"),
     "date_trunc_handler": _date_trunc,
     "date_part_handler": _date_part,
     "extract_handler": _date_part,
@@ -873,11 +899,6 @@ _HANDLER_REGISTRY: dict[str, Callable[[_FunctionCall], Any] | str] = {
     "pg_format_handler": _pg_format,
     "current_setting_handler": _current_setting,
     "nextval_handler": _nextval,
-    "lastval_handler": _zero_arg_function("SCOPE_IDENTITY()"),
-    "version_handler": _zero_arg_function("@@VERSION"),
-    "pg_backend_pid_handler": _zero_arg_function("@@SPID"),
-    "current_database_handler": _zero_arg_function("DB_NAME()"),
-    "current_schema_handler": _zero_arg_function("SCHEMA_NAME()"),
 }
 
 REGISTERED_HANDLERS = frozenset(_HANDLER_REGISTRY)

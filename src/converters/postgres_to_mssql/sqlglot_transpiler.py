@@ -18,6 +18,9 @@ from src.converters.postgres_to_mssql.json_handler import (
 from src.converters.postgres_to_mssql.query_handlers import (
     QueryHandlerError,
     apply_postgres_query_handlers,
+    rewrite_configured_constructor_components,
+    rewrite_redundant_same_type_casts,
+    simplify_tsql_redundant_casts,
 )
 
 
@@ -28,11 +31,56 @@ class SQLFragmentTranslationError(ValueError):
 _IDENTIFIER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 
+def _configured_function_result_types(
+    handler_options: dict[str, dict[str, Any]] | None,
+) -> dict[str, str]:
+    """Read target function return types declared in database handler options."""
+    result: dict[str, str] = {}
+
+    def visit(value):
+        if isinstance(value, dict):
+            function_types = value.get("result_functions")
+            if isinstance(function_types, dict):
+                result.update(
+                    {
+                        str(function_name).strip().upper().removesuffix("()"): str(result_type)
+                        for function_name, result_type in function_types.items()
+                        if function_name and result_type
+                    }
+                )
+            function_name = value.get("result_function")
+            result_type = value.get("result_type")
+            if isinstance(function_name, str) and isinstance(result_type, str):
+                result[function_name.strip().upper().removesuffix("()")] = result_type
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(handler_options or {})
+    return result
+
+
+def _configured_variable_types(
+    variable_types: dict[str, str] | None,
+    variable_names: dict[str, str] | None,
+) -> dict[str, str]:
+    result = dict(variable_types or {})
+    normalized = {str(name).casefold(): data_type for name, data_type in result.items()}
+    for source_name, target_name in (variable_names or {}).items():
+        data_type = normalized.get(str(source_name).casefold())
+        if data_type:
+            result[str(target_name)] = data_type
+    return result
+
+
 def transpile_postgres_statement_to_tsql(
     sql: str,
     statement_kind: str | None = None,
     *,
     variable_names: dict[str, str] | None = None,
+    variable_types: dict[str, str] | None = None,
     function_handlers: dict[str, str] | None = None,
     datatype_converter: PostgreSQLDataTypeConverter | None = None,
     datatype_mappings: dict[str, str] | None = None,
@@ -54,6 +102,8 @@ def transpile_postgres_statement_to_tsql(
     cleaned = sql.strip().rstrip(";").strip()
     if not cleaned:
         return ""
+    cleaned = _normalize_bytea_hex_casts(cleaned)
+    cleaned = _normalize_bytea_decode_calls(cleaned)
 
     handlers = {
         name.strip().upper().removesuffix("()"): value
@@ -98,7 +148,12 @@ def transpile_postgres_statement_to_tsql(
             converter,
             temp_table_names=temp_table_names,
             function_handler_options=function_handler_options,
+            function_aliases=function_aliases,
         )
+        expression = _apply_current_timestamp_mapping(
+            expression, direct_mappings, exp
+        )
+        expression = _normalize_postgres_fetch_with_ties(expression, exp)
 
         matched_handlers: set[str] = set()
         expression = expression.transform(
@@ -112,14 +167,28 @@ def transpile_postgres_statement_to_tsql(
                 converter,
             )
         )
+        expression = rewrite_configured_constructor_components(
+            expression, sqlglot, function_handler_options
+        )
         expression = _apply_direct_function_mappings(
             expression, function_aliases, direct_mappings, sqlglot
         )
-        rendered = expression.sql(dialect="tsql", unsupported_level=ErrorLevel.RAISE)
+        expression = rewrite_redundant_same_type_casts(
+            expression,
+            sqlglot,
+            function_result_types=_configured_function_result_types(
+                function_handler_options
+            ),
+            variable_types=_configured_variable_types(variable_types, variable_names),
+        )
+        rendered = expression.sql(
+            dialect="tsql", pretty=True, unsupported_level=ErrorLevel.RAISE
+        )
         rendered = _restore_direct_function_mappings(
             rendered, function_aliases, direct_mappings
         )
         rendered = _postprocess_tsql_statement(rendered)
+        rendered = _restore_current_timestamp_mapping(rendered, direct_mappings)
         # Let SQLGlot parse PostgreSQL operators in their native form first.
         # Apply database-configured target spellings only to its T-SQL output.
         if operator_mappings:
@@ -140,6 +209,7 @@ def transpile_postgres_expression_to_tsql(
     expression_sql: str,
     *,
     variable_names: dict[str, str] | None = None,
+    variable_types: dict[str, str] | None = None,
     function_handlers: dict[str, str] | None = None,
     datatype_converter: PostgreSQLDataTypeConverter | None = None,
     datatype_mappings: dict[str, str] | None = None,
@@ -152,6 +222,8 @@ def transpile_postgres_expression_to_tsql(
     source = str(expression_sql or "").strip()
     if not source:
         return source
+    source = _normalize_bytea_hex_casts(source)
+    source = _normalize_bytea_decode_calls(source)
     try:
         import sqlglot
         from sqlglot import exp
@@ -196,6 +268,7 @@ def transpile_postgres_expression_to_tsql(
             sqlglot,
             converter,
             function_handler_options=function_handler_options,
+            function_aliases=function_aliases,
         )
         matched_handlers: set[str] = set()
         expr = expr.transform(
@@ -209,8 +282,19 @@ def transpile_postgres_expression_to_tsql(
                 converter,
             )
         )
+        expr = rewrite_configured_constructor_components(
+            expr, sqlglot, function_handler_options
+        )
         expr = _apply_direct_function_mappings(
             expr, function_aliases, direct_mappings, sqlglot
+        )
+        expr = rewrite_redundant_same_type_casts(
+            expr,
+            sqlglot,
+            function_result_types=_configured_function_result_types(
+                function_handler_options
+            ),
+            variable_types=_configured_variable_types(variable_types, variable_names),
         )
         if boolean_value_context and _is_predicate_expression(expr, exp):
             expr = exp.Case(
@@ -268,7 +352,84 @@ def _postprocess_tsql_statement(rendered: str) -> str:
         rendered,
         flags=re.IGNORECASE,
     )
-    return rendered
+    return simplify_tsql_redundant_casts(rendered)
+
+
+def _normalize_bytea_hex_casts(sql: str) -> str:
+    """Normalize X'hex' literals cast to BYTEA into PostgreSQL bytea input syntax."""
+    pattern = re.compile(
+        r"(?is)\bCAST\s*\(\s*[xX]\s*'([0-9a-fA-F]*)'\s+AS\s+BYTEA\s*\)"
+    )
+
+    def replace(match: re.Match[str]) -> str:
+        return "CAST('\\x" + match.group(1) + "' AS BYTEA)"
+
+    return pattern.sub(replace, sql)
+
+
+def _normalize_bytea_decode_calls(sql: str) -> str:
+    """Convert PostgreSQL decode(hex_text, 'hex') calls to T-SQL binary literals."""
+    pattern = re.compile(
+        r"(?is)\bDECODE\s*\(\s*'((?:[0-9a-fA-F]{2})*)'\s*,\s*'hex'\s*\)"
+    )
+    return pattern.sub(lambda match: "0x" + match.group(1), sql)
+
+
+def _normalize_postgres_fetch_with_ties(expression, exp):
+    """Render PostgreSQL FETCH ... WITH TIES as SQL Server TOP ... WITH TIES."""
+    for fetch in list(expression.find_all(exp.Fetch)):
+        options = fetch.args.get("limit_options")
+        if not options or not options.args.get("with_ties"):
+            continue
+        query = fetch.parent
+        if query is None or not isinstance(query, exp.Query):
+            raise SQLFragmentTranslationError(
+                "FETCH WITH TIES could not be attached to its query expression."
+            )
+        if not query.args.get("order"):
+            raise SQLFragmentTranslationError(
+                "FETCH WITH TIES requires ORDER BY to preserve tied rows."
+            )
+        count = fetch.args.get("count")
+        if count is None:
+            raise SQLFragmentTranslationError("FETCH WITH TIES requires a row count.")
+        # SQLGlot's T-SQL generator renders a Limit with ties as TOP WITH TIES.
+        # `rows=False` prevents the PostgreSQL FETCH keyword ROWS from leaking
+        # into the SQL Server TOP clause.
+        query.set(
+            "limit",
+            exp.Limit(
+                expression=count.copy(),
+                limit_options=exp.LimitOptions(with_ties=True),
+            ),
+        )
+        query.set("offset", None)
+    return expression
+
+
+def _apply_current_timestamp_mapping(expression, mappings, exp):
+    """Apply the database mapping to CURRENT_TIMESTAMP AST nodes."""
+    if not mappings.get("CURRENT_TIMESTAMP"):
+        return expression
+    # SQLGlot's T-SQL generator rewrites its CurrentTimestamp node to GETDATE()
+    # regardless of the parsed target. Use a temporary function token and
+    # restore the database-configured expression after rendering.
+    replacement = exp.Anonymous(this="__codex_current_timestamp_mapping")
+    return expression.transform(
+        lambda node: replacement.copy() if isinstance(node, exp.CurrentTimestamp) else node
+    )
+
+
+def _restore_current_timestamp_mapping(rendered: str, mappings: dict[str, str]) -> str:
+    target = mappings.get("CURRENT_TIMESTAMP")
+    if not target:
+        return rendered
+    return re.sub(
+        r"\b__codex_current_timestamp_mapping\s*\(\s*\)",
+        lambda _: target,
+        rendered,
+        flags=re.IGNORECASE,
+    )
 
 
 def _apply_handler_node(

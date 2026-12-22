@@ -330,6 +330,12 @@ def transpile_tsql_statement_to_postgres(
             for expression in expressions
         ]
         expressions = [
+            _apply_current_timestamp_mapping(
+                expression, direct_function_mappings, sqlglot, sqlglot.exp
+            )
+            for expression in expressions
+        ]
+        expressions = [
             _restore_string_split_value_column(expression, sqlglot.exp)
             for expression in expressions
         ]
@@ -358,9 +364,18 @@ def transpile_tsql_statement_to_postgres(
             "Expected exactly one embedded SQL statement."
         )
     postgres_sql = statements[0].strip().rstrip(";").rstrip()
+    postgres_sql = _rewrite_bytea_hex_literals(postgres_sql)
     if statement_kind and statement_kind.lower() in {"insert", "update", "delete"}:
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
+
+
+def _rewrite_bytea_hex_literals(sql: str) -> str:
+    """Render SQL Server hex literals cast to BYTEA as PostgreSQL decode calls."""
+    pattern = re.compile(
+        r"(?is)\bCAST\s*\(\s*[xX]'([0-9a-fA-F]*)'\s+AS\s+BYTEA\s*\)"
+    )
+    return pattern.sub(lambda match: f"decode('{match.group(1)}', 'hex')", sql)
 
 
 def _rewrite_simple_delete_top(sql: str) -> str:
@@ -786,6 +801,31 @@ def _normalize_tsql_top_with_ties(expression, exp):
             ),
         )
     return expression
+
+
+def _apply_current_timestamp_mapping(expression, mappings, sqlglot, exp):
+    """Apply the seeded mapping to SQLGlot's special CURRENT_TIMESTAMP node."""
+    target = mappings.get("CURRENT_TIMESTAMP")
+    if not target:
+        return expression
+    try:
+        parsed = sqlglot.parse_one(f"SELECT {target}", read="postgres")
+    except Exception as exc:
+        raise SQLFragmentTranslationError(
+            f"Configured CURRENT_TIMESTAMP mapping {target!r} is not valid PostgreSQL: {exc}"
+        ) from exc
+    if not isinstance(parsed, exp.Select) or len(parsed.expressions) != 1:
+        raise SQLFragmentTranslationError(
+            "Configured CURRENT_TIMESTAMP mapping must be one PostgreSQL expression."
+        )
+    replacement = parsed.expressions[0]
+    if isinstance(replacement, exp.Alias):
+        replacement = replacement.this
+    return expression.transform(
+        lambda node: replacement.copy()
+        if isinstance(node, exp.CurrentTimestamp)
+        else node
+    )
 
 
 def _mark_recursive_ctes(expression, exp):

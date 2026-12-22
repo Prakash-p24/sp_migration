@@ -277,11 +277,9 @@ def _normalize_data_types(
         base_match = re.match(r"^([A-Z_][A-Z0-9_ ]*)\s*\(", normalized)
         if base_match:
             lookup_types.add(" ".join(base_match.group(1).split()))
-        # PostgreSQL spells the unqualified timestamp type with an optional
-        # time-zone clause; seed mappings may use the shorter canonical key.
         if normalized == "TIMESTAMP WITHOUT TIME ZONE":
             lookup_types.add("TIMESTAMP")
-        if normalized == "TIMESTAMP WITH TIME ZONE":
+        if re.fullmatch(r"TIMESTAMP\s*\(\d+\)\s+WITH\s+TIME\s+ZONE", normalized):
             lookup_types.add("TIMESTAMP WITH TIME ZONE")
     return lookup_types
 
@@ -703,7 +701,11 @@ def load_procedure_mappings(
         function_handlers,
         handler_required,
         function_handler_options,
-    ) = _build_function_rules(rows, function_values, direction=direction)
+    ) = _build_function_rules(
+        rows,
+        function_values | source_constructs,
+        direction=direction,
+    )
     syntax_mappings, syntax_metadata = _build_syntax_rules(rows, syntax_values)
     return ProcedureMappings(
         data_types=data_types,

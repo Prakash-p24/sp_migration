@@ -101,7 +101,18 @@ class MSSQLGenerator(BaseGenerator):
             raise MSSQLGenerationError(
                 f"Parameter mode {mode!r} for {parameter.name!r} is not supported."
             )
-        default = f" = {parameter.default_value}" if parameter.default_value else ""
+        default_value = parameter.default_value
+        if default_value:
+            # SQL Server procedure parameter defaults must be constants or NULL;
+            # typed NULL casts produced by cross-dialect default mapping are not
+            # valid parameter defaults. The declared parameter type supplies the type.
+            if re.fullmatch(
+                rf"\s*CAST\s*\(\s*NULL\s+AS\s+{re.escape(data_type)}\s*\)\s*",
+                str(default_value),
+                flags=re.IGNORECASE,
+            ):
+                default_value = "NULL"
+        default = f" = {default_value}" if default_value else ""
         output = " OUTPUT" if mode in {"OUT", "INOUT"} else ""
         return f"{name} {data_type}{default}{output}"
 

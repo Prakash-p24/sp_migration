@@ -13,6 +13,14 @@ def normalize_postgres_type_name(data_type: str) -> str:
     if text.lower().startswith("pg_catalog."):
         text = text[len("pg_catalog."):].strip()
     upper = text.upper()
+    # Move PostgreSQL's timestamp precision after the canonical type name so
+    # the seeded base mapping can be found and the precision can be retained.
+    zoned_timestamp = re.fullmatch(
+        r"TIMESTAMP\s*(?:\((\d+)\))?\s+WITH\s+TIME\s+ZONE", upper
+    )
+    if zoned_timestamp:
+        precision = zoned_timestamp.group(1)
+        return f"TIMESTAMP WITH TIME ZONE({precision})" if precision else "TIMESTAMP WITH TIME ZONE"
     match = re.fullmatch(r"([A-Z_][A-Z0-9_ ]*?)\s*(?:\((.*)\))?", upper)
     if not match:
         return upper

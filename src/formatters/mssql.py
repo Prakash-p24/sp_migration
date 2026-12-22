@@ -2,6 +2,7 @@
 
 import re
 
+from src.converters.postgres_to_mssql.query_handlers import simplify_tsql_redundant_casts
 from src.formatters.base import BaseOutputFormatter, OutputFormattingError
 
 
@@ -85,6 +86,8 @@ class MSSQLFormatter(BaseOutputFormatter):
         indent = indent_match.group(0) if indent_match else ""
         statement = statement[len(indent):]
         protected, restores = self._protect_function_names(statement, sqlglot)
+        protected, keyword_restores = self._protect_time_expressions(protected)
+        restores.extend(keyword_restores)
 
         original = sqlglot.parse_one(protected, read="tsql")
         if not self._is_supported_statement(original, exp):
@@ -118,8 +121,125 @@ class MSSQLFormatter(BaseOutputFormatter):
                     "Could not restore a function name after formatting T-SQL."
                 )
 
+        if isinstance(original, exp.Update):
+            formatted = self._format_update_assignments(formatted)
+        formatted = self._format_case_expressions(formatted)
+
+        # SQLGlot can add redundant DATETIME2 casts while formatting DATEDIFF.
+        formatted = simplify_tsql_redundant_casts(formatted)
+
         formatted = formatted.replace("\n", "\n" + indent)
         return indent + formatted + (";" if semicolon else "")
+
+    @staticmethod
+    def _format_update_assignments(statement: str) -> str:
+        """Put UPDATE SET assignments on separate lines without splitting nested expressions."""
+        from sqlglot.dialects import Dialect
+        from sqlglot.tokens import TokenType
+
+        tokens = Dialect.get_or_raise("tsql").tokenizer().tokenize(statement)
+        update_index = next(
+            (i for i, token in enumerate(tokens) if token.token_type == TokenType.UPDATE),
+            None,
+        )
+        if update_index is None:
+            return statement
+        set_index = next(
+            (
+                i
+                for i in range(update_index + 1, len(tokens))
+                if tokens[i].token_type == TokenType.SET
+            ),
+            None,
+        )
+        if set_index is None:
+            return statement
+
+        set_token = tokens[set_index]
+        set_end = set_token.end + 1
+        depth = 0
+        separators = []
+        clause_end = len(statement)
+        clause_starts = {"WHERE", "FROM", "OUTPUT", "OPTION", "ORDER_BY"}
+        for token in tokens[set_index + 1:]:
+            if depth == 0 and token.token_type.name in clause_starts:
+                clause_end = token.start
+                break
+            if token.token_type == TokenType.L_PAREN:
+                depth += 1
+            elif token.token_type == TokenType.R_PAREN:
+                depth = max(0, depth - 1)
+            elif depth == 0 and token.token_type == TokenType.COMMA:
+                separators.append(token.start)
+
+        assignments_text = statement[set_end:clause_end].strip()
+        if not assignments_text:
+            return statement
+        boundaries = [set_end, *[position + 1 for position in separators], clause_end]
+        assignments = [
+            statement[start:end].strip().rstrip(",").strip()
+            for start, end in zip(boundaries, boundaries[1:])
+        ]
+        assignments = [assignment for assignment in assignments if assignment]
+        if not assignments:
+            return statement
+
+        prefix = statement[:set_token.start].rstrip()
+        suffix = statement[clause_end:].lstrip()
+        result = prefix + "\nSET\n    " + ",\n    ".join(assignments)
+        if suffix:
+            result += "\n" + suffix
+        return result
+
+    @staticmethod
+    def _format_case_expressions(statement: str) -> str:
+        """Place CASE branches on separate lines while preserving expression text."""
+        from sqlglot.dialects import Dialect
+
+        tokens = Dialect.get_or_raise("tsql").tokenizer().tokenize(statement)
+        stack: list[tuple[int, str]] = []
+        insertions: list[tuple[int, str]] = []
+        for token in tokens:
+            kind = token.token_type.name
+            if kind == "CASE":
+                line_start = statement.rfind("\n", 0, token.start) + 1
+                prefix = statement[line_start:token.start]
+                base_indent = re.match(r"[ \t]*", prefix).group(0)
+                stack.append((token.start, base_indent))
+            elif kind in {"WHEN", "ELSE", "END"} and stack:
+                _, base_indent = stack[-1]
+                indent = base_indent if kind == "END" else base_indent + "    "
+                insertions.append((token.start, "\n" + indent))
+                if kind == "END":
+                    stack.pop()
+
+        for position, text in reversed(insertions):
+            line_start = statement.rfind("\n", 0, position) + 1
+            if statement[line_start:position].strip():
+                statement = statement[:position].rstrip() + text + statement[position:]
+            else:
+                statement = statement[:line_start] + text[1:] + statement[position:]
+        return statement
+
+    @staticmethod
+    def _protect_time_expressions(statement: str) -> tuple[str, list[tuple[str, str]]]:
+        """Keep SQLGlot from changing SQL Server's current-time expressions."""
+        marker_prefix = "__sp_migration_mssql_time_expression_"
+        while marker_prefix.casefold() in statement.casefold():
+            marker_prefix = "_" + marker_prefix
+        restores: list[tuple[str, str]] = []
+
+        def replace(_match: re.Match[str]) -> str:
+            marker = f"{marker_prefix}{len(restores)}"
+            restores.append((marker, "CURRENT_TIMESTAMP"))
+            return marker
+
+        return re.sub(
+            r"\bCURRENT_TIMESTAMP\b|\bSYSDATETIME\s*\(\s*\)",
+            replace,
+            statement,
+            flags=re.IGNORECASE,
+        ), restores
 
     def _format_cursor_declaration(self, source: str, query_start: int, sqlglot, exp) -> str:
         indent_match = re.match(r"[ \t]*", source)
@@ -255,7 +375,12 @@ class MSSQLFormatter(BaseOutputFormatter):
             # SQLGlot already knows how to parse its registered built-in
             # functions and SQL syntax. Only shield calls it would treat as
             # generic functions, such as user-defined routine names.
-            if token.text.upper() in builtin_functions:
+            # EOMONTH is also shielded because SQLGlot's T-SQL round-trip can
+            # add a DATE cast to its argument even when the converter removed it.
+            if (
+                token.text.upper() in builtin_functions
+                and token.text.upper() not in {"SYSDATETIME", "DATENAME", "EOMONTH"}
+            ):
                 continue
             # A qualified function's final identifier is still a callable name.
             if index and tokens[index - 1].token_type == TokenType.PARAMETER:

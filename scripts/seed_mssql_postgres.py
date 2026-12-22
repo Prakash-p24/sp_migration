@@ -11,7 +11,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from dotenv import load_dotenv
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -392,7 +392,12 @@ MAPPINGS = [
     ('DATA_TYPE', 'VARBINARY', 'BYTEA', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'IMAGE', 'BYTEA', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SQL_VARIANT', 'TEXT', 'EXACT', 'sql_variant_handler', 80, {'note': 'Fallback conversion; verify data type semantics'}),
-    ('FUNCTION', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {}),
+    ('FUNCTION', 'GETDATE()', 'clock_timestamp()', 'EXACT', None, 100, {
+        'semantic_difference': 'CLOCK_TIMESTAMP returns the wall clock time at each call, matching SQL Server GETDATE() behavior more closely than PostgreSQL CURRENT_TIMESTAMP.',
+    }),
+    ('FUNCTION', 'CURRENT_TIMESTAMP', 'clock_timestamp()', 'EXACT', None, 100, {
+        'semantic_difference': 'SQL Server evaluates CURRENT_TIMESTAMP from the system clock; CLOCK_TIMESTAMP is the closer PostgreSQL wall-clock equivalent.',
+    }),
     ('FUNCTION', 'LOWER()', 'LOWER()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
@@ -401,7 +406,7 @@ MAPPINGS = [
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
     ('FUNCTION', 'NEWID()', 'gen_random_uuid()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'SUSER_NAME()', 'CURRENT_USER', 'EXACT', None, 100, {}),
-    ('FUNCTION', 'SYSDATETIME()', 'clock_timestamp()::timestamp', 'EXACT', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'SYSDATETIME()', 'clock_timestamp()', 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'SYSUTCDATETIME()', "timezone('UTC', clock_timestamp())", 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'ISJSON()', 'JSON validity check', 'PATTERN', 'isjson_handler', 90, {
         'handler_options': {
@@ -1392,9 +1397,8 @@ MAPPINGS = [
     ('OPERATOR', 'IS NOT NULL', 'IS NOT NULL', 'EXACT', None, 100, {}),
     ('OPERATOR', "LIKE '[A-Z]%'", "value ~ '^[A-Z].*$'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server bracket ranges must be translated to PostgreSQL regular expressions; verify collation semantics.'}),
     ('OPERATOR', "LIKE '%[^0-9]%'", "value ~ '.*[^0-9].*'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server negated bracket classes must be translated to PostgreSQL regular expressions.'}),
-    ('DATE_TIME', 'SYSDATETIME()', 'CURRENT_TIMESTAMP', 'CONTEXT', 'sysdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Review precision and local-time semantics.'}),
+    ('DATE_TIME', 'SYSDATETIME()', 'clock_timestamp()', 'CONTEXT', 'sysdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'CLOCK_TIMESTAMP is the closest PostgreSQL wall-clock equivalent.'}),
     ('DATE_TIME', 'SYSUTCDATETIME()', "CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", 'CONTEXT', 'sysutcdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Use appropriate timestamptz semantics; expression type and session timezone matter.'}),
-    ('DATE_TIME', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', 'getdate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATEADD', 'date/time arithmetic', 'CONTEXT', 'dateadd_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Rewrite datepart/value/date arguments; PostgreSQL intervals and dynamic dateparts need structural handling.'}),
     ('DATE_TIME', 'DATEDIFF', 'date/time subtraction or date_part', 'CONTEXT', 'datediff_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server counts datepart boundaries; naive timestamp subtraction may not match.'}),
     ('DATE_TIME', 'DATEPART', 'EXTRACT', 'CONTEXT', 'datepart_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1588,10 +1592,6 @@ MAPPINGS = [
 # stored beside the MSSQL->PostgreSQL mappings but isolated in FUNCTION_REVERSE,
 # so they are consulted only by reverse lookup and cannot alter the forward path.
 _POSTGRES_MSSQL_FUNCTION_HANDLERS = [
-    ('NOW', 'now_handler'),
-    ('TRANSACTION_TIMESTAMP', 'now_handler'),
-    ('STATEMENT_TIMESTAMP', 'now_handler'),
-    ('CLOCK_TIMESTAMP', 'clock_timestamp_handler'),
     ('DATE_TRUNC', 'date_trunc_handler'),
     ('DATE_PART', 'date_part_handler'),
     ('MAKE_DATE', 'make_date_handler'),
@@ -1644,17 +1644,71 @@ _POSTGRES_MSSQL_FUNCTION_HANDLERS = [
     ('FORMAT', 'pg_format_handler'),
     ('CURRENT_SETTING', 'current_setting_handler'),
     ('NEXTVAL', 'nextval_handler'),
-    ('LASTVAL', 'lastval_handler'),
-    ('VERSION', 'version_handler'),
-    ('PG_BACKEND_PID', 'pg_backend_pid_handler'),
-    ('CURRENT_DATABASE', 'current_database_handler'),
-    ('CURRENT_SCHEMA', 'current_schema_handler'),
 ]
+
+# CURRENT_TIMESTAMP is a special SQLGlot AST node, so reverse conversion uses
+# a direct database target instead of a callable function handler.
+MAPPINGS.append(
+    ('FUNCTION_REVERSE', 'CURRENT_TIMESTAMP', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {'direct_target': True})
+)
+MAPPINGS.append(
+    ('FUNCTION_REVERSE', 'SYSDATETIME()', 'CLOCK_TIMESTAMP', 'EXACT', None, 90, {'direct_target': True})
+)
 _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
     'PG_INPUT_IS_VALID': {
         'type_argument_indexes': [1],
     },
     'DATE_PART': {
+        'result_functions': {'DATEPART': 'INT', 'EXTRACT': 'INT', 'DATEDIFF': 'INT'},
+        'constructor_component_rewrites': [
+            {
+                'constructor': 'DATEFROMPARTS',
+                'component_positions': {'0': 'YEAR', '1': 'MONTH'},
+                'function_map': {'YEAR': 'YEAR', 'MONTH': 'MONTH'},
+            },
+        ],
+        'expression_patterns': [
+            {
+                'postgres_pattern': 'EXTRACT(YEAR FROM __end) - EXTRACT(YEAR FROM __start)',
+                'mssql_template': 'DATEDIFF(YEAR, __start, __end)',
+            },
+            {
+                'postgres_pattern': '(EXTRACT(YEAR FROM __end) * 4 + EXTRACT(QUARTER FROM __end)) - (EXTRACT(YEAR FROM __start) * 4 + EXTRACT(QUARTER FROM __start))',
+                'mssql_template': 'DATEDIFF(QUARTER, __start, __end)',
+            },
+            {
+                'postgres_pattern': '(EXTRACT(YEAR FROM __end) * 12 + EXTRACT(MONTH FROM __end)) - (EXTRACT(YEAR FROM __start) * 12 + EXTRACT(MONTH FROM __start))',
+                'mssql_template': 'DATEDIFF(MONTH, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'CAST(__end AS DATE) - CAST(__start AS DATE)',
+                'mssql_template': 'DATEDIFF(DAY, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR((CAST(__end AS DATE) - DATE \'1900-01-07\')::numeric / 7) - FLOOR((CAST(__start AS DATE) - DATE \'1900-01-07\')::numeric / 7)',
+                'mssql_template': 'DATEDIFF(WEEK, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'hour\', __end) - DATE_TRUNC(\'hour\', __start))) / 3600)',
+                'mssql_template': 'DATEDIFF(HOUR, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'minute\', __end) - DATE_TRUNC(\'minute\', __start))) / 60)',
+                'mssql_template': 'DATEDIFF(MINUTE, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'second\', __end) - DATE_TRUNC(\'second\', __start))) / 1)',
+                'mssql_template': 'DATEDIFF(SECOND, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'millisecond\', __end) - DATE_TRUNC(\'millisecond\', __start))) / 0.001)',
+                'mssql_template': 'DATEDIFF(MILLISECOND, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'microsecond\', __end) - DATE_TRUNC(\'microsecond\', __start))) / 0.000001)',
+                'mssql_template': 'DATEDIFF(MICROSECOND, __start, __end)',
+            },
+        ],
         'unit_map': {
             'year': 'YEAR', 'years': 'YEAR', 'yr': 'YEAR', 'y': 'YEAR',
             'quarter': 'QUARTER', 'quarters': 'QUARTER', 'qtr': 'QUARTER',
@@ -1688,6 +1742,15 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
                 'subtraction': "DATEDIFF_BIG(SECOND, __start, __end)",
             },
         },
+        'month_end_rewrite': {
+            'is_active': True,
+            'truncate_function': 'DATE_TRUNC',
+            'truncate_unit': 'month',
+            'interval_adjustments': {'MONTH': 1, 'DAY': -1},
+            'target_function': 'EOMONTH',
+            'result_function': 'EOMONTH',
+            'result_type': 'DATE',
+        },
     },
     'DATE_TRUNC': {
         'unit_map': {
@@ -1701,29 +1764,36 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
         },
     },
     'TO_CHAR': {
-        'style_map': {
-            'YYYY-MM-DD HH24:MI:SS': 120,
-            'YYYY-MM-DD HH24:MI:SS.MS': 121,
-            'YYYY-MM-DD': 23,
-            'YYYY/MM/DD': 111,
-            'YYYYMMDD': 112,
-            'MM/DD/YYYY': 101,
-            'MM-DD-YYYY': 110,
-            'DD/MM/YYYY': 103,
-            'DD.MM.YYYY': 104,
-            'DD-MM-YYYY': 105,
-            'HH24:MI:SS': 108,
-            'HH24:MI:SS:MS': 114,
-        },
-        'token_map': [
-            ['FMMonth', 'MMMM'], ['TMMonth', 'MMMM'], ['Month', 'MMMM'], ['MONTH', 'MMMM'],
-            ['Mon', 'MMM'], ['MON', 'MMM'], ['FMDay', 'dddd'], ['TMDay', 'dddd'],
-            ['Day', 'dddd'], ['DAY', 'dddd'], ['Dy', 'ddd'], ['DY', 'ddd'],
-            ['YYYY', 'yyyy'], ['YY', 'yy'], ['FMMM', 'M'], ['MM', 'MM'],
-            ['FMDD', 'd'], ['DD', 'dd'], ['HH24', 'HH'], ['FMHH24', 'H'],
-            ['HH12', 'hh'], ['FMHH12', 'h'], ['HH', 'hh'], ['FMMI', 'm'],
-            ['MI', 'mm'], ['FMSS', 's'], ['SS', 'ss'], ['US', 'ffffff'],
-            ['MS', 'fff'], ['AM', 'tt'], ['PM', 'tt'], ['TZH:TZM', 'zzz'], ['TZH', 'zz'],
+        'format_token_mappings': [
+            {
+                'source_token': source_token,
+                'target_token': target_token,
+                'transform_type': 'FORMAT',
+                'priority': 100,
+                'is_active': True,
+            }
+            for source_token, target_token in [
+                ('FMMonth', 'MMMM'), ('TMMonth', 'MMMM'), ('Month', 'MMMM'), ('MONTH', 'MMMM'),
+                ('Mon', 'MMM'), ('MON', 'MMM'), ('FMDay', 'dddd'), ('TMDay', 'dddd'),
+                ('Day', 'dddd'), ('DAY', 'dddd'), ('Dy', 'ddd'), ('DY', 'ddd'),
+                ('YYYY', 'yyyy'), ('YY', 'yy'), ('FMMM', 'M'), ('MM', 'MM'),
+                ('FMDD', 'd'), ('DD', 'dd'), ('HH24', 'HH'), ('FMHH24', 'H'),
+                ('HH12', 'hh'), ('FMHH12', 'h'), ('HH', 'hh'), ('FMMI', 'm'),
+                ('MI', 'mm'), ('FMSS', 's'), ('SS', 'ss'), ('US', 'ffffff'),
+                ('MS', 'fff'), ('AM', 'tt'), ('PM', 'tt'), ('TZH:TZM', 'zzz'), ('TZH', 'zz'),
+            ]
+        ] + [
+            {
+                'source_token': source_token,
+                'target_token': target_token,
+                'transform_type': 'DATENAME',
+                'priority': 110,
+                'is_active': True,
+            }
+            for source_token, target_token in [
+                ('Month', 'MONTH'), ('FMMonth', 'MONTH'),
+                ('Day', 'WEEKDAY'), ('FMDay', 'WEEKDAY'),
+            ]
         ],
     },
     'TO_DATE': {
@@ -1774,6 +1844,32 @@ MAPPINGS.extend(
         ),
     )
     for function_name, handler_name in _POSTGRES_MSSQL_FUNCTION_HANDLERS
+)
+MAPPINGS.extend(
+    (
+        'FUNCTION_REVERSE',
+        target_sql,
+        f'{function_name}()',
+        'EXACT',
+        None,
+        100,
+        {'direct_target': True},
+    )
+    for function_name, target_sql in {
+        # FUNCTION_REVERSE rows are unique by source_value in the database.
+        # Parenthesized forms preserve the result while keeping these aliases
+        # distinct from each other and from the CURRENT_TIMESTAMP row above.
+        'NOW': '(CURRENT_TIMESTAMP)',
+        'TRANSACTION_TIMESTAMP': '((CURRENT_TIMESTAMP))',
+        'STATEMENT_TIMESTAMP': 'GETDATE()',
+        'CURRENT_DATE': 'CAST(GETDATE() AS DATE)',
+        'CURRENT_TIME': 'CAST(GETDATE() AS TIME)',
+        'LASTVAL': 'SCOPE_IDENTITY()',
+        'VERSION': '@@VERSION',
+        'PG_BACKEND_PID': '@@SPID',
+        'CURRENT_DATABASE': 'DB_NAME()',
+        'CURRENT_SCHEMA': 'SCHEMA_NAME()',
+    }.items()
 )
 
 
@@ -1987,35 +2083,58 @@ def seed_mappings(
     result = session.execute(stmt)
     affected_rows = result.all()
 
-    # Older seed revisions also stored PIVOT/UNPIVOT as advisory SPECIAL rules.
-    # The active SYNTAX rules now dispatch real AST handlers, so deactivate
-    # those redundant entries for databases that were seeded before this cleanup.
+    # Remove obsolete legacy rows that are no longer part of the seed.
     special_category_id = category_map.get("SPECIAL")
     if special_category_id is not None:
         session.execute(
-            update(ConversionMapping)
+            delete(ConversionMapping)
             .where(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == special_category_id,
                 ConversionMapping.source_value.in_(("PIVOT", "UNPIVOT")),
             )
-            .values(is_active=False, updated_at=func.now())
         )
-    # OPENJSON is handled as a structured JSON table source, not as a scalar
-    # FUNCTION handler. Deactivate that legacy row along with the obsolete IIF
-    # handler so stale metadata cannot dispatch the wrong conversion path.
+    # OPENJSON is a structured JSON table source, and IIF uses its active
+    # syntax rule; neither needs a legacy scalar FUNCTION mapping.
     function_category_id = category_map.get("FUNCTION")
     if function_category_id is not None:
         session.execute(
-            update(ConversionMapping)
+            delete(ConversionMapping)
             .where(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == function_category_id,
                 func.upper(ConversionMapping.source_value).in_(("IIF()", "OPENJSON()")),
             )
-            .values(is_active=False, updated_at=func.now())
+        )
+    # These functions are now represented by direct reverse mappings. Remove
+    # legacy handler placeholders that can surface as MSSQL_HANDLER_* output.
+    function_reverse_category_id = category_map.get("FUNCTION_REVERSE")
+    if function_reverse_category_id is not None:
+        session.execute(
+            delete(ConversionMapping)
+            .where(
+                ConversionMapping.source_dialect_id == source_dialect_id,
+                ConversionMapping.target_dialect_id == target_dialect_id,
+                ConversionMapping.category_id == function_reverse_category_id,
+                ConversionMapping.source_value.in_(
+                    (
+                        "MSSQL_HANDLER_CLOCK_TIMESTAMP()",
+                        "MSSQL_HANDLER_CURRENT_TIMESTAMP()",
+                        "MSSQL_HANDLER_NOW()",
+                        "MSSQL_HANDLER_TRANSACTION_TIMESTAMP()",
+                        "MSSQL_HANDLER_STATEMENT_TIMESTAMP()",
+                        "MSSQL_HANDLER_CURRENT_DATE()",
+                        "MSSQL_HANDLER_CURRENT_TIME()",
+                        "MSSQL_HANDLER_LASTVAL()",
+                        "MSSQL_HANDLER_VERSION()",
+                        "MSSQL_HANDLER_PG_BACKEND_PID()",
+                        "MSSQL_HANDLER_CURRENT_DATABASE()",
+                        "MSSQL_HANDLER_CURRENT_SCHEMA()",
+                    )
+                ),
+            )
         )
     # QUOTENAME is handled by its active FUNCTION handler. The older
     # IDENTIFIER-category advisory row duplicated that source rule and has no
@@ -2023,30 +2142,26 @@ def seed_mappings(
     identifier_category_id = category_map.get("IDENTIFIER")
     if identifier_category_id is not None:
         session.execute(
-            update(ConversionMapping)
+            delete(ConversionMapping)
             .where(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == identifier_category_id,
                 func.upper(ConversionMapping.source_value) == "QUOTENAME",
             )
-            .values(is_active=False, updated_at=func.now())
         )
-    # DATA_TYPE_ADVANCED was advisory-only: neither converter reads that
-    # category for executable type conversion. Actual VARCHAR/NVARCHAR and
-    # other mappings stay in DATA_TYPE. Deactivate legacy advanced rows so
-    # existing databases converge when this seeder is next run.
+    # DATA_TYPE_ADVANCED was advisory-only; executable mappings live in
+    # DATA_TYPE, so remove obsolete advanced rows.
     advanced_type_category_id = category_map.get("DATA_TYPE_ADVANCED")
     if advanced_type_category_id is not None:
         session.execute(
-            update(ConversionMapping)
+            delete(ConversionMapping)
             .where(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == advanced_type_category_id,
                 ConversionMapping.is_active.is_(True),
             )
-            .values(is_active=False, updated_at=func.now())
         )
     return len(affected_rows)
 

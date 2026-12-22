@@ -528,6 +528,7 @@ class PostgreSQLStatementConverter:
                     source_sql,
                     None,
                     variable_names=self.variable_names,
+                    variable_types=self.variable_types,
                     function_handlers=self.function_handlers,
                     datatype_converter=self.datatype_converter,
                     function_handler_options=self.function_handler_options,
@@ -649,6 +650,7 @@ class PostgreSQLStatementConverter:
                 f"SELECT {expr_body}",
                 "select",
                 variable_names=self.variable_names,
+                variable_types=self.variable_types,
                 function_handlers=self.function_handlers,
                 datatype_converter=self.datatype_converter,
                 function_handler_options=self.function_handler_options,
@@ -700,6 +702,7 @@ class PostgreSQLStatementConverter:
                 cleaned,
                 feature.lower(),
                 variable_names=self.variable_names,
+                variable_types=self.variable_types,
                 function_handlers=self.function_handlers,
                 datatype_converter=self.datatype_converter,
                 function_handler_options=self.function_handler_options,
@@ -728,6 +731,7 @@ class PostgreSQLStatementConverter:
             return transpile_postgres_expression_to_tsql(
                 text,
                 variable_names=self.variable_names,
+                variable_types=self.variable_types,
                 function_handlers=self.function_handlers,
                 datatype_converter=self.datatype_converter,
                 function_handler_options=self.function_handler_options,
@@ -990,8 +994,12 @@ class PostgreSQLStatementConverter:
             ):
                 return None
 
-            self._temp_counter[0] += 1
-            table_var = f"__pg_dml_out_{self._temp_counter[0]}"
+            # Keep the source DML CTE name so the generated capture variable
+            # remains recognizable in the emitted procedure (e.g. merge_result).
+            table_var = re.sub(r"[^A-Za-z0-9_@#]", "_", cte_name).lstrip("@#")
+            if not table_var or table_var[0].isdigit():
+                table_var = "cte_" + table_var
+            table_var = table_var[:128]
             dml_cte_table_vars[cte_name] = table_var
 
             dml_copy = dml.copy()

@@ -11,6 +11,129 @@ class QueryHandlerError(ValueError):
     """Raised when a PostgreSQL query construct cannot be safely lowered to T-SQL."""
 
 
+def simplify_tsql_redundant_casts(sql: str) -> str:
+    """Remove only casts that are provably redundant in rendered T-SQL."""
+    nested_cast_pattern = re.compile(
+        r"\bCAST\s*\(\s*(?P<inner>CAST\s*\((?P<value>[^()]*)\s+AS\s+"
+        r"(?P<inner_type>[A-Za-z][A-Za-z0-9_]*(?:\s*\([^()]*\))?)\s*\))"
+        r"\s+AS\s+(?P<outer_type>[A-Za-z][A-Za-z0-9_]*(?:\s*\([^()]*\))?)\s*\)",
+        re.IGNORECASE,
+    )
+
+    def remove_same_type_cast(match: re.Match[str]) -> str:
+        aliases = {"INTEGER": "INT", "DEC": "DECIMAL"}
+        inner_type = re.sub(r"\s+", "", match.group("inner_type")).upper()
+        outer_type = re.sub(r"\s+", "", match.group("outer_type")).upper()
+        inner_type = aliases.get(inner_type, inner_type)
+        outer_type = aliases.get(outer_type, outer_type)
+        return match.group("inner") if inner_type == outer_type else match.group(0)
+
+    previous = None
+    while previous != sql:
+        previous = sql
+        sql = nested_cast_pattern.sub(remove_same_type_cast, sql)
+
+    # Keep an explicit DATE cast, but remove a DATETIME2 cast wrapped around it.
+    sql = re.sub(
+        r"\bCAST\s*\(\s*(CAST\s*\([^()]*\s+AS\s+DATE\s*\))\s+AS\s+DATETIME2\s*\)",
+        r"\1",
+        sql,
+        flags=re.IGNORECASE,
+    )
+    identifier = r"(?:\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*))*"
+    return re.sub(
+        rf"(\bDATEDIFF\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*)"
+        rf"CAST\s*\(\s*({identifier})\s+AS\s+DATETIME2\s*\)"
+        rf"\s*,\s*CAST\s*\(\s*({identifier})\s+AS\s+DATETIME2\s*\)",
+        r"\1\2, \3",
+        sql,
+        flags=re.IGNORECASE,
+    )
+
+
+def rewrite_configured_expression_patterns(expression, sqlglot, rules):
+    """Replace PostgreSQL AST patterns using database-configured T-SQL templates."""
+    if not isinstance(rules, list) or not rules:
+        return expression
+
+    exp = sqlglot.exp
+
+    def unwrap(node):
+        while isinstance(node, exp.Paren):
+            node = node.this
+        return node
+
+    def match(pattern, candidate, bindings: dict[str, object]) -> bool:
+        pattern = unwrap(pattern)
+        candidate = unwrap(candidate)
+        if isinstance(pattern, exp.Column) and not pattern.table and pattern.name.startswith("__"):
+            name = pattern.name
+            previous = bindings.get(name)
+            if previous is None:
+                bindings[name] = candidate.copy()
+                return True
+            return previous.sql(dialect="postgres") == candidate.sql(dialect="postgres")
+        if isinstance(pattern, exp.Expression):
+            if type(pattern) is not type(candidate):
+                return False
+            for key, pattern_value in pattern.args.items():
+                candidate_value = candidate.args.get(key)
+                if isinstance(pattern_value, exp.Expression):
+                    if not isinstance(candidate_value, exp.Expression):
+                        return False
+                    if not match(pattern_value, candidate_value, bindings):
+                        return False
+                elif isinstance(pattern_value, list):
+                    if not isinstance(candidate_value, list) or len(pattern_value) != len(candidate_value):
+                        return False
+                    for pattern_item, candidate_item in zip(pattern_value, candidate_value):
+                        if isinstance(pattern_item, exp.Expression):
+                            if not isinstance(candidate_item, exp.Expression):
+                                return False
+                            if not match(pattern_item, candidate_item, bindings):
+                                return False
+                        elif pattern_item != candidate_item:
+                            return False
+                elif pattern_value != candidate_value:
+                    return False
+            return True
+        return pattern == candidate
+
+    parsed_rules = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise QueryHandlerError("Configured expression rewrite rules must be objects.")
+        source_pattern = rule.get("postgres_pattern")
+        target_template = rule.get("mssql_template")
+        if not isinstance(source_pattern, str) or not source_pattern.strip():
+            raise QueryHandlerError("Configured expression rewrite requires postgres_pattern.")
+        if not isinstance(target_template, str) or not target_template.strip():
+            raise QueryHandlerError("Configured expression rewrite requires mssql_template.")
+        try:
+            parsed_rules.append(
+                (
+                    sqlglot.parse_one(source_pattern, read="postgres"),
+                    sqlglot.parse_one(target_template, read="tsql"),
+                )
+            )
+        except Exception as exc:
+            raise QueryHandlerError(f"Invalid configured expression rewrite rule: {exc}") from exc
+
+    def rewrite(node):
+        for source_pattern, target_template in parsed_rules:
+            bindings: dict[str, object] = {}
+            if match(source_pattern, node, bindings):
+                return target_template.transform(
+                    lambda item: bindings[item.name].copy()
+                    if isinstance(item, exp.Column) and item.name in bindings
+                    else item,
+                    copy=True,
+                )
+        return node
+
+    return expression.transform(rewrite)
+
+
 def rewrite_postgres_ilike(expression, sqlglot):
     """Lower PostgreSQL `ILIKE` / `NOT ILIKE` to collation-independent `LOWER(...) LIKE LOWER(...)`."""
     exp = sqlglot.exp
@@ -70,6 +193,7 @@ def rewrite_postgres_extract_and_datetime(
     expression,
     sqlglot,
     function_handler_options: dict[str, dict] | None = None,
+    function_aliases: dict[str, str] | None = None,
 ):
     """Lower EXTRACT, CURRENT_DATE/TIME, and INTERVAL arithmetic to T-SQL."""
     exp = sqlglot.exp
@@ -77,6 +201,12 @@ def rewrite_postgres_extract_and_datetime(
     datepart_map = date_part_options.get("unit_map", {})
     interval_unit_map = date_part_options.get("interval_unit_map", {})
     special_unit_map = date_part_options.get("special_unit_map", {})
+    month_end_rule = date_part_options.get("month_end_rewrite", {})
+    expression = rewrite_configured_expression_patterns(
+        expression,
+        sqlglot,
+        date_part_options.get("expression_patterns", []),
+    )
 
     def unwrap_paren(node):
         while isinstance(node, exp.Paren):
@@ -90,7 +220,7 @@ def rewrite_postgres_extract_and_datetime(
             value_node = inner.this
             if isinstance(value_node, exp.Literal) and value_node.is_string and not unit_raw:
                 # Parse compound interval like '1 day 2 hours' or '7 days'
-                tokens = re.findall(r"([-+]?\d+)\s+([A-Za-z]+)", str(value_node.this))
+                tokens = re.findall(r"([+-]?\s*\d+)\s+([A-Za-z]+)", str(value_node.this))
                 if tokens:
                     result = []
                     for num, unit in tokens:
@@ -99,7 +229,7 @@ def rewrite_postgres_extract_and_datetime(
                             raise QueryHandlerError(
                                 f"No configured T-SQL interval mapping exists for unit {unit!r}."
                             )
-                        result.append((tsql_unit, exp.Literal.number(int(num))))
+                        result.append((tsql_unit, exp.Literal.number(int(num.replace(" ", "")))))
                     return result
                 return None
             tsql_unit = interval_unit_map.get(unit_raw)
@@ -145,6 +275,124 @@ def rewrite_postgres_extract_and_datetime(
             this="DATEADD",
             expressions=[exp.Var(this=unit), amt, dt_node],
         )
+
+    def configured_date_trunc(node, configured_name: str) -> bool:
+        if not isinstance(node, exp.Anonymous):
+            return False
+        marker_name = str(node.this or "").upper()
+        source_name = (function_aliases or {}).get(marker_name, marker_name)
+        return source_name.strip().upper() == configured_name.strip().upper()
+
+    def interval_adjustments(node, sign=1):
+        """Collect constant interval adjustments around a configured truncation."""
+        node = unwrap_paren(node)
+        if isinstance(node, exp.Add):
+            left = interval_adjustments(node.this, sign)
+            right = interval_adjustments(node.expression, sign)
+            if left is None or right is None:
+                return None
+            return left + right
+        if isinstance(node, exp.Sub):
+            left = interval_adjustments(node.this, sign)
+            right = interval_adjustments(node.expression, -sign)
+            if left is None or right is None:
+                return None
+            return left + right
+        parts = extract_interval_parts(node)
+        if parts is not None:
+            adjustments = []
+            for unit, amount in parts:
+                amount = unwrap_paren(amount)
+                amount_sign = 1
+                if isinstance(amount, exp.Neg):
+                    amount_sign = -1
+                    amount = unwrap_paren(amount.this)
+                if not isinstance(amount, exp.Literal) or amount.is_string:
+                    return None
+                try:
+                    adjustments.append((unit.upper(), sign * amount_sign * int(amount.this)))
+                except (TypeError, ValueError):
+                    return None
+            return adjustments
+        if configured_date_trunc(node, str(month_end_rule.get("truncate_function", ""))):
+            return []
+        return None
+
+    def find_truncation(node):
+        node = unwrap_paren(node)
+        if configured_date_trunc(node, str(month_end_rule.get("truncate_function", ""))):
+            args = node.expressions
+            if len(args) == 2:
+                return node, args[1]
+            return None
+        if isinstance(node, (exp.Add, exp.Sub)):
+            left = find_truncation(node.this)
+            return left or find_truncation(node.expression)
+        return None
+
+    def remove_zero_interval_offsets(node):
+        """Drop arithmetic identity terms such as date + (0 * INTERVAL ...)."""
+        def simplify(item):
+            if isinstance(item, exp.Mul):
+                left, right = unwrap_paren(item.this), unwrap_paren(item.expression)
+                if isinstance(left, exp.Literal) and not left.is_string and str(left.this) == "0":
+                    if extract_interval_parts(right) is not None:
+                        return exp.Literal.number(0)
+                if isinstance(right, exp.Literal) and not right.is_string and str(right.this) == "0":
+                    if extract_interval_parts(left) is not None:
+                        return exp.Literal.number(0)
+            if isinstance(item, exp.Add):
+                right = unwrap_paren(item.expression)
+                left = unwrap_paren(item.this)
+                if isinstance(right, exp.Literal) and not right.is_string and str(right.this) == "0":
+                    return item.this
+                if isinstance(left, exp.Literal) and not left.is_string and str(left.this) == "0":
+                    return item.expression
+            return item
+        simplified = node.transform(simplify, copy=True)
+        return simplified.transform(simplify, copy=True)
+
+    def rewrite_configured_month_end(root):
+        if not isinstance(month_end_rule, dict) or month_end_rule.get("is_active") is not True:
+            return root
+        configured_unit = str(month_end_rule.get("truncate_unit", "")).lower()
+        expected_adjustments = month_end_rule.get("interval_adjustments")
+        target_name = str(month_end_rule.get("target_function", "")).strip()
+        if not configured_unit or not isinstance(expected_adjustments, dict) or not target_name:
+            return root
+        expected = {str(unit).upper(): int(amount) for unit, amount in expected_adjustments.items()}
+
+        for candidate in list(root.walk(bfs=True)):
+            if not isinstance(candidate, (exp.Add, exp.Sub)):
+                continue
+            truncation = find_truncation(candidate)
+            adjustments = interval_adjustments(candidate)
+            if truncation is None or adjustments is None:
+                continue
+            trunc_node, date_node = truncation
+            arguments = trunc_node.expressions
+            if len(arguments) != 2:
+                continue
+            unit_arg = arguments[0]
+            unit_value = str(getattr(unit_arg, "this", unit_arg) or "").strip("'\"").lower()
+            totals: dict[str, int] = {}
+            for unit, amount in adjustments:
+                totals[unit] = totals.get(unit, 0) + amount
+            actual = {unit: amount for unit, amount in totals.items() if amount}
+            expected_active = {unit: amount for unit, amount in expected.items() if amount}
+            if unit_value != configured_unit or actual != expected_active:
+                continue
+            replacement = exp.Anonymous(
+                this=target_name,
+                expressions=[remove_zero_interval_offsets(date_node)],
+            )
+            if candidate is root:
+                root = replacement
+            else:
+                candidate.replace(replacement)
+        return root
+
+    expression = rewrite_configured_month_end(expression)
 
     def rewrite(node):
         if isinstance(node, exp.Extract):
@@ -196,8 +444,6 @@ def rewrite_postgres_extract_and_datetime(
             return sqlglot.parse_one("CAST(GETDATE() AS DATE)", read="tsql")
         if isinstance(node, exp.CurrentTime):
             return sqlglot.parse_one("CAST(GETDATE() AS TIME)", read="tsql")
-        if isinstance(node, exp.CurrentTimestamp):
-            return sqlglot.parse_one("GETDATE()", read="tsql")
         if isinstance(node, (getattr(exp, "Localtime", tuple()), getattr(exp, "Localtimestamp", tuple()))):
             return sqlglot.parse_one("SYSDATETIME()", read="tsql")
 
@@ -814,18 +1060,194 @@ def rewrite_postgres_datatype_nodes(
     return expression.transform(rewrite)
 
 
-def rewrite_redundant_same_type_casts(expression, sqlglot):
-    """Remove nested CASTs when both casts target the same data type."""
+def rewrite_redundant_same_type_casts(
+    expression,
+    sqlglot,
+    *,
+    function_result_types: dict[str, str] | None = None,
+    variable_types: dict[str, str] | None = None,
+):
+    """Remove casts only when expression type metadata proves them redundant."""
     exp = sqlglot.exp
+    function_result_types = {
+        str(name).strip().upper().removesuffix("()"):
+        str(data_type).strip().upper()
+        for name, data_type in (function_result_types or {}).items()
+        if name and data_type
+    }
+    variable_result_types = {
+        str(name).strip().lstrip("@").strip('"').casefold():
+        str(data_type).strip().upper()
+        for name, data_type in (variable_types or {}).items()
+        if name and data_type
+    }
+
+    def normalized_type(node) -> str | None:
+        target = node.args.get("to") if isinstance(node, exp.Cast) else node
+        if target is None:
+            return None
+        data_type = str(target.sql(dialect="tsql")).strip().upper()
+        aliases = {"INTEGER": "INT", "INT4": "INT", "DEC": "DECIMAL"}
+        return aliases.get(data_type, data_type)
+
+    def inferred_type(node) -> str | None:
+        while isinstance(node, exp.Paren):
+            node = node.this
+        if isinstance(node, exp.Cast):
+            return normalized_type(node)
+        if isinstance(node, exp.Column):
+            return variable_result_types.get(node.name.strip().lstrip("@").strip('"').casefold())
+        if isinstance(node, exp.Parameter):
+            name = node.sql(dialect="tsql").strip().lstrip("@").strip('"')
+            return variable_result_types.get(name.strip().lstrip("@").strip('"').casefold())
+        if isinstance(node, exp.Func):
+            name = (
+                str(node.this).strip()
+                if isinstance(node, exp.Anonymous)
+                else str(node.sql_name() or "").strip()
+            )
+            return function_result_types.get(name.upper().removesuffix("()"))
+        return None
+
+    def cast_type_name(node) -> str | None:
+        if not isinstance(node, exp.Cast):
+            return None
+        target = node.args.get("to")
+        type_value = getattr(target, "this", None)
+        name = getattr(type_value, "name", None) or str(type_value or "")
+        return name.upper().removeprefix("TYPE.")
+
+    def is_datediff(node) -> bool:
+        if not isinstance(node, exp.Func):
+            return False
+        function_name = str(node.sql_name() or "").upper()
+        if function_name == "DATEDIFF":
+            return True
+        return isinstance(node, exp.Anonymous) and str(node.this).upper() == "DATEDIFF"
 
     def rewrite(node):
-        if not isinstance(node, exp.Cast) or not isinstance(node.this, exp.Cast):
+        if is_datediff(node):
+            # SQL Server DATEDIFF accepts DATE directly; SQLGlot may add a
+            # DATETIME2 wrapper while rendering its arguments. Preserve the
+            # inner DATE cast, which carries the source query's day semantics.
+            for key, value in list(node.args.items()):
+                if (
+                    isinstance(value, exp.Cast)
+                    and cast_type_name(value) == "DATETIME2"
+                    and isinstance(value.this, exp.Cast)
+                    and cast_type_name(value.this) == "DATE"
+                ):
+                    node.set(key, value.this.copy())
             return node
-        if node.args.get("to") == node.this.args.get("to"):
+
+        if not isinstance(node, exp.Cast):
+            return node
+        source_type = inferred_type(node.this)
+        target_type = normalized_type(node)
+        if source_type and target_type:
+            source_type = source_type.upper()
+            aliases = {"INTEGER": "INT", "INT4": "INT", "DEC": "DECIMAL"}
+            source_type = aliases.get(source_type, source_type)
+            if source_type == target_type:
+                return node.this
+        if (
+            isinstance(node.this, exp.Cast)
+            and node.args.get("to") == node.this.args.get("to")
+        ):
             return node.this
         return node
 
-    return expression.transform(rewrite)
+    current = expression
+    while True:
+        previous_sql = current.sql(dialect="tsql")
+        current = current.transform(rewrite, copy=True)
+        if current.sql(dialect="tsql") == previous_sql:
+            break
+    return current
+
+
+def rewrite_configured_constructor_components(expression, sqlglot, handler_options):
+    """Use database-configured scalar functions for constructor components."""
+    exp = sqlglot.exp
+    date_part_options = (handler_options or {}).get("DATE_PART", {})
+    rules = date_part_options.get("constructor_component_rewrites", [])
+    result_functions = date_part_options.get("result_functions", {})
+    if not isinstance(rules, list) or not rules:
+        return expression
+
+    def function_name(node):
+        if isinstance(node, exp.Anonymous):
+            return str(node.this or "").strip().upper().removesuffix("()")
+        if isinstance(node, exp.Func):
+            return str(node.sql_name() or "").strip().upper().removesuffix("()")
+        return ""
+
+    def part_call(node):
+        if isinstance(node, exp.Extract):
+            field = str(getattr(node.this, "this", node.this) or "").strip().upper()
+            return field, node.expression
+        if function_name(node) == "DATEPART" and node.expressions and len(node.expressions) == 2:
+            field = str(getattr(node.expressions[0], "this", node.expressions[0]) or "").strip().upper()
+            return field, node.expressions[1]
+        return None
+
+    def is_redundant_part_cast(node):
+        if not isinstance(node, exp.Cast):
+            return False
+        details = part_call(node.this)
+        if details is None or not isinstance(result_functions, dict):
+            return False
+        part_node = node.this
+        function = "EXTRACT" if isinstance(part_node, exp.Extract) else "DATEPART"
+        result_type = result_functions.get(function)
+        if not isinstance(result_type, str):
+            return False
+        cast_type = str(node.args.get("to").sql(dialect="tsql")).strip().upper()
+        aliases = {"INTEGER": "INT", "INT4": "INT"}
+        return aliases.get(cast_type, cast_type) == aliases.get(
+            result_type.strip().upper(), result_type.strip().upper()
+        )
+
+    def rewrite(node):
+        if not isinstance(node, exp.Func):
+            return node
+        for rule in rules:
+            if not isinstance(rule, dict) or function_name(node) != str(
+                rule.get("constructor", "")
+            ).strip().upper():
+                continue
+            positions = rule.get("component_positions")
+            function_map = rule.get("function_map")
+            if not isinstance(positions, dict) or not isinstance(function_map, dict):
+                continue
+            args = list(node.expressions or [])
+            for raw_position, required_part in positions.items():
+                try:
+                    position = int(raw_position)
+                except (TypeError, ValueError):
+                    continue
+                if position < 0 or position >= len(args):
+                    continue
+                component = args[position]
+                while is_redundant_part_cast(component):
+                    component = component.this
+                details = part_call(component)
+                if details is None:
+                    continue
+                actual_part, date_expression = details
+                target_function = function_map.get(actual_part)
+                if actual_part != str(required_part).strip().upper() or not target_function:
+                    continue
+                args[position] = exp.Anonymous(
+                    this=str(target_function),
+                    expressions=[date_expression.copy()],
+                )
+            rewritten = node.copy()
+            rewritten.set("expressions", args)
+            return rewritten
+        return node
+
+    return expression.transform(rewrite, copy=True)
 
 
 def apply_postgres_query_handlers(
@@ -834,6 +1256,7 @@ def apply_postgres_query_handlers(
     datatype_converter: PostgreSQLDataTypeConverter,
     temp_table_names: set[str] | None = None,
     function_handler_options: dict[str, dict] | None = None,
+    function_aliases: dict[str, str] | None = None,
 ):
     """Run all structural PostgreSQL-to-MSSQL query AST rewrites in safe order."""
     expression = rewrite_postgres_on_conflict(expression, sqlglot)
@@ -846,7 +1269,7 @@ def apply_postgres_query_handlers(
     expression = rewrite_postgres_ilike(expression, sqlglot)
     expression = rewrite_postgres_regex_operators(expression, sqlglot)
     expression = rewrite_postgres_extract_and_datetime(
-        expression, sqlglot, function_handler_options
+        expression, sqlglot, function_handler_options, function_aliases
     )
     expression = rewrite_boolean_case_comparisons(expression, sqlglot)
     expression = rewrite_postgres_substring(expression, sqlglot)
@@ -854,6 +1277,5 @@ def apply_postgres_query_handlers(
     if temp_table_names:
         expression = rewrite_postgres_temp_tables(expression, sqlglot, temp_table_names)
     expression = rewrite_postgres_datatype_nodes(expression, sqlglot, datatype_converter)
-    expression = rewrite_redundant_same_type_casts(expression, sqlglot)
     expression = reject_data_modifying_ctes(expression, sqlglot)
     return expression

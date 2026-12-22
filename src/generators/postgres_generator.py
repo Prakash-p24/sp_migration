@@ -2354,20 +2354,80 @@ class PostgreSQLGenerator(BaseGenerator):
                 name += "_"
             used.add(name.lower())
             data_type = (
-                self._scalar_result_data_type(columns[0])
+                self._scalar_result_data_type(columns[0], statement)
                 if len(columns) == 1
                 else "text"
             )
             result.append((name, data_type))
         return result
 
-    def _scalar_result_data_type(self, column: dict) -> str:
+    def _scalar_result_data_type(self, column: dict, statement=None) -> str:
         """Use an explicit scalar CAST type for its generated output parameter."""
-        if column.get("kind") != "EXPRESSION":
-            return "text"
-        source_expression = column.get("source_text")
+        source_expression = (
+            column.get("source_text") if column.get("kind") == "EXPRESSION" else None
+        )
+        # Prefer the original SQL retained on the statement. Expression
+        # conversion may already have replaced a typed binary CAST with a
+        # generic decode() call, which no longer carries the declared type.
+        original_sql_candidates = [getattr(statement, "original_sql", None)]
+        if statement is not None:
+            original_sql_candidates.extend(
+                statement.attributes.get(key)
+                for key in ("source_sql", "source_query", "query")
+            )
+        for original_sql in original_sql_candidates:
+            if not isinstance(original_sql, str) or not original_sql.strip():
+                continue
+            cast_match = re.search(
+                r"(?is)\bCAST\s*\(.*?\s+AS\s+([A-Za-z_][\w ]*(?:\([^)]*\))?)\s*\)",
+                original_sql,
+            )
+            if cast_match:
+                mapped_type, found = self._datatype_converter.convert_with_status(
+                    cast_match.group(1).strip()
+                )
+                if found:
+                    return mapped_type
+            try:
+                source_query = sqlglot.parse_one(original_sql, read="tsql")
+                if isinstance(source_query, exp.Select):
+                    alias = str(column.get("alias") or "").casefold()
+                    projection = next(
+                        (
+                            item for item in source_query.expressions
+                            if (item.alias_or_name or "").casefold() == alias
+                        ),
+                        source_query.expressions[0]
+                        if len(source_query.expressions) == 1
+                        else None,
+                    )
+                    if isinstance(projection, exp.Alias):
+                        projection = projection.this
+                    if projection is not None:
+                        source_expression = projection.sql(dialect="tsql")
+                        break
+            except sqlglot.errors.ParseError:
+                continue
         if not isinstance(source_expression, str) or not source_expression.strip():
             return "text"
+        # Prefer the source expression's explicit CAST type and resolve it via
+        # the configured MSSQL-to-PostgreSQL datatype mappings. This also covers
+        # expressions whose translation becomes a generic function (such as
+        # rowversion casts rendered through decode).
+        try:
+            source_parsed = sqlglot.parse_one(source_expression, read="tsql")
+        except sqlglot.errors.ParseError:
+            source_parsed = None
+        source_cast = (
+            source_parsed
+            if isinstance(source_parsed, exp.Cast)
+            else source_parsed.find(exp.Cast) if source_parsed is not None else None
+        )
+        if source_cast is not None and source_cast.args.get("to") is not None:
+            source_type = source_cast.args["to"].sql(dialect="tsql")
+            mapped_type, found = self._datatype_converter.convert_with_status(source_type)
+            if found:
+                return mapped_type
         translated = self._translate_tsql_expression(source_expression)
         try:
             parsed = sqlglot.parse_one(translated, read="postgres")

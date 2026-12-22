@@ -326,10 +326,26 @@ class PostgreSQLIRVisitor(PostgreSQLParserVisitor):
                     if root is None:
                         continue
                     for function in root.find_all(exp.Func):
+                        # SQLGlot stores some PostgreSQL built-ins under an
+                        # internal canonical name (for example, TO_CHAR as
+                        # TIME_TO_STR). Serialize the node with the source
+                        # dialect so mapping lookup sees the function spelling
+                        # that appeared in PostgreSQL SQL.
+                        rendered_function = function.sql(dialect="postgres")
+                        source_name = re.match(
+                            r'\s*(?:"((?:""|[^"])*)"|([A-Za-z_][A-Za-z0-9_$]*))\s*\(',
+                            rendered_function,
+                        )
                         name = (
-                            function.name
-                            if isinstance(function, exp.Anonymous)
-                            else function.sql_name()
+                            source_name.group(1).replace('""', '"')
+                            if source_name and source_name.group(1) is not None
+                            else source_name.group(2)
+                            if source_name
+                            else (
+                                function.name
+                                if isinstance(function, exp.Anonymous)
+                                else function.sql_name()
+                            )
                         )
                         name = str(name or "").strip().upper()
                         if not name or name in seen:
