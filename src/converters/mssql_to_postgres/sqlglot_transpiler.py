@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
+from src.converters.mssql_to_postgres.dynamic_sql import resolve_sequence_nextval_sql
 from src.converters.mssql_to_postgres.function_handlers import (
     FunctionHandlerError,
     apply_mssql_function_handler,
@@ -148,6 +149,7 @@ def transpile_tsql_statement_to_postgres(
     syntax_handler_options: dict[str, dict[str, Any]] | None = None,
     remove_select_into: bool = False,
     json_document_variables: dict[str, str] | None = None,
+    sequence_value_config: dict[str, Any] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -336,6 +338,12 @@ def transpile_tsql_statement_to_postgres(
         ]
         expressions = [
             _restore_string_split_value_column(expression, sqlglot.exp)
+            for expression in expressions
+        ]
+        expressions = [
+            _rewrite_tsql_next_value_for(
+                expression, sqlglot, sequence_value_config
+            )
             for expression in expressions
         ]
         requested_handlers = set(function_aliases.values()) & set(handlers)
@@ -535,6 +543,7 @@ def transpile_tsql_expression_to_postgres(
     function_mappings: dict[str, str] | None = None,
     variable_types: dict[str, str] | None = None,
     json_document_variables: dict[str, str] | None = None,
+    sequence_value_config: dict[str, Any] | None = None,
 ) -> str:
     """Translate one T-SQL expression using the statement handler pipeline."""
     try:
@@ -555,6 +564,7 @@ def transpile_tsql_expression_to_postgres(
         function_mappings=function_mappings,
         variable_types=variable_types,
         json_document_variables=json_document_variables,
+        sequence_value_config=sequence_value_config,
     )
     try:
         select = sqlglot.parse_one(translated, read="postgres")
@@ -1495,3 +1505,246 @@ def _block_comment_end(sql: str, start: int) -> int:
         else:
             index += 1
     return index
+
+
+def _next_value_for_sequence_name(node, exp) -> str:
+    target = node.this
+    if isinstance(target, exp.Column):
+        parts = [
+            part
+            for part in (target.catalog, target.db, target.table, target.name)
+            if part
+        ]
+        if parts:
+            return ".".join(parts)
+    return re.sub(r'[\[\]"]', "", target.sql(dialect="tsql"))
+
+
+def _rewrite_tsql_next_value_for(
+    expression,
+    sqlglot,
+    sequence_value_config: dict[str, Any] | None,
+):
+    """Rewrite T-SQL NEXT VALUE FOR (with optional OVER (ORDER BY ...)) to PostgreSQL nextval()."""
+    exp = sqlglot.exp
+    if expression is None:
+        return expression
+
+    def collect_scope_nodes(node, target_type, *, stop_at_nvf: bool = False):
+        if node is None or not isinstance(node, exp.Expression):
+            return []
+        if stop_at_nvf and isinstance(node, exp.NextValueFor):
+            return []
+        found = []
+        if isinstance(node, target_type):
+            found.append(node)
+        for key, value in node.args.items():
+            if isinstance(value, exp.Expression):
+                if isinstance(value, exp.Select):
+                    continue
+                found.extend(collect_scope_nodes(value, target_type, stop_at_nvf=stop_at_nvf))
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, exp.Expression):
+                        if isinstance(item, exp.Select):
+                            continue
+                        found.extend(
+                            collect_scope_nodes(item, target_type, stop_at_nvf=stop_at_nvf)
+                        )
+        return found
+
+    def collect_scope_columns(node):
+        return collect_scope_nodes(node, exp.Column, stop_at_nvf=True)
+
+    def rewrite_scope_columns(node, col_map: dict[tuple[str, str], str], sub_alias: str):
+        if node is None or not isinstance(node, exp.Expression):
+            return node
+        if isinstance(node, (exp.Select, exp.NextValueFor)):
+            return node.copy()
+        if isinstance(node, exp.Column):
+            key = (str(node.table or "").casefold(), str(node.name or "").casefold())
+            mapped_col = col_map.get(key) or col_map.get(("", str(node.name or "").casefold()))
+            if mapped_col:
+                return exp.Column(
+                    this=exp.to_identifier(mapped_col),
+                    table=exp.to_identifier(sub_alias),
+                )
+            return node.copy()
+        cloned = node.copy()
+        for arg_key, arg_val in list(cloned.args.items()):
+            if isinstance(arg_val, exp.Expression):
+                cloned.set(arg_key, rewrite_scope_columns(arg_val, col_map, sub_alias))
+            elif isinstance(arg_val, list):
+                cloned.set(
+                    arg_key,
+                    [
+                        rewrite_scope_columns(item, col_map, sub_alias)
+                        if isinstance(item, exp.Expression)
+                        else item
+                        for item in arg_val
+                    ],
+                )
+        return cloned
+
+    def rewrite_select(select_node: exp.Select) -> exp.Select:
+        local_nvfs = []
+        for expr_item in select_node.expressions:
+            local_nvfs.extend(collect_scope_nodes(expr_item, exp.NextValueFor))
+        ordered_nvfs = [nvf for nvf in local_nvfs if nvf.args.get("order") is not None]
+        if ordered_nvfs and select_node.args.get("from_") is not None:
+            order_sigs = {
+                nvf.args["order"].sql(dialect="tsql").casefold()
+                for nvf in ordered_nvfs
+            }
+            if len(order_sigs) > 1:
+                raise SQLFragmentTranslationError(
+                    "Multiple NEXT VALUE FOR ... OVER (ORDER BY ...) clauses with different "
+                    "orderings in a single SELECT cannot be translated cleanly to PostgreSQL."
+                )
+            nvf_order = ordered_nvfs[0].args["order"]
+            used_names = {
+                str(ident.name).casefold()
+                for ident in select_node.find_all(exp.Identifier)
+                if ident.name
+            }
+            sub_alias = "_seq_ordered"
+            suffix = 2
+            while sub_alias.casefold() in used_names:
+                sub_alias = f"_seq_ordered_{suffix}"
+                suffix += 1
+
+            joins = list(select_node.args.get("joins") or [])
+            where_clause = select_node.args.get("where")
+            group_clause = select_node.args.get("group")
+            having_clause = select_node.args.get("having")
+            distinct_clause = select_node.args.get("distinct")
+            outer_order = select_node.args.get("order")
+            outer_limit = select_node.args.get("limit")
+            simple_single_source = (
+                not joins
+                and group_clause is None
+                and having_clause is None
+                and distinct_clause is None
+                and outer_order is None
+            )
+
+            has_star = any(isinstance(item, exp.Star) for item in select_node.expressions)
+            sub_expressions = []
+            col_map: dict[tuple[str, str], str] = {}
+            used_sub_cols: set[str] = set()
+
+            if has_star:
+                sub_expressions = [exp.Star()]
+            else:
+                needed_cols = []
+                for expr_item in select_node.expressions:
+                    needed_cols.extend(collect_scope_columns(expr_item))
+                needed_cols.extend(collect_scope_columns(nvf_order))
+                if simple_single_source and where_clause is not None:
+                    needed_cols.extend(collect_scope_columns(where_clause))
+                if outer_order is not None:
+                    needed_cols.extend(collect_scope_columns(outer_order))
+
+                for col in needed_cols:
+                    tbl = str(col.table or "")
+                    name = str(col.name or "")
+                    if not name:
+                        continue
+                    key = (tbl.casefold(), name.casefold())
+                    if key in col_map:
+                        continue
+                    if name.casefold() not in used_sub_cols:
+                        used_sub_cols.add(name.casefold())
+                        col_map[key] = name
+                        sub_expressions.append(col.copy())
+                    else:
+                        candidate = (
+                            f"{tbl}_{name}" if tbl else f"col_{len(used_sub_cols) + 1}"
+                        )
+                        idx = 2
+                        while candidate.casefold() in used_sub_cols:
+                            candidate = f"{candidate}_{idx}"
+                            idx += 1
+                        used_sub_cols.add(candidate.casefold())
+                        col_map[key] = candidate
+                        sub_expressions.append(
+                            exp.Alias(
+                                this=col.copy(),
+                                alias=exp.to_identifier(candidate),
+                            )
+                        )
+
+            sub_select = exp.Select(
+                expressions=sub_expressions or [exp.Star()],
+                from_=select_node.args["from_"].copy(),
+                order=nvf_order.copy(),
+            )
+            if not simple_single_source:
+                if joins:
+                    sub_select.set("joins", [j.copy() for j in joins])
+                    select_node.set("joins", None)
+                if where_clause is not None:
+                    sub_select.set("where", where_clause.copy())
+                    select_node.set("where", None)
+                if group_clause is not None:
+                    sub_select.set("group", group_clause.copy())
+                    select_node.set("group", None)
+                if having_clause is not None:
+                    sub_select.set("having", having_clause.copy())
+                    select_node.set("having", None)
+                if distinct_clause is not None:
+                    sub_select.set("distinct", distinct_clause.copy())
+                    select_node.set("distinct", None)
+            elif where_clause is not None and col_map:
+                select_node.set(
+                    "where",
+                    rewrite_scope_columns(where_clause, col_map, sub_alias),
+                )
+            if outer_limit is not None:
+                sub_select.set("limit", outer_limit.copy())
+                select_node.set("limit", None)
+            if outer_order is not None and col_map:
+                select_node.set(
+                    "order",
+                    rewrite_scope_columns(outer_order, col_map, sub_alias),
+                )
+
+            if col_map:
+                select_node.set(
+                    "expressions",
+                    [
+                        rewrite_scope_columns(item, col_map, sub_alias)
+                        for item in select_node.expressions
+                    ],
+                )
+            select_node.set(
+                "from_",
+                exp.From(
+                    this=exp.Subquery(
+                        this=sub_select,
+                        alias=exp.TableAlias(this=exp.to_identifier(sub_alias)),
+                    )
+                ),
+            )
+        return select_node
+
+    def visit_select(node):
+        if isinstance(node, exp.Select):
+            return rewrite_select(node)
+        return node
+
+    expression = expression.transform(visit_select)
+
+    def replace_nvf(node):
+        if not isinstance(node, exp.NextValueFor):
+            return node
+        source_name = _next_value_for_sequence_name(node, exp)
+        try:
+            nextval_sql = resolve_sequence_nextval_sql(
+                source_name, sequence_value_config
+            )
+        except ValueError as exc:
+            raise SQLFragmentTranslationError(str(exc)) from exc
+        return sqlglot.parse_one(nextval_sql, read="postgres")
+
+    return expression.transform(replace_nvf)

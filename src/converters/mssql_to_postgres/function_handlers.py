@@ -2194,28 +2194,27 @@ def _hashbytes(call: _FunctionCall):
             "HASHBYTES requires a literal algorithm name and input value."
         )
     binary_input = args[1]
-    if not isinstance(binary_input, (exp.Cast, exp.Convert)):
-        raise FunctionHandlerError(
-            "HASHBYTES input must be explicitly converted to VARBINARY/BINARY; "
-            "SQL Server text encoding is not inferable from the expression IR."
-        )
-    binary_type = (
-        binary_input.args.get("to")
-        if isinstance(binary_input, exp.Cast)
-        else binary_input.args.get("this")
-    )
-    if "BINARY" not in str(binary_type).upper():
-        raise FunctionHandlerError(
-            "HASHBYTES input must be explicitly converted to VARBINARY/BINARY; "
-            "SQL Server text encoding is not inferable from the expression IR."
-        )
-    binary_value = (
-        binary_input.args.get("expression")
-        if isinstance(binary_input, exp.Convert)
-        else binary_input.args.get("this")
-    )
-    if not isinstance(binary_value, exp.Expression):
+    if not isinstance(binary_input, exp.Expression):
         raise FunctionHandlerError("HASHBYTES input has an unsupported conversion shape.")
+
+    binary_value = binary_input
+    if isinstance(binary_input, (exp.Cast, exp.Convert)):
+        binary_type = (
+            binary_input.args.get("to")
+            if isinstance(binary_input, exp.Cast)
+            else binary_input.args.get("this")
+        )
+        type_upper = str(binary_type).upper()
+        if "BINARY" in type_upper or "BYTEA" in type_upper:
+            unwrapped = (
+                binary_input.args.get("expression")
+                if isinstance(binary_input, exp.Convert)
+                else binary_input.args.get("this")
+            )
+            if not isinstance(unwrapped, exp.Expression):
+                raise FunctionHandlerError("HASHBYTES input has an unsupported conversion shape.")
+            binary_value = unwrapped
+
     raw_algorithms = call.options.get("algorithms")
     if not isinstance(raw_algorithms, dict) or not raw_algorithms:
         raise FunctionHandlerError("HASHBYTES requires algorithms in handler metadata.")
@@ -2225,14 +2224,144 @@ def _hashbytes(call: _FunctionCall):
         raise FunctionHandlerError(
             f"Unsupported HASHBYTES algorithm {args[0].this!r}."
         )
+
+    if isinstance(binary_value, exp.HexString):
+        hex_digits = str(binary_value.this)
+        if len(hex_digits) % 2:
+            hex_digits = "0" + hex_digits
+        bytea_expr = exp.Decode(
+            this=exp.Literal.string(hex_digits),
+            charset=exp.Literal.string("hex"),
+        )
+    else:
+        cast_source = binary_value.copy()
+        needs_text_cast = isinstance(binary_value, exp.Literal) and binary_value.is_number
+        if isinstance(binary_value, exp.Column):
+            source_types = call.options.get("source_variable_types", {})
+            variable_types = call.options.get("variable_types", {})
+            var_key = str(binary_value.name).casefold()
+            declared_type = (
+                source_types.get(var_key) if isinstance(source_types, dict) else None
+            ) or (variable_types.get(var_key) if isinstance(variable_types, dict) else None)
+            base_type = (
+                re.split(r"\s*\(", str(declared_type).strip().upper(), maxsplit=1)[0]
+                if declared_type
+                else ""
+            )
+            if base_type and base_type not in {
+                "BINARY", "VARBINARY", "IMAGE", "BYTEA",
+                "CHAR", "NCHAR", "VARCHAR", "NVARCHAR", "TEXT", "NTEXT",
+                "CHARACTER", "CHARACTER VARYING",
+            }:
+                needs_text_cast = True
+        if needs_text_cast:
+            cast_source = exp.Cast(this=cast_source, to=exp.DataType.build("TEXT"))
+        bytea_expr = exp.Cast(this=cast_source, to=exp.DataType.build("BYTEA"))
+
     target_function = _configured_function_name(call, "target_function")
     return exp.Anonymous(
         this=target_function,
         expressions=[
-            exp.Cast(this=binary_value.copy(), to=exp.DataType.build("BYTEA")),
+            bytea_expr,
             exp.Literal.string(algorithm),
         ],
     )
+
+
+def parse_table_catalog_parts(table_name: str) -> tuple[str, str | None, bool]:
+    """Parse a 1-3 part T-SQL table reference into (table_lower, schema_lower, is_temp)."""
+    parts = [
+        (left or right).strip().strip('"').strip()
+        for left, right in re.findall(r"\[([^\]]+)\]|([^\.\[\]]+)", table_name.strip())
+        if (left or right).strip()
+    ]
+    if not parts or len(parts) > 3:
+        raise FunctionHandlerError(
+            f"Table reference must have 1 to 3 parts, got {table_name!r}."
+        )
+    schema_name = parts[-2] if len(parts) >= 2 and parts[-2] else None
+    raw_table = parts[-1]
+    is_temp = raw_table.startswith("#")
+    table_lower = raw_table.lstrip("#").replace("'", "''").lower()
+    if not table_lower:
+        raise FunctionHandlerError(
+            f"Table reference cannot be empty, got {table_name!r}."
+        )
+    schema_lower = schema_name.replace("'", "''").lower() if schema_name else None
+    return table_lower, schema_lower, is_temp
+
+
+def resolve_catalog_predicates(
+    table_name: str,
+    options: dict[str, Any],
+    error_cls: type[Exception] = FunctionHandlerError,
+) -> tuple[str, str, str]:
+    """Resolve schema predicates and ordering from configured DB handler options."""
+    try:
+        table_lower, schema_lower, is_temp = parse_table_catalog_parts(table_name)
+    except FunctionHandlerError as exc:
+        raise error_cls(str(exc)) from exc
+
+    required = (
+        "temp_schema_predicate",
+        "qualified_schema_predicate",
+        "unqualified_schema_predicate",
+    )
+    missing = [key for key in required if not isinstance(options.get(key), str) or not options.get(key)]
+    if missing:
+        raise error_cls(
+            "Identity catalog lookup requires database handler_options: "
+            + ", ".join(missing)
+        )
+    if is_temp:
+        return table_lower, str(options["temp_schema_predicate"]), ""
+    if schema_lower:
+        return (
+            table_lower,
+            str(options["qualified_schema_predicate"]).format(schema_lower=schema_lower),
+            "",
+        )
+    return (
+        table_lower,
+        str(options["unqualified_schema_predicate"]),
+        str(options.get("unqualified_order_prefix") or ""),
+    )
+
+
+def _ident_current(call: _FunctionCall):
+    args, exp = call.arguments, call.exp
+    if len(args) != 1:
+        raise FunctionHandlerError("IDENT_CURRENT requires one table argument.")
+    if isinstance(args[0], exp.Null):
+        null_type = call.options.get("null_target_type")
+        if not isinstance(null_type, str) or not null_type.strip():
+            raise FunctionHandlerError(
+                "IDENT_CURRENT requires 'null_target_type' in handler metadata."
+            )
+        return exp.Cast(this=exp.Null(), to=exp.DataType.build(null_type.strip()))
+    if not isinstance(args[0], exp.Literal) or not args[0].is_string:
+        raise FunctionHandlerError(
+            "IDENT_CURRENT requires a string literal table name or NULL."
+        )
+    template = call.options.get("scalar_lookup_template")
+    if not isinstance(template, str) or not template.strip():
+        raise FunctionHandlerError(
+            "IDENT_CURRENT requires 'scalar_lookup_template' in handler metadata."
+        )
+    table_lower, schema_predicate, order_prefix = resolve_catalog_predicates(
+        str(args[0].this), call.options, FunctionHandlerError
+    )
+    lookup_sql = template.format(
+        table_lower=table_lower,
+        schema_predicate=schema_predicate,
+        order_prefix=order_prefix,
+    )
+    return exp.Subquery(this=call.sqlglot.parse_one(lookup_sql, read="postgres"))
+
+
+def _identity_value(call: _FunctionCall):
+    target_function = _configured_function_name(call, "target_function")
+    return call.exp.Anonymous(this=target_function, expressions=[])
 
 
 _Handler = Callable[[_FunctionCall], object]
@@ -2272,6 +2401,8 @@ _HANDLER_REGISTRY: dict[str, _Handler | str] = {
     "json_query_handler": _json_query,
     "json_modify_handler": _json_modify,
     "hashbytes_handler": _hashbytes,
+    "ident_current_handler": _ident_current,
+    "identity_handler": _identity_value,
     "str_handler": (
         "STR formatting includes SQL Server width, rounding, overflow, and "
         "right-padding rules; no plain cast is equivalent."

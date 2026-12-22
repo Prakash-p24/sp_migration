@@ -179,6 +179,16 @@ def _extract_insert_details(ast: exp.Expression) -> dict[str, Any]:
     if not ins:
         return {"is_insert": False}
 
+    # Unwrap PostgreSQL OUTPUT INTO capture CTEs so AST contract validates the primary INSERT.
+    with_clause = ins.args.get("with_")
+    if with_clause:
+        for cte in with_clause.expressions:
+            if cte.alias_or_name.lower().startswith("inserted_output_rows") and cte.this is not None:
+                cte_insert = cte.this if isinstance(cte.this, exp.Insert) else cte.this.find(exp.Insert)
+                if cte_insert is not None:
+                    ins = cte_insert
+                    break
+
     schema_node = ins.this
     tbl_node = schema_node.find(exp.Table) if schema_node else None
     tbl_name = tbl_node.name.split(".")[-1].lower() if tbl_node else ""

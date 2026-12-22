@@ -4,6 +4,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass
 import re
 
+from src.converters.mssql_to_postgres.function_handlers import (
+    FunctionHandlerError,
+    parse_table_catalog_parts,
+)
 from src.ir.enums import SelectIntent, StatementKind
 from src.ir.procedure import VariableDeclaration
 from src.ir.statements import Statement
@@ -311,8 +315,9 @@ def get_identity_mapping_rules(source_mappings):
             if normalized_source.endswith("()"):
                 function_name = re.escape(normalized_source[:-2])
                 argument_pattern = (
-                    r"(?P<argument>'(?:''|[^'])*')"
-                    if options.get("identity_lookup") == "sequence_last_value"
+                    r"(?P<argument>'(?:''|[^'])*'|NULL)"
+                    if options.get("identity_lookup")
+                    in {"sequence_last_value", "dynamic_catalog_sequence"}
                     else ""
                 )
                 expression = (
@@ -416,16 +421,28 @@ def apply_identity_mapping(
                         if previous_insert is not None
                         else None
                     )
+                    if isinstance(table, dict):
+                        tbl_schema = str(table.get("schema") or "").strip()
+                        tbl_name = str(table.get("name") or "").strip()
+                        table = f"{tbl_schema}.{tbl_name}" if tbl_schema and tbl_name else tbl_name
                     table_key = _normalize_table_name(str(table or ""))
-                    if options.get("identity_lookup") == "sequence_last_value":
+                    if options.get("identity_lookup") in {
+                        "sequence_last_value",
+                        "dynamic_catalog_sequence",
+                    }:
                         table_literal = expression_match.groupdict().get("argument") or ""
-                        table_name = (
-                            table_literal[1:-1].replace("''", "'")
-                            if len(table_literal) >= 2
-                            else ""
-                        )
-                        table_key = _normalize_table_name(table_name)
-                        table = table_name
+                        if table_literal.strip().upper() == "NULL":
+                            table_name = ""
+                            table_key = ""
+                            table = None
+                        else:
+                            table_name = (
+                                table_literal[1:-1].replace("''", "'")
+                                if len(table_literal) >= 2
+                                else ""
+                            )
+                            table_key = _normalize_table_name(table_name)
+                            table = table_name
                     mapping = lookup.get(table_key) if table_key else None
                     if mapping is None and "." in table_key:
                         # Permit an unqualified metadata key only when it is
@@ -448,7 +465,67 @@ def apply_identity_mapping(
                         ) or mapping.get("target")
 
                     target_expression = identity_rule.get("target")
-                    if options.get("identity_lookup") == "sequence_last_value":
+                    identity_lookup = options.get("identity_lookup")
+                    if identity_lookup in {
+                        "sequence_last_value",
+                        "dynamic_catalog_sequence",
+                    }:
+                        table_literal = (expression_match.groupdict().get("argument") or "").strip()
+                        if variable and table_literal.upper() == "NULL":
+                            statement.metadata = {
+                                **statement.metadata,
+                                "conversion_status": "mapped_identity_sequence_lookup",
+                                "identity_assignment": {
+                                    "kind": "ident_current_null",
+                                    "variable": variable,
+                                    "options": options,
+                                },
+                            }
+                            rewritten.append(statement)
+                            continue
+                        parsed_table = (
+                            table_literal[1:-1].replace("''", "'")
+                            if len(table_literal) >= 2
+                            else ""
+                        )
+                        if variable and parsed_table.strip():
+                            try:
+                                parse_table_catalog_parts(parsed_table)
+                                valid_table_ref = True
+                            except FunctionHandlerError:
+                                valid_table_ref = False
+                            if valid_table_ref and options.get("assignment_lookup_template"):
+                                statement.metadata = {
+                                    **statement.metadata,
+                                    "conversion_status": "mapped_identity_sequence_lookup",
+                                    "identity_assignment": {
+                                        "kind": "ident_current_lookup",
+                                        "variable": variable,
+                                        "table": parsed_table,
+                                        "options": options,
+                                    },
+                                }
+                                warnings.append({
+                                    "code": "IDENTITY_TABLE_WIDE_SEMANTIC_DIFFERENCE",
+                                    "identity_function": identity_name,
+                                    "construct": identity_name,
+                                    "table": parsed_table,
+                                    "source_variable": match.group("variable"),
+                                    "message": (
+                                        f"{identity_name} resolves {parsed_table!r} dynamically via "
+                                        "pg_catalog.pg_sequences.last_value for table-wide, "
+                                        "cross-session values (NULL when uninitialized); unowned "
+                                        "custom DEFAULT sequences and sequence cache increments differ."
+                                    ),
+                                    "location": (
+                                        str(statement.location)
+                                        if statement.location is not None
+                                        else "unknown"
+                                    ),
+                                })
+                                rewritten.append(statement)
+                                continue
+
                         field_name = options.get("sequence_metadata_field")
                         sequence_name = None
                         if isinstance(mapping, dict) and isinstance(field_name, str):
@@ -470,26 +547,140 @@ def apply_identity_mapping(
                             statement.metadata = {
                                 **statement.metadata,
                                 "conversion_status": "mapped_identity_sequence_lookup",
-                                "postgres_sql": (
-                                    target_template.replace("{variable}", variable)
-                                    .replace("{sequence_name}", sequence_name.strip())
-                                ),
+                                "identity_assignment": {
+                                    "kind": "ident_current_static",
+                                    "variable": variable,
+                                    "sequence_name": sequence_name.strip(),
+                                    "options": options,
+                                },
                             }
                             rewritten.append(statement)
                             continue
+
+                    if (
+                        dynamic_strategy in {"returning_first", "returning_only"}
+                        and previous_insert is not None
+                        and variable
+                        and isinstance(identity_column, str)
+                        and identity_column.strip()
+                        and not previous_insert.attributes.get("output_into")
+                        and not previous_insert.attributes.get("dml_output")
+                        and not re.search(
+                            r"\bRETURNING\b",
+                            str(previous_insert.metadata.get("postgres_sql") or ""),
+                            re.IGNORECASE,
+                        )
+                    ):
+                        captures = previous_insert.attributes.setdefault(
+                            "identity_returning", []
+                        )
+                        capture = {
+                            "column": identity_column.strip(),
+                            "variable": variable,
+                        }
+                        if capture not in captures:
+                            captures.append(capture)
+                        # Captured directly by INSERT ... RETURNING ... INTO.
+                        continue
+
+                    if (
+                        variable
+                        and dynamic_strategy == "trigger_aware_lastval"
+                        and identity_lookup is None
+                        and isinstance(target_expression, str)
+                        and target_expression.strip()
+                    ):
+                        table_ref = str(table).strip() if isinstance(table, str) and table.strip() else None
+                        if table_ref is not None:
+                            try:
+                                parse_table_catalog_parts(table_ref)
+                            except FunctionHandlerError:
+                                table_ref = None
+                        statement.metadata = {
+                            **statement.metadata,
+                            "conversion_status": "mapped_identity_trigger_aware_lastval",
+                            "identity_assignment": {
+                                "kind": "trigger_aware_identity",
+                                "variable": variable,
+                                "table": table_ref,
+                                "expression": target_expression.strip(),
+                                "options": options,
+                            },
+                        }
+                        warnings.append({
+                            "code": "IDENTITY_TRIGGER_SEMANTIC_DIFFERENCE",
+                            "identity_function": identity_name,
+                            "construct": identity_name,
+                            "table": str(table or "unknown"),
+                            "source_variable": match.group("variable"),
+                            "message": (
+                                f"{identity_name} resolves trigger-aware session identity from "
+                                "database metadata: uses LASTVAL() when an INSERT trigger exists, "
+                                "or CURRVAL() on the table identity sequence otherwise."
+                            ),
+                            "location": (
+                                str(statement.location)
+                                if statement.location is not None
+                                else "unknown"
+                            ),
+                        })
+                        rewritten.append(statement)
+                        continue
+
+                    fallback_target = options.get("fallback_target")
+                    if (
+                        variable
+                        and dynamic_strategy == "returning_first"
+                        and isinstance(fallback_target, str)
+                        and fallback_target.strip()
+                    ):
+                        statement.metadata = {
+                            **statement.metadata,
+                            "conversion_status": "mapped_identity_scope_fallback",
+                            "identity_assignment": {
+                                "kind": "guarded_fallback",
+                                "variable": variable,
+                                "identity_name": identity_name,
+                                "table": str(table or "target table"),
+                                "expression": fallback_target.strip(),
+                                "options": options,
+                            },
+                        }
+                        warnings.append({
+                            "code": "IDENTITY_SCOPE_FALLBACK_SEMANTIC_DIFFERENCE",
+                            "identity_function": identity_name,
+                            "construct": identity_name,
+                            "table": str(table or "unknown"),
+                            "source_variable": match.group("variable"),
+                            "message": (
+                                f"Could not resolve IDENTITY_COLUMN metadata for {table!r} to emit "
+                                "INSERT ... RETURNING; fell back to DB-configured guarded expression."
+                            ),
+                            "location": (
+                                str(statement.location)
+                                if statement.location is not None
+                                else "unknown"
+                            ),
+                        })
+                        rewritten.append(statement)
+                        continue
+
                     if (
                         variable
                         and dynamic_strategy == "lastval"
-                        and options.get("identity_lookup") is None
+                        and identity_lookup is None
                         and isinstance(target_expression, str)
                         and target_expression.strip()
                     ):
                         statement.metadata = {
                             **statement.metadata,
                             "conversion_status": "mapped_identity_value",
-                            "postgres_sql": (
-                                f"{variable} := {target_expression.strip()}"
-                            ),
+                            "identity_assignment": {
+                                "kind": "direct_expression",
+                                "variable": variable,
+                                "expression": target_expression.strip(),
+                                "options": options,
+                            },
                         }
                         rewritten.append(statement)
                         continue

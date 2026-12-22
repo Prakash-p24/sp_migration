@@ -15,7 +15,6 @@ from src.converters.mssql_to_postgres.dynamic_sql import (
     bind_dynamic_sql_parameters,
     decode_tsql_string_literal,
     rewrite_temp_table_references_in_literals,
-    rewrite_next_value_for,
 )
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
@@ -122,7 +121,7 @@ class MSSQLStatementConverter:
             self.function_handler_options["FORMAT"].setdefault(
                 "variable_types", self.variable_types
             )
-        for handler in ("TRY_CONVERT", "TRY_CAST"):
+        for handler in ("TRY_CONVERT", "TRY_CAST", "HASHBYTES"):
             if handler in self.function_handler_options:
                 self.function_handler_options[handler].setdefault(
                     "variable_types", self.variable_types
@@ -172,12 +171,6 @@ class MSSQLStatementConverter:
 
     def _translate_expression_with_handlers(self, expression: str) -> str:
         """Run handler-bearing procedural expressions through SQLGlot."""
-        try:
-            expression = rewrite_next_value_for(
-                expression, self.sequence_value_config
-            )
-        except ValueError as exc:
-            raise SQLFragmentTranslationError(str(exc)) from exc
         return transpile_tsql_expression_to_postgres(
             self._map_operator_text(expression),
             variable_names=self.variable_names,
@@ -187,6 +180,7 @@ class MSSQLStatementConverter:
             function_mappings=self.function_mappings,
             variable_types=self.variable_types,
             json_document_variables=self.json_document_variables,
+            sequence_value_config=self.sequence_value_config,
         )
 
     def convert(self, node: Statement) -> Statement:
@@ -935,12 +929,6 @@ class MSSQLStatementConverter:
             output_into = source.attributes.get("output_into")
             if statement_kind == StatementKind.UPDATE and isinstance(output_into, dict):
                 source_sql = output_into.get("source_sql_without_output", source_sql)
-            try:
-                source_sql = rewrite_next_value_for(
-                    source_sql, self.sequence_value_config
-                )
-            except ValueError as exc:
-                raise SQLFragmentTranslationError(str(exc)) from exc
             postgres_sql = transpile_tsql_statement_to_postgres(
                 self._map_operator_text(source_sql),
                 statement_kind.value.lower(),
@@ -953,6 +941,7 @@ class MSSQLStatementConverter:
                 json_document_variables=self.json_document_variables,
                 syntax_handlers=self.syntax_handlers,
                 syntax_handler_options=self.syntax_handler_options,
+                sequence_value_config=self.sequence_value_config,
                 remove_select_into=(
                     statement_kind == StatementKind.SELECT
                     and intent == SelectIntent.INTO_TABLE.value
@@ -1030,8 +1019,9 @@ class MSSQLStatementConverter:
                 **converted.metadata,
                 "sqlglot_fallback_reason": str(exc),
             }
-            if find_mapped_function_calls(
-                source.original_sql, self.function_handlers
+            if (
+                find_mapped_function_calls(source.original_sql, self.function_handlers)
+                or re.search(r"\bNEXT\s+VALUE\s+FOR\b", source.original_sql or "", re.IGNORECASE)
             ):
                 converted.metadata["semantic_function_translation_failed"] = True
             return False

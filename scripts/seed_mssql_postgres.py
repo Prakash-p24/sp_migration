@@ -442,23 +442,141 @@ MAPPINGS = [
     ('SYNTAX', 'ALTER VIEW', 'CREATE OR REPLACE VIEW', 'PATTERN', 'alter_view_handler', 90, {}),
     ('SYNTAX', '[identifier]', '"identifier"', 'PATTERN', 'identifier_handler', 90, {}),
     ('SYSTEM_VARIABLE', '@@IDENTITY', 'LASTVAL()', 'EXACT', 'identity_handler', 80, {
-        'note': 'Not always equivalent; prefer INSERT RETURNING',
+        'requires_review': True,
+        'semantic_difference': (
+            'SQL Server @@IDENTITY returns the last identity generated across all scopes '
+            'in the session (including triggers); PostgreSQL checks pg_trigger on the '
+            'inserted table to use LASTVAL() when INSERT triggers exist or CURRVAL() on '
+            'the table identity sequence otherwise.'
+        ),
         'handler_options': {
             'identity_assignment': True,
             'identity_mapping_category': 'IDENTITY_COLUMN',
-            'dynamic_strategy': 'lastval',
+            'identity_scope': 'session_global_trigger_aware',
+            'dynamic_strategy': 'trigger_aware_lastval',
+            'target_function': 'LASTVAL',
+            'sequence_function': 'CURRVAL',
+            'temp_schema_predicate': "tbl_ns.nspname LIKE 'pg_temp%'",
+            'qualified_schema_predicate': "tbl_ns.nspname = '{schema_lower}'",
+            'unqualified_schema_predicate': (
+                "tbl_ns.nspname NOT IN ('pg_catalog', 'information_schema') "
+                "AND tbl_ns.nspname NOT LIKE 'pg_temp%'"
+            ),
+            'unqualified_order_prefix': '(tbl_ns.nspname = CURRENT_SCHEMA) DESC, ',
+            'null_assignment_template': '{variable} := NULL',
+            'guarded_value_template': (
+                "BEGIN\n"
+                "    {variable} := {expression};\n"
+                "EXCEPTION\n"
+                "    WHEN object_not_in_prerequisite_state THEN\n"
+                "        {variable} := NULL;\n"
+                "END"
+            ),
+            'trigger_aware_template': (
+                "DECLARE\n"
+                "    _has_insert_trigger BOOLEAN := FALSE;\n"
+                "    _ident_seq REGCLASS;\n"
+                "BEGIN\n"
+                "    SELECT EXISTS (\n"
+                "        SELECT 1\n"
+                "        FROM pg_catalog.pg_trigger AS trg\n"
+                "        JOIN pg_catalog.pg_class AS tbl\n"
+                "          ON tbl.oid = trg.tgrelid\n"
+                "        JOIN pg_catalog.pg_namespace AS tbl_ns\n"
+                "          ON tbl_ns.oid = tbl.relnamespace\n"
+                "        WHERE tbl.relkind IN ('r', 'p')\n"
+                "          AND tbl.relname = '{table_lower}'\n"
+                "          AND {schema_predicate}\n"
+                "          AND NOT trg.tgisinternal\n"
+                "          AND trg.tgenabled <> 'D'\n"
+                "          AND (trg.tgtype & 4) <> 0\n"
+                "    )\n"
+                "    INTO _has_insert_trigger;\n"
+                "    IF _has_insert_trigger THEN\n"
+                "        BEGIN\n"
+                "            {variable} := {target_function}();\n"
+                "        EXCEPTION\n"
+                "            WHEN object_not_in_prerequisite_state THEN\n"
+                "                {variable} := NULL;\n"
+                "        END;\n"
+                "    ELSE\n"
+                "        SELECT seq.oid::regclass\n"
+                "        INTO _ident_seq\n"
+                "        FROM pg_catalog.pg_class AS tbl\n"
+                "        JOIN pg_catalog.pg_namespace AS tbl_ns\n"
+                "          ON tbl_ns.oid = tbl.relnamespace\n"
+                "        JOIN pg_catalog.pg_depend AS dep\n"
+                "          ON dep.refobjid = tbl.oid\n"
+                "         AND dep.refclassid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
+                "         AND dep.classid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
+                "         AND dep.deptype IN ('i', 'a')\n"
+                "        JOIN pg_catalog.pg_class AS seq\n"
+                "          ON seq.oid = dep.objid\n"
+                "         AND seq.relkind = 'S'\n"
+                "        WHERE tbl.relkind IN ('r', 'p')\n"
+                "          AND tbl.relname = '{table_lower}'\n"
+                "          AND {schema_predicate}\n"
+                "        ORDER BY {order_prefix}(dep.deptype = 'i') DESC, dep.refobjsubid\n"
+                "        LIMIT 1;\n"
+                "        IF _ident_seq IS NOT NULL THEN\n"
+                "            BEGIN\n"
+                "                {variable} := {sequence_function}(_ident_seq);\n"
+                "            EXCEPTION\n"
+                "                WHEN object_not_in_prerequisite_state THEN\n"
+                "                    {variable} := NULL;\n"
+                "            END;\n"
+                "        ELSE\n"
+                "            {variable} := NULL;\n"
+                "        END IF;\n"
+                "    END IF;\n"
+                "END"
+            ),
+            'comment_template': (
+                '-- @@IDENTITY checks pg_trigger on the inserted table: uses LASTVAL() '
+                'when an INSERT trigger exists (to capture trigger-generated identities), '
+                'or CURRVAL() on the table identity sequence otherwise (ignoring '
+                'non-identity standalone sequences).'
+            ),
         },
     }),
-    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', None, 90, {
+    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', 'identity_handler', 90, {
         'requires_review': False,
         'handler_options': {
             'identity_assignment': True,
             'identity_mapping_category': 'IDENTITY_COLUMN',
-            'dynamic_strategy': 'lastval',
+            'identity_scope': 'statement_returning',
+            'dynamic_strategy': 'returning_first',
+            'target_function': 'LASTVAL',
+            'fallback_target': 'LASTVAL()',
+            'guarded_value_template': (
+                "BEGIN\n"
+                "    {variable} := {expression};\n"
+                "EXCEPTION\n"
+                "    WHEN object_not_in_prerequisite_state THEN\n"
+                "        {variable} := NULL;\n"
+                "END"
+            ),
+            'comment_template': (
+                '-- {identity_name} fallback to LASTVAL(): no IDENTITY_COLUMN '
+                'metadata for {table}; LASTVAL() is session-scoped if triggers '
+                'increment other sequences.'
+            ),
         },
     }),
     ('IDENTITY_COLUMN', 'dbo.IdentityItems', 'ItemID', 'EXACT', None, 100, {
-        'sequence_name': 'identityitems_itemid_seq',
+        'sequence_name': 'dbo.identityitems_itemid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.ParentOrders', 'ParentID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.parentorders_parentid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.ChildItems', 'ChildID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.childitems_childid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.ImportLogs', 'LogID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.importlogs_logid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.JobTickets', 'TicketID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.jobtickets_ticketid_seq',
     }),
     ('SEQUENCE', 'dbo.SeqTagID', 'dbo.seqtagid', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', None, 90, {
@@ -1217,12 +1335,81 @@ MAPPINGS = [
         },
     }),
     ('SEQUENCE', 'IDENT_CURRENT()', 'sequence lookup strategy', 'PATTERN', 'ident_current_handler', 90, {
+        'requires_review': True,
+        'semantic_difference': (
+            'SQL Server IDENT_CURRENT(table) is table-wide and cross-session; PostgreSQL '
+            'resolves the table identity/serial sequence via pg_catalog.pg_sequences.last_value '
+            '(NULL when uninitialized), which is cross-session but differs for unowned '
+            'custom DEFAULT sequences or cached sequence gaps.'
+        ),
         'handler_options': {
             'identity_assignment': True,
-            'identity_lookup': 'sequence_last_value',
+            'identity_lookup': 'dynamic_catalog_sequence',
             'identity_mapping_category': 'IDENTITY_COLUMN',
             'sequence_metadata_field': 'sequence_name',
+            'null_target_type': 'BIGINT',
+            'null_assignment_template': '{variable} := NULL',
+            'temp_schema_predicate': "tbl_ns.nspname LIKE 'pg_temp%'",
+            'qualified_schema_predicate': "tbl_ns.nspname = '{schema_lower}'",
+            'unqualified_schema_predicate': (
+                "tbl_ns.nspname NOT IN ('pg_catalog', 'information_schema') "
+                "AND tbl_ns.nspname NOT LIKE 'pg_temp%'"
+            ),
+            'unqualified_order_prefix': '(tbl_ns.nspname = CURRENT_SCHEMA) DESC, ',
             'target_template': 'SELECT last_value INTO {variable} FROM {sequence_name}',
+            'scalar_lookup_template': (
+                "SELECT CAST(s.last_value AS BIGINT)\n"
+                "FROM pg_catalog.pg_class AS tbl\n"
+                "JOIN pg_catalog.pg_namespace AS tbl_ns\n"
+                "  ON tbl_ns.oid = tbl.relnamespace\n"
+                "JOIN pg_catalog.pg_depend AS dep\n"
+                "  ON dep.refobjid = tbl.oid\n"
+                " AND dep.refclassid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
+                " AND dep.classid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
+                " AND dep.deptype IN ('i', 'a')\n"
+                "JOIN pg_catalog.pg_class AS seq\n"
+                "  ON seq.oid = dep.objid\n"
+                " AND seq.relkind = 'S'\n"
+                "JOIN pg_catalog.pg_namespace AS seq_ns\n"
+                "  ON seq_ns.oid = seq.relnamespace\n"
+                "JOIN pg_catalog.pg_sequences AS s\n"
+                "  ON s.schemaname = seq_ns.nspname\n"
+                " AND s.sequencename = seq.relname\n"
+                "WHERE tbl.relkind IN ('r', 'p')\n"
+                "  AND tbl.relname = '{table_lower}'\n"
+                "  AND {schema_predicate}\n"
+                "ORDER BY {order_prefix}(dep.deptype = 'i') DESC, dep.refobjsubid\n"
+                "LIMIT 1"
+            ),
+            'assignment_lookup_template': (
+                "SELECT s.last_value\n"
+                "INTO {variable}\n"
+                "FROM pg_catalog.pg_class AS tbl\n"
+                "JOIN pg_catalog.pg_namespace AS tbl_ns\n"
+                "  ON tbl_ns.oid = tbl.relnamespace\n"
+                "JOIN pg_catalog.pg_depend AS dep\n"
+                "  ON dep.refobjid = tbl.oid\n"
+                " AND dep.refclassid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
+                " AND dep.classid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
+                " AND dep.deptype IN ('i', 'a')\n"
+                "JOIN pg_catalog.pg_class AS seq\n"
+                "  ON seq.oid = dep.objid\n"
+                " AND seq.relkind = 'S'\n"
+                "JOIN pg_catalog.pg_namespace AS seq_ns\n"
+                "  ON seq_ns.oid = seq.relnamespace\n"
+                "JOIN pg_catalog.pg_sequences AS s\n"
+                "  ON s.schemaname = seq_ns.nspname\n"
+                " AND s.sequencename = seq.relname\n"
+                "WHERE tbl.relkind IN ('r', 'p')\n"
+                "  AND tbl.relname = '{table_lower}'\n"
+                "  AND {schema_predicate}\n"
+                "ORDER BY {order_prefix}(dep.deptype = 'i') DESC, dep.refobjsubid\n"
+                "LIMIT 1"
+            ),
+            'comment_template': (
+                '-- IDENT_CURRENT resolves the table identity/serial sequence '
+                'dynamically across sessions via pg_catalog.pg_sequences.'
+            ),
         },
     }),
     ('SEQUENCE', 'sp_sequence_get_range', 'sequence range strategy', 'PATTERN', 'sequence_range_handler', 80, {}),

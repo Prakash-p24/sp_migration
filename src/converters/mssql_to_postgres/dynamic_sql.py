@@ -177,6 +177,58 @@ def rewrite_temp_table_references_in_literals(sql: str) -> str:
     return "".join(result)
 
 
+def resolve_sequence_nextval_sql(
+    source_name: str, config: dict | None
+) -> str:
+    """Resolve one SQL Server sequence name to its configured PostgreSQL nextval() call."""
+    options = config.get("options", {}) if isinstance(config, dict) else {}
+    mappings = config.get("mappings", {}) if isinstance(config, dict) else {}
+    if not isinstance(options, dict) or not options.get("sequence_value"):
+        raise ValueError(
+            "No active PostgreSQL database mapping is configured for NEXT VALUE FOR."
+        )
+    target_template = options.get("target_template")
+    if (
+        not isinstance(target_template, str)
+        or "{sequence_name}" not in target_template
+    ):
+        raise ValueError(
+            "The NEXT VALUE FOR mapping requires a target_template containing "
+            "{sequence_name}."
+        )
+    cleaned_source = re.sub(r"\s+", "", re.sub(r'[\[\]"]', "", source_name))
+    source_key = cleaned_source.casefold()
+    mapping = next(
+        (
+            value
+            for name, value in mappings.items()
+            if re.sub(r"\s+", "", re.sub(r'[\[\]"]', "", name)).casefold()
+            == source_key
+        ),
+        None,
+    )
+    target_name = mapping.get("target") if isinstance(mapping, dict) else None
+    if target_name is not None:
+        if not isinstance(target_name, str) or not re.fullmatch(
+            r"[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*", target_name.strip()
+        ):
+            raise ValueError(
+                f"No valid PostgreSQL sequence mapping is configured for {cleaned_source!r}."
+            )
+        resolved = target_name.strip()
+    elif re.fullmatch(
+        r"[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*){0,2}", cleaned_source
+    ):
+        # No explicit rename row exists in SEQUENCE mappings; derive the
+        # lowercase PostgreSQL identifier directly from the validated name.
+        resolved = cleaned_source.lower()
+    else:
+        raise ValueError(
+            f"No valid PostgreSQL sequence mapping is configured for {cleaned_source!r}."
+        )
+    return target_template.replace("{sequence_name}", resolved)
+
+
 def rewrite_next_value_for(sql: str, config: dict | None) -> str:
     """Rewrite configured T-SQL sequence references outside literals/comments."""
     sequence_pattern = re.compile(
@@ -186,38 +238,9 @@ def rewrite_next_value_for(sql: str, config: dict | None) -> str:
         r"(?:\s*\.\s*(?:\[(?:[^\]]|\]\])+\]|"
         r'"(?:""|[^"])+"|[A-Za-z_][\w$]*))*)'
     )
-    options = config.get("options", {}) if isinstance(config, dict) else {}
-    mappings = config.get("mappings", {}) if isinstance(config, dict) else {}
-    target_template = options.get("target_template") if isinstance(options, dict) else None
 
     def replace(match: re.Match[str]) -> str:
-        source_name = re.sub(r'[\[\]"]', "", match.group("sequence"))
-        source_key = re.sub(r"\s+", "", source_name).casefold()
-        mapping = next(
-            (
-                value
-                for name, value in mappings.items()
-                if re.sub(r"\s+", "", re.sub(r'[\[\]"]', "", name)).casefold()
-                == source_key
-            ),
-            None,
-        )
-        target_name = mapping.get("target") if isinstance(mapping, dict) else None
-        if not isinstance(target_name, str) or not re.fullmatch(
-            r"[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*", target_name.strip()
-        ):
-            raise ValueError(
-                f"No valid PostgreSQL sequence mapping is configured for {source_name!r}."
-            )
-        if (
-            not isinstance(target_template, str)
-            or "{sequence_name}" not in target_template
-        ):
-            raise ValueError(
-                "The NEXT VALUE FOR mapping requires a target_template containing "
-                "{sequence_name}."
-            )
-        return target_template.replace("{sequence_name}", target_name.strip())
+        return resolve_sequence_nextval_sql(match.group("sequence"), config)
 
     result = []
     index = 0
