@@ -236,20 +236,79 @@ def _split_top_level_commas(text: str) -> list[str]:
 
 
 def _split_top_level_semicolons(text: str) -> list[str]:
-    """Split SQL statements on semicolons outside single-quoted string literals."""
+    """Split SQL statements on semicolons outside string literals and comments."""
     parts: list[str] = []
     current: list[str] = []
     in_single = False
+    in_double = False
+    in_line_comment = False
+    block_comment_depth = 0
     i = 0
-    while i < len(text):
+    n = len(text)
+    while i < n:
         ch = text[i]
-        if ch == "'":
-            if in_single and i + 1 < len(text) and text[i + 1] == "'":
-                current.append("''")
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            current.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if block_comment_depth > 0:
+            if ch == "/" and nxt == "*":
+                current.append("/*")
+                block_comment_depth += 1
                 i += 2
                 continue
-            in_single = not in_single
-        if ch == ";" and not in_single:
+            if ch == "*" and nxt == "/":
+                current.append("*/")
+                block_comment_depth -= 1
+                i += 2
+                continue
+            current.append(ch)
+            i += 1
+            continue
+        if in_single:
+            current.append(ch)
+            if ch == "'":
+                if nxt == "'":
+                    current.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            current.append(ch)
+            if ch == '"':
+                if nxt == '"':
+                    current.append('"')
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            current.append("--")
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            current.append("/*")
+            block_comment_depth = 1
+            i += 2
+            continue
+        if ch == "'":
+            current.append(ch)
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            current.append(ch)
+            in_double = True
+            i += 1
+            continue
+        if ch == ";":
             stmt = "".join(current).strip()
             if stmt:
                 parts.append(stmt)

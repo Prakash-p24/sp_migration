@@ -354,7 +354,10 @@ def transpile_tsql_statement_to_postgres(
                 + ", ".join(sorted(missed_handlers))
             )
         statements = [
-            expression.sql(dialect="postgres", unsupported_level=ErrorLevel.RAISE)
+            _render_switchoffset_comments(
+                expression,
+                expression.sql(dialect="postgres", unsupported_level=ErrorLevel.RAISE),
+            )
             for expression in expressions
         ]
     except SQLFragmentTranslationError:
@@ -375,6 +378,29 @@ def transpile_tsql_statement_to_postgres(
         _ensure_no_unhandled_returning(postgres_sql)
     return postgres_sql
 
+    
+def _render_switchoffset_comments(expression, rendered: str) -> str:
+    """Place SWITCHOFFSET notes immediately around their select expression."""
+    for node in expression.walk():
+        comments = node.meta.get("switchoffset_comments")
+        if not isinstance(comments, dict):
+            continue
+        active_sql = node.sql(dialect="postgres")
+        if not active_sql or active_sql not in rendered:
+            continue
+        prefix = (
+            f"\n         /* {comments['active']} */\n         "
+            if comments.get("active")
+            else ""
+        )
+        suffix = ""
+        if comments.get("alternative"):
+            suffix = (
+                f" /* {comments['alternative']}\n"
+                f"   {comments['alternative_sql']} */"
+            )
+        rendered = rendered.replace(active_sql, prefix + active_sql + suffix, 1)
+    return rendered
 
 def _rewrite_simple_delete_top(sql: str) -> str:
     """Rewrite simple DELETE TOP before SQLGlot can misparse TOP as a table alias."""

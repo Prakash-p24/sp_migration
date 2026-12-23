@@ -189,7 +189,7 @@ class MSSQLStatementConverter:
         if isinstance(converted, UnsupportedStatement):
             converted.attributes = deepcopy(node.attributes)
             source_sql = node.original_sql or node.attributes.get("source_sql")
-            if self._map_throw_statement(node, converted):
+            if self._map_throw_statement(node, converted) or self._map_raiserror_statement(node, converted):
                 pass
             elif source_sql:
                 try:
@@ -317,6 +317,35 @@ class MSSQLStatementConverter:
         converted.else_body = [self.convert(item) for item in node.else_body]
         return converted
 
+    def _translate_scalar_fragment(self, fragment: str, converted: Statement) -> str | None:
+        """Translate a single scalar T-SQL expression fragment via SELECT wrapper."""
+        try:
+            translated_query = transpile_tsql_statement_to_postgres(
+                f"SELECT {fragment}",
+                "select",
+                variable_names=self.variable_names,
+                function_mappings=self.function_mappings,
+                variable_types=self.variable_types,
+                function_handlers=self.function_handlers,
+                datatype_mappings=self.datatype_mappings,
+                function_handler_options=self.function_handler_options,
+                json_document_variables=self.json_document_variables,
+            )
+        except SQLFragmentTranslationError as exc:
+            converted.metadata = {
+                **converted.metadata,
+                "conversion_status": "unsupported",
+                "sqlglot_fallback_reason": str(exc),
+            }
+            return None
+
+        match = re.fullmatch(
+            r"\s*SELECT\s+(.+?)\s*;?\s*",
+            translated_query,
+            re.IGNORECASE | re.DOTALL,
+        )
+        return match.group(1).strip() if match else None
+
     def _map_throw_statement(
         self, source: Statement, converted: Statement
     ) -> bool:
@@ -345,41 +374,129 @@ class MSSQLStatementConverter:
             message = source.attributes.get("throw_message")
             if not isinstance(message, str) or not message.strip():
                 return False
-            try:
-                translated_query = transpile_tsql_statement_to_postgres(
-                    f"SELECT {message}",
-                    "select",
-                    variable_names=self.variable_names,
-                    function_mappings=self.function_mappings,
-                    variable_types=self.variable_types,
-                    function_handlers=self.function_handlers,
-                    datatype_mappings=self.datatype_mappings,
-                    function_handler_options=self.function_handler_options,
-                    json_document_variables=self.json_document_variables,
-                )
-            except SQLFragmentTranslationError as exc:
-                converted.metadata = {
-                    **converted.metadata,
-                    "conversion_status": "unsupported",
-                    "sqlglot_fallback_reason": str(exc),
-                }
-                return True
-
-            match = re.fullmatch(
-                r"\s*SELECT\s+(.+?)\s*;?\s*",
-                translated_query,
-                re.IGNORECASE | re.DOTALL,
-            )
-            if match is None:
-                return False
-            postgres_sql = (
-                f"{options['new_error_target']} = {match.group(1).strip()}"
-            )
+            translated = self._translate_scalar_fragment(message, converted)
+            if translated is None:
+                return converted.metadata.get("conversion_status") == "unsupported"
+            postgres_sql = f"{options['new_error_target']} = {translated}"
 
         converted.metadata = {
             **converted.metadata,
             "conversion_status": "mapped_by_database_handler",
             "postgres_sql": postgres_sql,
+        }
+        return True
+
+    def _map_raiserror_statement(
+        self, source: Statement, converted: Statement
+    ) -> bool:
+        """Translate SQL Server RAISERROR using its database mapping metadata."""
+        if getattr(source, "parser_rule", None) != "Raiseerror_statementContext":
+            return False
+
+        rule = self.syntax_metadata.get("RAISERROR", {})
+        options = rule.get("handler_options", {})
+        handler_name = rule.get("handler_name")
+        if (
+            not isinstance(handler_name, str)
+            or handler_name.casefold() != "raiserror_handler"
+            or not isinstance(options, dict)
+        ):
+            return False
+
+        exception_target = options.get("exception_target")
+        notice_target = options.get("notice_target")
+        placeholder = options.get("message_placeholder")
+        spec_pattern = options.get("printf_specifier_pattern")
+        if (
+            not isinstance(exception_target, str)
+            or not isinstance(notice_target, str)
+            or not isinstance(placeholder, str)
+            or not isinstance(spec_pattern, str)
+        ):
+            return False
+
+        attrs = source.attributes
+        if attrs.get("raiserror_is_legacy") or attrs.get("raiserror_is_msg_id"):
+            return False
+        unsupported_with = {
+            str(item).upper() for item in options.get("unsupported_with_options", [])
+        }
+        if any(str(opt).upper() in unsupported_with for opt in attrs.get("raiserror_with_options", [])):
+            return False
+
+        severity_raw = str(attrs.get("raiserror_severity") or "").strip()
+        if not re.fullmatch(r"\d+", severity_raw):
+            return False
+        severity = int(severity_raw)
+        notice_max = int(options.get("notice_max_severity", 10))
+        exc_min = int(options.get("exception_min_severity", 11))
+        exc_max = int(options.get("exception_max_severity", 18))
+        if severity <= notice_max:
+            target_cmd = notice_target.strip()
+            raises_exception = False
+        elif exc_min <= severity <= exc_max:
+            target_cmd = exception_target.strip()
+            raises_exception = True
+        else:
+            return False
+
+        raw_args = attrs.get("raiserror_args", [])
+        translated_args: list[str] = []
+        for arg in raw_args:
+            translated_arg = self._translate_scalar_fragment(str(arg), converted)
+            if translated_arg is None:
+                return converted.metadata.get("conversion_status") == "unsupported"
+            translated_args.append(translated_arg)
+
+        msg = str(attrs.get("raiserror_message") or "").strip()
+        if not msg:
+            return False
+        if msg.upper().startswith("N'") and msg.endswith("'"):
+            msg_body = msg[2:-1].replace("''", "'")
+            is_literal = True
+        elif msg.startswith("'") and msg.endswith("'"):
+            msg_body = msg[1:-1].replace("''", "'")
+            is_literal = True
+        else:
+            msg_body = ""
+            is_literal = False
+
+        if is_literal:
+            placeholder_count = 0
+            combined = re.compile(rf"%%|{spec_pattern}|%")
+
+            def _replace_token(match_obj: re.Match[str]) -> str:
+                nonlocal placeholder_count
+                token = match_obj.group(0)
+                if token == "%%":
+                    return "%%"
+                if token == "%":
+                    return "%%"
+                placeholder_count += 1
+                return placeholder
+
+            pg_format = combined.sub(_replace_token, msg_body)
+            if placeholder_count != len(translated_args):
+                return False
+            escaped_format = pg_format.replace("'", "''")
+            postgres_sql = (
+                f"{target_cmd} '{escaped_format}', {', '.join(translated_args)}"
+                if translated_args
+                else f"{target_cmd} '{escaped_format}'"
+            )
+        else:
+            if translated_args:
+                return False
+            translated_msg = self._translate_scalar_fragment(msg, converted)
+            if translated_msg is None:
+                return converted.metadata.get("conversion_status") == "unsupported"
+            postgres_sql = f"{target_cmd} '{placeholder}', {translated_msg}"
+
+        converted.metadata = {
+            **converted.metadata,
+            "conversion_status": "mapped_by_database_handler",
+            "postgres_sql": postgres_sql,
+            "raiserror_raises_exception": raises_exception,
         }
         return True
 
@@ -857,7 +974,13 @@ class MSSQLStatementConverter:
             return False
 
         option = directive_match.group("option").upper()
-        directive_keys: list[str] = [f"SET {option}", option]
+        normalized_directive = " ".join(source_sql.strip().rstrip(";").split())
+        normalized_tokens = normalized_directive.upper().split()
+        directive_keys: list[str] = [
+            " ".join(normalized_tokens[:idx])
+            for idx in range(len(normalized_tokens), 1, -1)
+        ]
+        directive_keys.append(option)
         state_match = re.search(
             r"\b(ON|OFF)\s*$",
             directive_match.group("rest"),
@@ -865,6 +988,7 @@ class MSSQLStatementConverter:
         )
         if state_match:
             directive_keys.append(f"{option} {state_match.group(1).upper()}")
+        directive_keys = list(dict.fromkeys(directive_keys))
 
         for key in directive_keys:
             rule_metadata = self.syntax_metadata.get(key, {})
@@ -885,6 +1009,50 @@ class MSSQLStatementConverter:
                 converted.metadata = {
                     **metadata,
                 }
+                return True
+
+            handler_options = rule_metadata.get("handler_options", {})
+            value_mappings = (
+                handler_options.get("value_mappings")
+                if isinstance(handler_options, dict)
+                else None
+            )
+            target_template = (
+                handler_options.get("target_template")
+                if isinstance(handler_options, dict)
+                else None
+            )
+            if isinstance(target_template, str) and isinstance(value_mappings, dict):
+                prefix = " ".join(
+                    str(handler_options.get("directive_prefix") or key).split()
+                ).upper()
+                if normalized_directive.upper().startswith(prefix):
+                    remainder = normalized_directive[len(prefix):].strip()
+                else:
+                    remainder = directive_match.group("rest").strip()
+                remainder_key = " ".join(remainder.split()).upper()
+                normalized_values = {
+                    " ".join(str(k).split()).upper(): str(v).strip()
+                    for k, v in value_mappings.items()
+                }
+                mapped_value = normalized_values.get(remainder_key)
+                if mapped_value is not None:
+                    converted.metadata = {
+                        **converted.metadata,
+                        "conversion_status": "mapped_set_option",
+                        "postgres_sql": target_template.format(
+                            value=mapped_value
+                        ).strip().rstrip(";"),
+                        "set_directive_rule": key,
+                        "set_directive_options": dict(handler_options),
+                    }
+                else:
+                    converted.metadata = {
+                        **converted.metadata,
+                        "conversion_status": "unmapped_set_option_value",
+                        "set_directive_rule": key,
+                        "set_directive_options": dict(handler_options),
+                    }
                 return True
 
         return False

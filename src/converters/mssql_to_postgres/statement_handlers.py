@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, is_dataclass
 import re
+from typing import Any
 
 from src.converters.mssql_to_postgres.function_handlers import (
     FunctionHandlerError,
@@ -21,6 +22,7 @@ class MappingActionPlan:
     guarded_statement_actions: list[dict[str, str]]
     warnings: list[dict[str, str]]
     transaction_depth_trackers: list[dict[str, str]] = field(default_factory=list)
+    error_status_guards: list[dict[str, Any]] = field(default_factory=list)
     guarded_statement_rewrite_applied: bool = False
     unapplied_required_guards: list[str] = field(default_factory=list)
 
@@ -89,6 +91,7 @@ def prepare_mapping_actions(
                     "replace_source_value",
                     "capture_diagnostics",
                     "track_transaction_depth",
+                    "convert_error_status_guard",
                 }:
                     warnings.append(_action_warning(
                         category, source_value, f"unsupported handler action: {action!r}"
@@ -139,6 +142,39 @@ def prepare_mapping_actions(
     }
     bindings = {}
     generated_declarations = []
+    error_status_guards = []
+    for category, source_value, action in active_actions:
+        if action["type"] != "convert_error_status_guard":
+            continue
+        nonzero_patterns = action.get("nonzero_patterns", [])
+        zero_patterns = action.get("zero_patterns", [])
+        if not isinstance(nonzero_patterns, list) or not isinstance(zero_patterns, list):
+            warnings.append(_action_warning(
+                category,
+                source_value,
+                "convert_error_status_guard requires nonzero_patterns and zero_patterns",
+            ))
+            continue
+        try:
+            compiled_nonzero = [re.compile(str(p), re.IGNORECASE) for p in nonzero_patterns]
+            compiled_zero = [re.compile(str(p), re.IGNORECASE) for p in zero_patterns]
+        except re.error as exc:
+            warnings.append(_action_warning(
+                category, source_value, f"invalid convert_error_status_guard regex: {exc}"
+            ))
+            continue
+        omit_actions = {
+            str(item).strip().upper()
+            for item in (action.get("omit_tx_actions_in_guard") or ["BEGIN", "COMMIT", "ROLLBACK"])
+        }
+        error_status_guards.append({
+            "source_value": str(action.get("source_value") or source_value),
+            "nonzero_patterns": compiled_nonzero,
+            "zero_patterns": compiled_zero,
+            "exception_clause": str(action.get("exception_clause") or "EXCEPTION WHEN OTHERS THEN"),
+            "omit_tx_actions": omit_actions,
+        })
+
     for category, source_value, action in active_actions:
         if action["type"] != "declare_variable":
             continue
@@ -170,7 +206,7 @@ def prepare_mapping_actions(
     depth_trackers = []
     for category, source_value, action in active_actions:
         action_type = action["type"]
-        if action_type == "declare_variable":
+        if action_type in {"declare_variable", "convert_error_status_guard"}:
             continue
         logical_name = str(action.get("target_variable", "")).removeprefix("@").strip()
         actual_name = bindings.get((source_value.upper(), logical_name.casefold()))
@@ -240,6 +276,7 @@ def prepare_mapping_actions(
         guarded_statement_actions=guarded_statement_actions,
         warnings=warnings,
         transaction_depth_trackers=depth_trackers,
+        error_status_guards=error_status_guards,
     )
 
 
@@ -276,6 +313,9 @@ def apply_mapping_actions(statements, plan: MappingActionPlan, variable_names, *
                 and guard_source not in plan.unapplied_required_guards
             ):
                 plan.unapplied_required_guards.append(guard_source)
+
+    if plan.error_status_guards:
+        statements, _ = _apply_error_status_guards(statements, plan.error_status_guards)
 
     for source_value, target in plan.replacements:
         _rewrite_source_value(statements, source_value, target)
@@ -494,7 +534,7 @@ def apply_identity_mapping(
                                 valid_table_ref = True
                             except FunctionHandlerError:
                                 valid_table_ref = False
-                            if valid_table_ref and options.get("assignment_lookup_template"):
+                            if valid_table_ref and options.get("sequences_catalog"):
                                 statement.metadata = {
                                     **statement.metadata,
                                     "conversion_status": "mapped_identity_sequence_lookup",
@@ -1329,6 +1369,192 @@ def _action_warning(category: str, source_value: str, message: str) -> dict[str,
         "category": category,
         "message": message,
     }
+
+
+def _is_error_guard_wrappable(statement: Statement) -> bool:
+    if statement.metadata.get("skip_generation"):
+        return False
+    if statement.statement_type in {StatementKind.DECLARE, StatementKind.TRANSACTION}:
+        return False
+    if (
+        statement.statement_type == StatementKind.EXCEPTION
+        and statement.attributes.get("handler_type") == "ERROR_STATUS_GUARD"
+    ):
+        return False
+    return True
+
+
+def _rewrite_unquoted_regex(value: str, pattern: re.Pattern, replacement: str) -> str:
+    protected = re.compile(
+        r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\[(?:[^\]]|\]\])*\]"
+        r"|--[^\r\n]*|/\*[\s\S]*?\*/"
+    )
+    quoted = protected.findall(value)
+    parts = protected.split(value)
+    result = []
+    for index, part in enumerate(parts):
+        result.append(pattern.sub(lambda _: replacement, part) if index % 2 == 0 else part)
+        if index < len(quoted):
+            result.append(quoted[index])
+    return "".join(result)
+
+
+def _tx_statement_action(statement: Statement) -> str:
+    if statement.statement_type != StatementKind.TRANSACTION:
+        return ""
+    action = str(statement.attributes.get("tx_action", "")).upper()
+    if action:
+        return action
+    sql = str(
+        statement.attributes.get("source_sql") or statement.original_sql or ""
+    ).strip().upper()
+    for token in ("BEGIN", "COMMIT", "ROLLBACK", "SAVE"):
+        if re.match(rf"^\s*{token}\b", sql):
+            return token
+    return ""
+
+
+def _unwrap_and_strip_tx_in_branch(
+    statements: list[Statement], omit_tx_actions: set[str]
+) -> tuple[list[Statement], bool]:
+    """Flatten block wrappers in an @@ERROR branch and omit explicit COMMIT/ROLLBACK."""
+    kept: list[Statement] = []
+    saw_rollback = False
+    for stmt in statements:
+        if stmt.statement_type == StatementKind.BLOCK:
+            inner, inner_rb = _unwrap_and_strip_tx_in_branch(stmt.body, omit_tx_actions)
+            kept.extend(inner)
+            saw_rollback = saw_rollback or inner_rb
+            continue
+        if stmt.statement_type == StatementKind.TRANSACTION:
+            act = _tx_statement_action(stmt)
+            if act == "ROLLBACK":
+                saw_rollback = True
+            if act in omit_tx_actions:
+                continue
+        kept.append(stmt)
+    return kept, saw_rollback
+
+
+def _match_error_status_condition(condition: str, guards: list[dict[str, Any]]) -> tuple[str, dict[str, Any]] | None:
+    stripped = condition.strip()
+    if not stripped:
+        return None
+    for guard in guards:
+        for kind, patterns in (
+            ("nonzero", guard["nonzero_patterns"]),
+            ("zero", guard["zero_patterns"]),
+        ):
+            for pat in patterns:
+                if pat.fullmatch(stripped):
+                    return kind, guard
+    return None
+
+
+def _apply_error_status_guards(statements, guards):
+    """Convert zero/non-zero IF @@ERROR checks into PostgreSQL BEGIN ... EXCEPTION blocks."""
+    matched_any = False
+
+    def rewrite_list(items: list[Statement]) -> list[Statement]:
+        nonlocal matched_any
+        result: list[Statement] = []
+        tx_begin_stack: list[int] = []
+        idx = 0
+        while idx < len(items):
+            stmt = items[idx]
+            if stmt.body:
+                stmt.body = rewrite_list(stmt.body)
+            if stmt.else_body:
+                stmt.else_body = rewrite_list(stmt.else_body)
+            if isinstance(stmt.attributes.get("catch_body"), list):
+                stmt.attributes["catch_body"] = rewrite_list(stmt.attributes["catch_body"])
+
+            tx_act = _tx_statement_action(stmt)
+            if tx_act == "BEGIN":
+                tx_begin_stack.append(len(result))
+                result.append(stmt)
+                idx += 1
+                continue
+            if tx_act in {"COMMIT", "ROLLBACK"} and tx_begin_stack:
+                tx_begin_stack.pop()
+                result.append(stmt)
+                idx += 1
+                continue
+
+            if stmt.statement_type == StatementKind.IF and result:
+                cond = str(stmt.attributes.get("condition") or stmt.original_sql or "")
+                matched = _match_error_status_condition(cond, guards)
+                if matched is not None:
+                    kind, guard = matched
+                    omit_actions = guard["omit_tx_actions"]
+                    if tx_begin_stack:
+                        span_start = tx_begin_stack[-1]
+                        candidate_span = result[span_start:]
+                        guarded_stmts = [
+                            s for s in candidate_span
+                            if not (
+                                s.statement_type == StatementKind.TRANSACTION
+                                and _tx_statement_action(s) in omit_actions
+                            )
+                        ]
+                        has_executable = any(
+                            _is_error_guard_wrappable(s) for s in guarded_stmts
+                        )
+                        if has_executable:
+                            tx_begin_stack.pop()
+                            result = result[:span_start]
+                        else:
+                            guarded_stmts = []
+                    elif _is_error_guard_wrappable(result[-1]):
+                        guarded_stmts = [result.pop()]
+                    else:
+                        guarded_stmts = []
+
+                    if guarded_stmts:
+                        matched_any = True
+                        error_raw = stmt.body if kind == "nonzero" else stmt.else_body
+                        success_raw = stmt.else_body if kind == "nonzero" else stmt.body
+                        catch_body, saw_rollback = _unwrap_and_strip_tx_in_branch(
+                            error_raw, omit_actions
+                        )
+                        success_body, _ = _unwrap_and_strip_tx_in_branch(
+                            success_raw, omit_actions
+                        )
+                        next_idx = idx + 1
+                        if (
+                            next_idx < len(items)
+                            and _tx_statement_action(items[next_idx]) == "COMMIT"
+                        ):
+                            trailing = [
+                                t for t in items[next_idx + 1 :]
+                                if t.statement_type not in {StatementKind.DECLARE, StatementKind.RETURN}
+                                and not t.metadata.get("skip_generation")
+                            ]
+                            if not trailing:
+                                next_idx += 1
+
+                        guard_meta: dict[str, Any] = {}
+                        if saw_rollback:
+                            guard_meta["guard_had_rollback"] = True
+                        result.append(Statement(
+                            statement_type=StatementKind.EXCEPTION,
+                            attributes={
+                                "handler_type": "ERROR_STATUS_GUARD",
+                                "exception_clause": guard["exception_clause"],
+                                "catch_body": catch_body,
+                            },
+                            body=[*guarded_stmts, *success_body],
+                            location=guarded_stmts[0].location,
+                            metadata=guard_meta,
+                        ))
+                        idx = next_idx
+                        continue
+
+            result.append(stmt)
+            idx += 1
+        return result
+
+    return rewrite_list(statements), matched_any
 
 
 def _replace_source_text(value: str, source_value: str, target: str) -> str:

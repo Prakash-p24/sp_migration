@@ -1849,3 +1849,212 @@ def test_pg_version_compatibility_update_returning_old_new_and_local_temp_repeat
     except Exception:
         pg_conn.rollback()
         raise
+
+
+def test_transaction_isolation_level_conversion_and_live_execution(pg_conn):
+    """DB-driven SET TRANSACTION ISOLATION LEVEL converts cleanly and blocks incompatible contexts."""
+    _, sql_serializable = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_iso_serializable
+            @AccountID INT,
+            @Delta DECIMAL(12, 2)
+        AS
+        BEGIN
+            SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.accounts
+            SET balance = balance + @Delta
+            WHERE accountid = @AccountID;
+            COMMIT TRANSACTION;
+        END;
+        """
+    )
+    assert "COMMIT;" in sql_serializable
+    assert "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;" in sql_serializable
+
+    _, sql_snapshot = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_iso_snapshot AS
+        BEGIN
+            SET TRANSACTION ISOLATION LEVEL SNAPSHOT;
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.accounts SET balance = balance + 1 WHERE accountid = 1;
+            COMMIT TRANSACTION;
+        END;
+        """
+    )
+    assert "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;" in sql_snapshot
+
+    _, sql_read_uncommitted = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_iso_read_uncommitted AS
+        BEGIN
+            SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.accounts SET balance = balance + 1 WHERE accountid = 1;
+            COMMIT TRANSACTION;
+        END;
+        """
+    )
+    assert "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;" in sql_read_uncommitted
+
+    for label, bad_sql, expected_reason in (
+        (
+            "cursor",
+            """
+            CREATE PROCEDURE _tx_ctx_suite.sp_iso_cursor AS
+            BEGIN
+                SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+                SELECT accountid, balance FROM _tx_ctx_suite.accounts;
+            END;
+            """,
+            "ISOLATION_LEVEL_CURSOR_CONFLICT",
+        ),
+        (
+            "subtransaction",
+            """
+            CREATE PROCEDURE _tx_ctx_suite.sp_iso_try AS
+            BEGIN
+                BEGIN TRY
+                    SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+                    UPDATE _tx_ctx_suite.accounts SET balance = balance + 1 WHERE accountid = 1;
+                END TRY
+                BEGIN CATCH
+                    THROW;
+                END CATCH;
+            END;
+            """,
+            "ISOLATION_LEVEL_SUBTRANSACTION_UNSUPPORTED",
+        ),
+        (
+            "after_dml",
+            """
+            CREATE PROCEDURE _tx_ctx_suite.sp_iso_after_dml AS
+            BEGIN
+                UPDATE _tx_ctx_suite.accounts SET balance = balance + 1 WHERE accountid = 1;
+                SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+            END;
+            """,
+            "ISOLATION_LEVEL_AFTER_DML_UNSUPPORTED",
+        ),
+    ):
+        pg_ir = _convert_ir_only(bad_sql)
+        assert pg_ir.metadata["transaction_context"]["ownership"] == "incompatible", label
+        warnings = pg_ir.metadata.get("warnings", [])
+        assert any(
+            w.get("code") == "TRANSACTION_CONTEXT_INCOMPATIBLE"
+            and w.get("reason_code") == expected_reason
+            for w in warnings
+        ), (label, warnings)
+
+    pg_conn.autocommit = True
+    with pg_conn.cursor() as cur:
+        cur.execute("UPDATE _tx_ctx_suite.accounts SET balance = 100.00 WHERE accountid = 1")
+        cur.execute(sql_serializable)
+        cur.execute("CALL _tx_ctx_suite.sp_iso_serializable(1, 25.50)")
+        cur.execute("SELECT balance FROM _tx_ctx_suite.accounts WHERE accountid = 1")
+        assert float(cur.fetchone()[0]) == 125.50
+
+
+def test_legacy_error_status_guard_conversion_and_live_rollback(pg_conn):
+    """DB-driven @@ERROR zero/non-zero guards convert to exception-block semantics without explicit COMMIT/ROLLBACK."""
+    _, sql_guard = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_err_guard
+            @AccountID INT,
+            @Delta DECIMAL(12, 2)
+        AS
+        BEGIN
+            BEGIN TRANSACTION;
+            UPDATE _tx_ctx_suite.accounts
+            SET balance = balance + @Delta
+            WHERE accountid = 1;
+            INSERT INTO _tx_ctx_suite.accounts (accountid, balance)
+            VALUES (@AccountID, 50.00);
+            IF @@ERROR <> 0
+            BEGIN
+                ROLLBACK TRANSACTION;
+                RETURN;
+            END;
+            COMMIT TRANSACTION;
+        END;
+        """
+    )
+    assert "BOOLEAN" not in sql_guard
+    assert "ROLLBACK;" not in sql_guard
+    assert "COMMIT;" not in sql_guard
+    assert "EXCEPTION WHEN OTHERS THEN" in sql_guard
+    assert "RETURN;" in sql_guard
+
+    _, sql_zero = _convert_ir_and_sql(
+        """
+        CREATE PROCEDURE _tx_ctx_suite.sp_err_zero @AccountID INT AS
+        BEGIN
+            BEGIN TRANSACTION;
+            INSERT INTO _tx_ctx_suite.accounts (accountid, balance)
+            VALUES (@AccountID, 10.00);
+            IF @@ERROR = 0
+                COMMIT TRANSACTION;
+            ELSE
+                ROLLBACK TRANSACTION;
+        END;
+        """
+    )
+    assert "BOOLEAN" not in sql_zero
+    assert "ROLLBACK;" not in sql_zero
+    assert "COMMIT;" not in sql_zero
+    assert "EXCEPTION WHEN OTHERS THEN" in sql_zero
+
+    for label, bad_sql in (
+        (
+            "integer_code",
+            """
+            CREATE PROCEDURE _tx_ctx_suite.sp_err_code AS
+            BEGIN
+                INSERT INTO _tx_ctx_suite.accounts (accountid, balance)
+                VALUES (99, 10.00);
+                IF @@ERROR = 2627 ROLLBACK TRANSACTION;
+            END;
+            """,
+        ),
+        (
+            "select_error",
+            """
+            CREATE PROCEDURE _tx_ctx_suite.sp_err_select AS
+            BEGIN
+                SELECT @@ERROR AS ErrorCode;
+            END;
+            """,
+        ),
+        (
+            "no_preceding_stmt",
+            """
+            CREATE PROCEDURE _tx_ctx_suite.sp_err_first AS
+            BEGIN
+                IF @@ERROR <> 0 RETURN;
+            END;
+            """,
+        ),
+    ):
+        pg_ir = _convert_ir_only(bad_sql)
+        assert pg_ir.metadata["transaction_context"]["ownership"] == "incompatible", label
+        warnings = pg_ir.metadata.get("warnings", [])
+        assert any(
+            w.get("code") == "TRANSACTION_CONTEXT_INCOMPATIBLE"
+            and w.get("reason_code") == "ERROR_STATUS_UNSUPPORTED"
+            for w in warnings
+        ), (label, warnings)
+
+    pg_conn.autocommit = True
+    with pg_conn.cursor() as cur:
+        cur.execute("DELETE FROM _tx_ctx_suite.accounts WHERE accountid = 99")
+        cur.execute("UPDATE _tx_ctx_suite.accounts SET balance = 100.00 WHERE accountid = 1")
+        cur.execute(sql_guard)
+        # Success path commits both UPDATE and INSERT
+        cur.execute("CALL _tx_ctx_suite.sp_err_guard(99, 25.00)")
+        cur.execute("SELECT balance FROM _tx_ctx_suite.accounts WHERE accountid = 1")
+        assert float(cur.fetchone()[0]) == 125.00
+        # Duplicate PK triggers EXCEPTION guard and rolls back prior UPDATE cleanly
+        cur.execute("CALL _tx_ctx_suite.sp_err_guard(99, 50.00)")
+        cur.execute("SELECT balance FROM _tx_ctx_suite.accounts WHERE accountid = 1")
+        assert float(cur.fetchone()[0]) == 125.00

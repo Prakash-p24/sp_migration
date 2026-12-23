@@ -1259,7 +1259,12 @@ class MSSQLProcedureConverter:
                     directive_match = directive_pattern.fullmatch(source_sql)
                     if directive_match:
                         option = directive_match.group("option").upper()
-                        requested.update({option, f"SET {option}"})
+                        normalized_tokens = " ".join(
+                            source_sql.strip().rstrip(";").upper().split()
+                        ).split()
+                        requested.add(option)
+                        for idx in range(2, len(normalized_tokens) + 1):
+                            requested.add(" ".join(normalized_tokens[:idx]))
                         state_match = re.search(
                             r"\b(ON|OFF)\s*$",
                             directive_match.group("rest"),
@@ -1737,8 +1742,13 @@ class MSSQLProcedureConverter:
             for item in reversed(flattened):
                 if (
                     item.statement_type == StatementKind.EXCEPTION
-                    and getattr(item, "parser_rule", None)
-                    in {"Throw_statementContext", "Raiseerror_statementContext"}
+                    and (
+                        getattr(item, "parser_rule", None) == "Throw_statementContext"
+                        or (
+                            getattr(item, "parser_rule", None) == "Raiseerror_statementContext"
+                            and item.metadata.get("raiserror_raises_exception", True)
+                        )
+                    )
                 ):
                     return True
                 if item.statement_type == StatementKind.IF:
@@ -1856,6 +1866,65 @@ class MSSQLProcedureConverter:
                 "SQL Server @@TRANCOUNT control-flow or arithmetic logic cannot be safely translated because PostgreSQL does not track SQL Server transaction depth.",
                 tstmt.location,
             )
+
+        error_call_re = re.compile(r"(?<![\w$@#])@@ERROR(?![\w$])", re.IGNORECASE)
+
+        def _has_unquoted_error_ref(val) -> bool:
+            if not isinstance(val, str):
+                return False
+            parts = protected_re.split(val)
+            return any(error_call_re.search(parts[i]) for i in range(0, len(parts), 2))
+
+        for decl in xact_state_declarations:
+            for val in (getattr(decl, "initial_value", None), getattr(decl, "query", None)):
+                if _has_unquoted_error_ref(val):
+                    add_issue(
+                        "ERROR_STATUS_UNSUPPORTED",
+                        "@@ERROR",
+                        (
+                            "SQL Server @@ERROR integer codes or variable declarations cannot be safely "
+                            "translated to PostgreSQL; only zero/non-zero IF @@ERROR checks immediately "
+                            "following an executable statement are supported."
+                        ),
+                        decl.location,
+                    )
+                    break
+
+        for stmt in cls._walk_statements(procedure.body):
+            if stmt.statement_type == StatementKind.DECLARE:
+                continue
+            if stmt.statement_type in {StatementKind.IF, StatementKind.LOOP}:
+                if _has_unquoted_error_ref(stmt.attributes.get("condition", "")):
+                    add_issue(
+                        "ERROR_STATUS_UNSUPPORTED",
+                        "@@ERROR",
+                        (
+                            "SQL Server @@ERROR integer codes or unguarded IF conditions cannot be safely "
+                            "translated to PostgreSQL; only zero/non-zero IF @@ERROR checks immediately "
+                            "following an executable statement are supported."
+                        ),
+                        stmt.location,
+                    )
+                continue
+            if stmt.statement_type in {StatementKind.BLOCK, StatementKind.EXCEPTION}:
+                continue
+            for text_val in (
+                stmt.attributes.get("source_sql", ""),
+                stmt.original_sql or "",
+                stmt.metadata.get("postgres_sql", ""),
+            ):
+                if _has_unquoted_error_ref(text_val):
+                    add_issue(
+                        "ERROR_STATUS_UNSUPPORTED",
+                        "@@ERROR",
+                        (
+                            "SQL Server @@ERROR integer codes or assignments cannot be safely translated "
+                            "to PostgreSQL; only zero/non-zero IF @@ERROR checks immediately following an "
+                            "executable statement are supported."
+                        ),
+                        stmt.location,
+                    )
+                    break
 
         state = {
             "max_depth": 0,
@@ -2077,6 +2146,29 @@ class MSSQLProcedureConverter:
                         cur_dml,
                         bool(stmt.attributes.get("savepoint_name")),
                     )
+                elif (
+                    stmt.statement_type == StatementKind.EXCEPTION
+                    and stmt.attributes.get("handler_type") == "ERROR_STATUS_GUARD"
+                ):
+                    catch_body = stmt.attributes.get("catch_body", [])
+                    had_dml = cur_dml or block_contains_dml(stmt.body)
+                    d_after_guard, _ = walk_scope(
+                        stmt.body, cur_depth, True, in_catch, cur_dml
+                    )
+                    walk_scope(catch_body, cur_depth, True, True, cur_dml)
+                    if (
+                        cur_dml
+                        and stmt.metadata.get("guard_had_rollback")
+                        and not block_ends_with_throw_or_raise(catch_body)
+                    ):
+                        add_issue(
+                            "SUBTRANSACTION_ROLLBACK_SCOPE_MISMATCH",
+                            "ROLLBACK TRANSACTION",
+                            "ROLLBACK in @@ERROR handler cannot roll back DML executed prior to the guarded block without propagating an exception in PostgreSQL.",
+                            stmt.location,
+                        )
+                    cur_depth = d_after_guard
+                    cur_dml = had_dml
                 elif stmt.statement_type == StatementKind.IF:
                     d_then, dml_then = walk_scope(
                         stmt.body, cur_depth, in_subtx, in_catch, cur_dml
@@ -2097,6 +2189,67 @@ class MSSQLProcedureConverter:
                         cur_depth = d_then
                     cur_dml = dml_then or dml_else
                 else:
+                    if (
+                        stmt.statement_type == StatementKind.ASSIGNMENT
+                        and isinstance(stmt.metadata.get("set_directive_options"), dict)
+                    ):
+                        directive_opts = stmt.metadata["set_directive_options"]
+                        source_directive = str(
+                            stmt.attributes.get("source_sql")
+                            or stmt.original_sql
+                            or "SET"
+                        ).strip().rstrip(";")
+                        if stmt.metadata.get("conversion_status") == "unmapped_set_option_value":
+                            tx_statements.append(stmt)
+                            add_issue(
+                                "SET_DIRECTIVE_VALUE_UNSUPPORTED",
+                                source_directive,
+                                (
+                                    f"Unsupported option value in {stmt.metadata.get('set_directive_rule', 'SET directive')} "
+                                    "for PostgreSQL."
+                                ),
+                                stmt.location,
+                            )
+                        elif directive_opts.get("requires_clean_transaction"):
+                            tx_statements.append(stmt)
+                            if has_result_cursors:
+                                add_issue(
+                                    "ISOLATION_LEVEL_CURSOR_CONFLICT",
+                                    source_directive,
+                                    (
+                                        f"{source_directive} cannot commit an implicit transaction inside a "
+                                        "REF CURSOR procedure without breaking caller transaction ownership."
+                                    ),
+                                    stmt.location,
+                                )
+                            elif in_subtx or in_catch:
+                                add_issue(
+                                    "ISOLATION_LEVEL_SUBTRANSACTION_UNSUPPORTED",
+                                    source_directive,
+                                    (
+                                        f"PostgreSQL forbids committing an implicit transaction for {source_directive} "
+                                        "inside a BEGIN ... EXCEPTION subtransaction."
+                                    ),
+                                    stmt.location,
+                                )
+                            elif cur_dml:
+                                add_issue(
+                                    "ISOLATION_LEVEL_AFTER_DML_UNSUPPORTED",
+                                    source_directive,
+                                    (
+                                        f"{source_directive} after prior DML cannot execute cleanly in PostgreSQL "
+                                        "without committing earlier statements."
+                                    ),
+                                    stmt.location,
+                                )
+                            elif procedure_type == "PROCEDURE":
+                                pre_statements = directive_opts.get(
+                                    "pre_statements_when_allowed"
+                                )
+                                if isinstance(pre_statements, list) and pre_statements:
+                                    stmt.metadata["postgres_prefix_statements"] = [
+                                        str(item) for item in pre_statements
+                                    ]
                     if stmt.statement_type in {
                         StatementKind.INSERT,
                         StatementKind.UPDATE,
@@ -2126,6 +2279,7 @@ class MSSQLProcedureConverter:
             or issues
             or any(
                 s.metadata.get("catch_had_rollback")
+                or s.metadata.get("guard_had_rollback")
                 for s in cls._walk_statements(procedure.body)
             )
         )
@@ -2743,6 +2897,8 @@ class MSSQLProcedureConverter:
                     requested.add("TRY...CATCH")
                 if getattr(statement, "parser_rule", None) == "Throw_statementContext":
                     requested.add("THROW")
+                if getattr(statement, "parser_rule", None) == "Raiseerror_statementContext":
+                    requested.add("RAISERROR")
                 visit(statement.body)
                 visit(statement.else_body)
                 visit(statement.attributes.get("catch_body", []))

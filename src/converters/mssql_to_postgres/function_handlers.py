@@ -84,7 +84,7 @@ def apply_mssql_function_handler(
         else argument
         for argument in node.expressions
     ]
-    return handler(
+    result = handler(
         _FunctionCall(
             source_name,
             arguments,
@@ -94,6 +94,15 @@ def apply_mssql_function_handler(
             datatype_mappings or {},
         )
     )
+    comments = result.meta.pop("leading_sql_comments", None)
+    if comments:
+        parent = node.parent
+        while parent is not None:
+            if isinstance(parent, (exp.Select, exp.Update, exp.Insert, exp.Delete, exp.Merge)):
+                parent.add_comments(comments, prepend=True)
+                break
+            parent = parent.parent
+    return result
 
 
 def _unit(value, options: dict[str, Any] | None = None) -> str:
@@ -220,26 +229,34 @@ def _dateadd(call: _FunctionCall):
 
 
 def _switchoffset(call: _FunctionCall):
-    """Return the clock time at the requested offset for a timestamptz value.
-
-    PostgreSQL timestamptz stores an instant, not a per-value display offset.
-    This matches the adjusted wall-clock component of SWITCHOFFSET and returns
-    timestamp without time zone, as requested by this migration mapping.
-    """
+    """Render both PostgreSQL timestamp interpretations for SWITCHOFFSET."""
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) != 2:
         raise FunctionHandlerError(
             "SWITCHOFFSET requires a datetimeoffset value and an offset in minutes."
         )
-    return _substitute(
-        _parse(
-            "(__value AT TIME ZONE 'UTC') "
-            "+ (__offset * INTERVAL '1 MINUTE')",
-            sqlglot,
-        ),
-        {"__value": args[0], "__offset": args[1]},
-        exp,
-    )
+    without_zone_template = call.options.get("timestamp_without_time_zone_template")
+    with_zone_template = call.options.get("timestamp_with_time_zone_template")
+    if not isinstance(without_zone_template, str) or not isinstance(with_zone_template, str):
+        raise FunctionHandlerError(
+            "SWITCHOFFSET requires timestamp templates in database handler metadata."
+        )
+    bindings = {"__value": args[0], "__offset": args[1]}
+    active = _substitute(_parse(with_zone_template, sqlglot), bindings, exp)
+    alternative = _substitute(_parse(without_zone_template, sqlglot), bindings, exp)
+    # Keep the explanation next to the expression it describes. Hoisting both
+    # interpretations to the SELECT made the active case look detached from
+    # the generated expression and could leave confusing comments in procedures.
+    active_comment = str(call.options.get("timestamp_with_time_zone_comment", "")).strip()
+    alternative_comment = str(
+        call.options.get("timestamp_without_time_zone_comment", "")
+    ).strip()
+    active.meta["switchoffset_comments"] = {
+        "active": active_comment,
+        "alternative": alternative_comment,
+        "alternative_sql": alternative.sql(dialect="postgres"),
+    }
+    return active
 
 
 def _todatetimeoffset(call: _FunctionCall):
@@ -2291,72 +2308,497 @@ def parse_table_catalog_parts(table_name: str) -> tuple[str, str | None, bool]:
     return table_lower, schema_lower, is_temp
 
 
-def resolve_catalog_predicates(
+def require_catalog_options(
+    options: dict[str, Any],
+    keys: tuple[str, ...],
+    error_cls: type[Exception] = FunctionHandlerError,
+) -> dict[str, str]:
+    """Validate and extract string catalog metadata options from handler_options."""
+    resolved: dict[str, str] = {}
+    missing = []
+    for key in keys:
+        value = options.get(key)
+        if not isinstance(value, str) or not value.strip():
+            missing.append(key)
+        else:
+            resolved[key] = value.strip()
+    if missing:
+        raise error_cls(
+            "Identity catalog metadata is missing handler_options: " + ", ".join(missing)
+        )
+    return resolved
+
+
+def _require_catalog_list(
+    options: dict[str, Any],
+    key: str,
+    error_cls: type[Exception] = FunctionHandlerError,
+) -> list[str]:
+    value = options.get(key)
+    if not isinstance(value, (list, tuple)) or not value or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise error_cls(f"Identity catalog metadata requires non-empty list {key!r}.")
+    return [item.strip() for item in value]
+
+
+def _catalog_table_ref(schema: str, table: str, alias: str, exp):
+    return exp.Table(
+        this=exp.to_identifier(table),
+        db=exp.to_identifier(schema),
+        alias=exp.TableAlias(this=exp.to_identifier(alias)),
+    )
+
+
+def _join_depend_sequence(
+    query,
+    cfg: dict[str, str],
+    options: dict[str, Any],
+    exp,
+    error_cls: type[Exception],
+):
+    catalog_schema = cfg["catalog_schema"]
+    depend_cfg = require_catalog_options(
+        options, ("depend_catalog", "regclass_type", "sequence_relkind"), error_cls
+    )
+    deptypes = _require_catalog_list(options, "identity_deptypes", error_cls)
+    class_regclass = exp.Cast(
+        this=exp.Literal.string(f"{catalog_schema}.{cfg['class_catalog']}"),
+        to=exp.DataType.build(depend_cfg["regclass_type"], dialect="postgres"),
+    )
+    return (
+        query.join(
+            _catalog_table_ref(catalog_schema, depend_cfg["depend_catalog"], "dep", exp),
+            on=exp.And(
+                this=exp.And(
+                    this=exp.And(
+                        this=exp.EQ(
+                            this=exp.column("refobjid", table="dep"),
+                            expression=exp.column("oid", table="tbl"),
+                        ),
+                        expression=exp.EQ(
+                            this=exp.column("refclassid", table="dep"),
+                            expression=class_regclass.copy(),
+                        ),
+                    ),
+                    expression=exp.EQ(
+                        this=exp.column("classid", table="dep"),
+                        expression=class_regclass.copy(),
+                    ),
+                ),
+                expression=exp.In(
+                    this=exp.column("deptype", table="dep"),
+                    expressions=[exp.Literal.string(item) for item in deptypes],
+                ),
+            ),
+        ).join(
+            _catalog_table_ref(catalog_schema, cfg["class_catalog"], "seq", exp),
+            on=exp.And(
+                this=exp.EQ(
+                    this=exp.column("oid", table="seq"),
+                    expression=exp.column("objid", table="dep"),
+                ),
+                expression=exp.EQ(
+                    this=exp.column("relkind", table="seq"),
+                    expression=exp.Literal.string(depend_cfg["sequence_relkind"]),
+                ),
+            ),
+        ),
+        depend_cfg,
+    )
+
+
+def build_catalog_table_filter(
     table_name: str,
     options: dict[str, Any],
+    exp,
+    *,
+    table_alias: str = "tbl",
+    ns_alias: str = "tbl_ns",
+    dep_alias: str = "dep",
     error_cls: type[Exception] = FunctionHandlerError,
-) -> tuple[str, str, str]:
-    """Resolve schema predicates and ordering from configured DB handler options."""
+):
+    """Build SQLGlot WHERE predicate and ORDER BY terms for resolving a table in catalogs."""
     try:
         table_lower, schema_lower, is_temp = parse_table_catalog_parts(table_name)
     except FunctionHandlerError as exc:
         raise error_cls(str(exc)) from exc
 
-    required = (
-        "temp_schema_predicate",
-        "qualified_schema_predicate",
-        "unqualified_schema_predicate",
+    cfg = require_catalog_options(
+        options,
+        (
+            "catalog_schema",
+            "class_catalog",
+            "namespace_catalog",
+            "primary_identity_deptype",
+            "temp_schema_pattern",
+        ),
+        error_cls,
     )
-    missing = [key for key in required if not isinstance(options.get(key), str) or not options.get(key)]
-    if missing:
-        raise error_cls(
-            "Identity catalog lookup requires database handler_options: "
-            + ", ".join(missing)
-        )
+    relkinds = _require_catalog_list(options, "table_relkinds", error_cls)
+    excluded_schemas = _require_catalog_list(options, "excluded_schemas", error_cls)
+
+    relkind_pred = exp.In(
+        this=exp.column("relkind", table=table_alias),
+        expressions=[exp.Literal.string(item) for item in relkinds],
+    )
+    relname_pred = exp.EQ(
+        this=exp.column("relname", table=table_alias),
+        expression=exp.Literal.string(table_lower),
+    )
+    nsp_col = exp.column("nspname", table=ns_alias)
+    order_exprs = []
     if is_temp:
-        return table_lower, str(options["temp_schema_predicate"]), ""
-    if schema_lower:
-        return (
-            table_lower,
-            str(options["qualified_schema_predicate"]).format(schema_lower=schema_lower),
-            "",
+        schema_pred = exp.Like(
+            this=nsp_col, expression=exp.Literal.string(cfg["temp_schema_pattern"])
         )
-    return (
-        table_lower,
-        str(options["unqualified_schema_predicate"]),
-        str(options.get("unqualified_order_prefix") or ""),
+    elif schema_lower:
+        schema_pred = exp.EQ(this=nsp_col, expression=exp.Literal.string(schema_lower))
+    else:
+        schema_pred = exp.And(
+            this=exp.Not(
+                this=exp.In(
+                    this=nsp_col,
+                    expressions=[exp.Literal.string(item) for item in excluded_schemas],
+                )
+            ),
+            expression=exp.Not(
+                this=exp.Like(
+                    this=nsp_col.copy(),
+                    expression=exp.Literal.string(cfg["temp_schema_pattern"]),
+                )
+            ),
+        )
+        order_exprs.append(
+            exp.Ordered(
+                this=exp.Paren(
+                    this=exp.EQ(this=nsp_col.copy(), expression=exp.CurrentSchema())
+                ),
+                desc=True,
+            )
+        )
+
+    order_exprs.extend([
+        exp.Ordered(
+            this=exp.Paren(
+                this=exp.EQ(
+                    this=exp.column("deptype", table=dep_alias),
+                    expression=exp.Literal.string(cfg["primary_identity_deptype"]),
+                )
+            ),
+            desc=True,
+        ),
+        exp.column("refobjsubid", table=dep_alias),
+    ])
+    where_expr = exp.And(
+        this=exp.And(this=relkind_pred, expression=relname_pred),
+        expression=schema_pred,
     )
+    return cfg, where_expr, order_exprs
+
+
+def build_ident_current_query_ast(
+    table_name: str,
+    options: dict[str, Any],
+    exp,
+    *,
+    cast_type: str | None = None,
+    into_variable: str | None = None,
+    error_cls: type[Exception] = FunctionHandlerError,
+):
+    """Build a SQLGlot AST for IDENT_CURRENT using DB-configured catalog names."""
+    cfg, where_expr, order_exprs = build_catalog_table_filter(
+        table_name, options, exp, error_cls=error_cls
+    )
+    seq_cfg = require_catalog_options(options, ("sequences_catalog",), error_cls)
+    catalog_schema = cfg["catalog_schema"]
+
+    last_val_col = exp.column("last_value", table="s")
+    proj = (
+        exp.Cast(
+            this=last_val_col,
+            to=exp.DataType.build(cast_type, dialect="postgres"),
+        )
+        if cast_type
+        else last_val_col
+    )
+    query = exp.select(proj).from_(
+        _catalog_table_ref(catalog_schema, cfg["class_catalog"], "tbl", exp)
+    )
+    if into_variable:
+        query.set("into", exp.Into(this=exp.Table(this=exp.to_identifier(into_variable))))
+
+    query = query.join(
+        _catalog_table_ref(catalog_schema, cfg["namespace_catalog"], "tbl_ns", exp),
+        on=exp.EQ(
+            this=exp.column("oid", table="tbl_ns"),
+            expression=exp.column("relnamespace", table="tbl"),
+        ),
+    )
+    query, _ = _join_depend_sequence(query, cfg, options, exp, error_cls)
+    return (
+        query.join(
+            _catalog_table_ref(catalog_schema, cfg["namespace_catalog"], "seq_ns", exp),
+            on=exp.EQ(
+                this=exp.column("oid", table="seq_ns"),
+                expression=exp.column("relnamespace", table="seq"),
+            ),
+        )
+        .join(
+            _catalog_table_ref(catalog_schema, seq_cfg["sequences_catalog"], "s", exp),
+            on=exp.And(
+                this=exp.EQ(
+                    this=exp.column("schemaname", table="s"),
+                    expression=exp.column("nspname", table="seq_ns"),
+                ),
+                expression=exp.EQ(
+                    this=exp.column("sequencename", table="s"),
+                    expression=exp.column("relname", table="seq"),
+                ),
+            ),
+        )
+        .where(where_expr)
+        .order_by(*order_exprs)
+        .limit(1)
+    )
+
+
+def _guarded_expression_block(
+    variable: str,
+    expr_sql: str,
+    sqlstate: str,
+    indent_prefix: str = "",
+) -> str:
+    return "\n".join(
+        indent_prefix + line
+        for line in (
+            "BEGIN",
+            f"    {variable} := {expr_sql};",
+            "EXCEPTION",
+            f"    WHEN {sqlstate} THEN",
+            f"        {variable} := NULL;",
+            "END",
+        )
+    )
+
+
+def render_identity_assignment(
+    assignment: dict[str, Any],
+    pad: str,
+    exp,
+    format_statement: Callable[[str, str], list[str]],
+    error_cls: type[Exception],
+) -> list[str]:
+    """Render identity retrieval assignments using DB mapping metadata and SQLGlot ASTs."""
+    kind = assignment.get("kind")
+    variable = str(assignment.get("variable") or "").strip()
+    options = assignment.get("options") or {}
+    if not variable or not isinstance(options, dict):
+        raise error_cls("Malformed identity assignment metadata in IR.")
+
+    lines: list[str] = []
+    comment_template = options.get("comment_template")
+    if kind == "ident_current_null":
+        sql = f"{variable} := NULL"
+    elif kind == "ident_current_lookup":
+        query = build_ident_current_query_ast(
+            str(assignment.get("table") or ""),
+            options,
+            exp,
+            into_variable=variable,
+            error_cls=error_cls,
+        )
+        sql = query.sql(dialect="postgres")
+        if isinstance(comment_template, str) and comment_template.strip():
+            lines.append(
+                pad
+                + comment_template.format(
+                    catalog_schema=options.get("catalog_schema", ""),
+                    sequences_catalog=options.get("sequences_catalog", ""),
+                ).strip()
+            )
+    elif kind == "ident_current_static":
+        template = options.get("target_template")
+        sequence_name = str(assignment.get("sequence_name") or "").strip()
+        if not isinstance(template, str) or not sequence_name:
+            raise error_cls(
+                "IDENT_CURRENT mapping is missing 'target_template' or sequence."
+            )
+        sql = template.format(variable=variable, sequence_name=sequence_name)
+    elif kind == "trigger_aware_identity":
+        cfg = require_catalog_options(
+            options, ("target_function", "uninitialized_sqlstate"), error_cls
+        )
+        table = assignment.get("table")
+        sqlstate = cfg["uninitialized_sqlstate"]
+        target_fn = cfg["target_function"]
+        if table and options.get("trigger_catalog") and options.get("sequence_function"):
+            cat, where_expr, order_exprs = build_catalog_table_filter(
+                str(table), options, exp, error_cls=error_cls
+            )
+            trg_cfg = require_catalog_options(
+                options,
+                ("trigger_catalog", "trigger_disabled_flag", "sequence_function", "boolean_type"),
+                error_cls,
+            )
+            mask = int(options.get("trigger_insert_mask", 4))
+            catalog_schema = cat["catalog_schema"]
+            trg_pred = exp.And(
+                this=exp.And(
+                    this=where_expr.copy(),
+                    expression=exp.Not(this=exp.column("tgisinternal", table="trg")),
+                ),
+                expression=exp.And(
+                    this=exp.NEQ(
+                        this=exp.column("tgenabled", table="trg"),
+                        expression=exp.Literal.string(trg_cfg["trigger_disabled_flag"]),
+                    ),
+                    expression=exp.NEQ(
+                        this=exp.Paren(
+                            this=exp.BitwiseAnd(
+                                this=exp.column("tgtype", table="trg"),
+                                expression=exp.Literal.number(mask),
+                            )
+                        ),
+                        expression=exp.Literal.number(0),
+                    ),
+                ),
+            )
+            trg_query = exp.select(
+                exp.Exists(
+                    this=exp.select(exp.Literal.number(1))
+                    .from_(_catalog_table_ref(catalog_schema, trg_cfg["trigger_catalog"], "trg", exp))
+                    .join(
+                        _catalog_table_ref(catalog_schema, cat["class_catalog"], "tbl", exp),
+                        on=exp.EQ(
+                            this=exp.column("oid", table="tbl"),
+                            expression=exp.column("tgrelid", table="trg"),
+                        ),
+                    )
+                    .join(
+                        _catalog_table_ref(catalog_schema, cat["namespace_catalog"], "tbl_ns", exp),
+                        on=exp.EQ(
+                            this=exp.column("oid", table="tbl_ns"),
+                            expression=exp.column("relnamespace", table="tbl"),
+                        ),
+                    )
+                    .where(trg_pred)
+                )
+            )
+            trg_query.set("into", exp.Into(this=exp.Table(this=exp.to_identifier("_has_insert_trigger"))))
+
+            seq_base = (
+                exp.select(
+                    exp.Cast(
+                        this=exp.column("oid", table="seq"),
+                        to=exp.DataType.build(
+                            str(options.get("regclass_type") or "REGCLASS"),
+                            dialect="postgres",
+                        ),
+                    )
+                )
+                .from_(_catalog_table_ref(catalog_schema, cat["class_catalog"], "tbl", exp))
+                .join(
+                    _catalog_table_ref(catalog_schema, cat["namespace_catalog"], "tbl_ns", exp),
+                    on=exp.EQ(
+                        this=exp.column("oid", table="tbl_ns"),
+                        expression=exp.column("relnamespace", table="tbl"),
+                    ),
+                )
+            )
+            seq_query, dep_cfg = _join_depend_sequence(seq_base, cat, options, exp, error_cls)
+            seq_query = seq_query.where(where_expr.copy()).order_by(*order_exprs).limit(1)
+            seq_query.set("into", exp.Into(this=exp.Table(this=exp.to_identifier("_ident_seq"))))
+
+            guarded_lastval = _guarded_expression_block(
+                variable, f"{target_fn}()", sqlstate, indent_prefix="        "
+            )
+            guarded_currval = _guarded_expression_block(
+                variable, f"{trg_cfg['sequence_function']}(_ident_seq)", sqlstate, indent_prefix="            "
+            )
+            sql = (
+                "DECLARE\n"
+                f"    _has_insert_trigger {trg_cfg['boolean_type']} := FALSE;\n"
+                f"    _ident_seq {dep_cfg['regclass_type']};\n"
+                "BEGIN\n"
+                f"    {trg_query.sql(dialect='postgres')};\n"
+                "    IF _has_insert_trigger THEN\n"
+                f"{guarded_lastval};\n"
+                "    ELSE\n"
+                f"        {seq_query.sql(dialect='postgres')};\n"
+                "        IF _ident_seq IS NOT NULL THEN\n"
+                f"{guarded_currval};\n"
+                "        ELSE\n"
+                f"            {variable} := NULL;\n"
+                "        END IF;\n"
+                "    END IF;\n"
+                "END"
+            )
+        else:
+            sql = _guarded_expression_block(variable, f"{target_fn}()", sqlstate)
+        if isinstance(comment_template, str) and comment_template.strip():
+            lines.append(
+                pad
+                + comment_template.format(
+                    trigger_catalog=options.get("trigger_catalog", ""),
+                    target_function=target_fn,
+                    sequence_function=options.get("sequence_function", ""),
+                ).strip()
+            )
+    elif kind == "guarded_fallback":
+        cfg = require_catalog_options(
+            options, ("target_function", "uninitialized_sqlstate"), error_cls
+        )
+        sql = _guarded_expression_block(
+            variable, f"{cfg['target_function']}()", cfg["uninitialized_sqlstate"]
+        )
+        if isinstance(comment_template, str) and comment_template.strip():
+            lines.append(
+                pad
+                + comment_template.format(
+                    identity_name=assignment.get("identity_name") or "",
+                    table=assignment.get("table") or "target table",
+                    target_function=cfg["target_function"],
+                ).strip()
+            )
+    elif kind == "direct_expression":
+        expr_sql = str(assignment.get("expression") or "").strip()
+        if not expr_sql:
+            raise error_cls("Identity assignment is missing target expression.")
+        sql = f"{variable} := {expr_sql}"
+    else:
+        raise error_cls(f"Unsupported identity assignment kind {kind!r}.")
+
+    lines.extend(format_statement(sql, pad))
+    return lines
 
 
 def _ident_current(call: _FunctionCall):
     args, exp = call.arguments, call.exp
     if len(args) != 1:
         raise FunctionHandlerError("IDENT_CURRENT requires one table argument.")
+    null_type = call.options.get("null_target_type")
+    if not isinstance(null_type, str) or not null_type.strip():
+        raise FunctionHandlerError(
+            "IDENT_CURRENT requires 'null_target_type' in handler metadata."
+        )
     if isinstance(args[0], exp.Null):
-        null_type = call.options.get("null_target_type")
-        if not isinstance(null_type, str) or not null_type.strip():
-            raise FunctionHandlerError(
-                "IDENT_CURRENT requires 'null_target_type' in handler metadata."
-            )
-        return exp.Cast(this=exp.Null(), to=exp.DataType.build(null_type.strip()))
+        return exp.Cast(
+            this=exp.Null(),
+            to=exp.DataType.build(null_type.strip(), dialect="postgres"),
+        )
     if not isinstance(args[0], exp.Literal) or not args[0].is_string:
         raise FunctionHandlerError(
             "IDENT_CURRENT requires a string literal table name or NULL."
         )
-    template = call.options.get("scalar_lookup_template")
-    if not isinstance(template, str) or not template.strip():
-        raise FunctionHandlerError(
-            "IDENT_CURRENT requires 'scalar_lookup_template' in handler metadata."
-        )
-    table_lower, schema_predicate, order_prefix = resolve_catalog_predicates(
-        str(args[0].this), call.options, FunctionHandlerError
+    query = build_ident_current_query_ast(
+        str(args[0].this),
+        call.options,
+        exp,
+        cast_type=null_type.strip(),
+        error_cls=FunctionHandlerError,
     )
-    lookup_sql = template.format(
-        table_lower=table_lower,
-        schema_predicate=schema_predicate,
-        order_prefix=order_prefix,
-    )
-    return exp.Subquery(this=call.sqlglot.parse_one(lookup_sql, read="postgres"))
+    return exp.Subquery(this=query)
 
 
 def _identity_value(call: _FunctionCall):

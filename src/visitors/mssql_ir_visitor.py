@@ -349,10 +349,71 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             })
             return statement
 
-        kind = StatementKind.EXCEPTION if isinstance(
-            node,
-            (TSqlParser.Raiseerror_statementContext,),
-        ) else StatementKind.OTHER
+        if isinstance(node, TSqlParser.Raiseerror_statementContext):
+            statement = self._unsupported(
+                node,
+                type(node).__name__,
+                kind=StatementKind.EXCEPTION,
+            )
+            is_legacy = node.LR_BRACKET() is None
+            with_options = [
+                opt
+                for opt, token in (
+                    ("LOG", node.LOG()),
+                    ("SETERROR", node.SETERROR()),
+                    ("NOWAIT", node.NOWAIT()),
+                )
+                if token is not None
+            ]
+            if is_legacy:
+                statement.attributes.update({
+                    "raiserror_is_legacy": True,
+                    "raiserror_is_msg_id": True,
+                    "raiserror_with_options": with_options,
+                })
+                return statement
+
+            msg_text = node.msg.text if node.msg is not None else None
+            msg_is_id = bool(msg_text and re.fullmatch(r"\d+", msg_text))
+            severity_text = (
+                self._source_text(node.severity) if node.severity is not None else None
+            )
+            state_text = (
+                self._source_text(node.state_) if node.state_ is not None else None
+            )
+            format_args: list[str] = []
+            seen_state = False
+            for child in node.children or []:
+                if child is node.state_:
+                    seen_state = True
+                    continue
+                if not seen_state:
+                    continue
+                symbol = getattr(child, "symbol", None)
+                if symbol is not None and symbol.type in {
+                    TSqlParser.RR_BRACKET,
+                    TSqlParser.WITH,
+                }:
+                    break
+                if symbol is not None and symbol.type == TSqlParser.COMMA:
+                    continue
+                if isinstance(child, TSqlParser.Constant_LOCAL_IDContext) or (
+                    symbol is not None and symbol.type == TSqlParser.NULL_
+                ):
+                    format_args.append(self._source_text(child))
+
+            statement.attributes.update({
+                "raiserror_is_legacy": False,
+                "raiserror_is_msg_id": msg_is_id,
+                "raiserror_message": msg_text,
+                "raiserror_severity": severity_text,
+                "raiserror_state": state_text,
+                "raiserror_args": format_args,
+                "raiserror_with_options": with_options,
+            })
+            return statement
+
+        kind = StatementKind.OTHER
         return self._unsupported(node, type(node).__name__, kind=kind)
 
     def _transaction_attributes(

@@ -16,7 +16,7 @@ from src.converters.mssql_to_postgres.dynamic_sql import (
 )
 from src.converters.mssql_to_postgres.json_handler import OpenJsonRenderer
 from src.converters.mssql_to_postgres.function_handlers import (
-    resolve_catalog_predicates,
+    render_identity_assignment,
 )
 from src.converters.mssql_to_postgres.statement_handlers import (
     get_sequence_value_config,
@@ -747,6 +747,25 @@ class PostgreSQLGenerator(BaseGenerator):
             result.extend(handler_lines)
             result.append(pad + "END;")
             return result
+        if kind == StatementKind.EXCEPTION and attrs.get("handler_type") == "ERROR_STATUS_GUARD":
+            exception_clause = str(
+                attrs.get("exception_clause") or "EXCEPTION WHEN OTHERS THEN"
+            )
+            catch_body = attrs.get("catch_body", [])
+            result = [pad + "BEGIN"]
+            result.extend(
+                self._render_statements(
+                    statement.body, indent + 1, False, in_subtransaction=True
+                )
+                or ["    " * (indent + 1) + "NULL;"]
+            )
+            result.append(pad + exception_clause)
+            catch_lines = self._render_statements(
+                catch_body, indent + 1, True, in_subtransaction=True
+            )
+            result.extend(catch_lines or ["    " * (indent + 1) + "NULL;"])
+            result.append(pad + "END;")
+            return result
         if kind == StatementKind.EXCEPTION and attrs.get("handler_type") == "TRY_CATCH":
             try_catch_rule = self._syntax_metadata.get("TRY...CATCH", {})
             if (
@@ -816,10 +835,29 @@ class PostgreSQLGenerator(BaseGenerator):
                 return [pad + str(omitted_comment)]
             identity_assignment = statement.metadata.get("identity_assignment")
             if isinstance(identity_assignment, dict):
-                return self._render_identity_assignment(identity_assignment, pad)
+                return render_identity_assignment(
+                    identity_assignment,
+                    pad,
+                    exp,
+                    self._format_sql_statement,
+                    PostgreSQLGenerationError,
+                )
             mapped_sql = statement.metadata.get("postgres_sql")
             if mapped_sql is not None:
                 rendered_assign = self._format_sql_statement(mapped_sql, pad)
+                prefix_statements = statement.metadata.get("postgres_prefix_statements")
+                if isinstance(prefix_statements, list) and prefix_statements:
+                    if inside_exception_block or in_subtransaction:
+                        raise PostgreSQLGenerationError(
+                            "Transaction pre-statement cannot execute inside a "
+                            f"PL/pgSQL EXCEPTION subtransaction: {mapped_sql}"
+                        )
+                    prefix_lines: list[str] = []
+                    for pre_sql in prefix_statements:
+                        prefix_lines.extend(
+                            self._format_sql_statement(str(pre_sql), pad)
+                        )
+                    rendered_assign = [*prefix_lines, *rendered_assign]
                 if statement.metadata.get("pg_context_line_comment"):
                     rendered_assign.insert(
                         0,
@@ -2455,116 +2493,6 @@ class PostgreSQLGenerator(BaseGenerator):
             catch_body = statement.attributes.get("catch_body", [])
             if isinstance(catch_body, list):
                 yield from PostgreSQLGenerator._walk_statements(catch_body)
-
-    def _render_identity_assignment(
-        self, assignment: dict, pad: str
-    ) -> list[str]:
-        """Render identity retrieval assignments using DB mapping templates."""
-        kind = assignment.get("kind")
-        variable = str(assignment.get("variable") or "").strip()
-        options = assignment.get("options") or {}
-        if not variable or not isinstance(options, dict):
-            raise PostgreSQLGenerationError(
-                "Malformed identity assignment metadata in IR."
-            )
-
-        lines: list[str] = []
-        comment_template = options.get("comment_template")
-        if kind == "ident_current_null":
-            template = options.get("null_assignment_template")
-            if not isinstance(template, str) or "{variable}" not in template:
-                raise PostgreSQLGenerationError(
-                    "IDENT_CURRENT mapping is missing 'null_assignment_template'."
-                )
-            sql = template.format(variable=variable)
-        elif kind == "ident_current_lookup":
-            template = options.get("assignment_lookup_template")
-            if not isinstance(template, str) or not template.strip():
-                raise PostgreSQLGenerationError(
-                    "IDENT_CURRENT mapping is missing 'assignment_lookup_template'."
-                )
-            table_lower, schema_predicate, order_prefix = resolve_catalog_predicates(
-                str(assignment.get("table") or ""),
-                options,
-                PostgreSQLGenerationError,
-            )
-            sql = template.format(
-                variable=variable,
-                table_lower=table_lower,
-                schema_predicate=schema_predicate,
-                order_prefix=order_prefix,
-            )
-            if isinstance(comment_template, str) and comment_template.strip():
-                lines.append(pad + comment_template.strip())
-        elif kind == "ident_current_static":
-            template = options.get("target_template")
-            sequence_name = str(assignment.get("sequence_name") or "").strip()
-            if not isinstance(template, str) or not sequence_name:
-                raise PostgreSQLGenerationError(
-                    "IDENT_CURRENT mapping is missing 'target_template' or sequence."
-                )
-            sql = template.format(variable=variable, sequence_name=sequence_name)
-        elif kind == "trigger_aware_identity":
-            table = assignment.get("table")
-            target_function = options.get("target_function")
-            sequence_function = options.get("sequence_function")
-            if (
-                table
-                and isinstance(options.get("trigger_aware_template"), str)
-                and isinstance(target_function, str)
-                and isinstance(sequence_function, str)
-            ):
-                table_lower, schema_predicate, order_prefix = resolve_catalog_predicates(
-                    str(table), options, PostgreSQLGenerationError
-                )
-                sql = str(options["trigger_aware_template"]).format(
-                    variable=variable,
-                    table_lower=table_lower,
-                    schema_predicate=schema_predicate,
-                    order_prefix=order_prefix,
-                    target_function=target_function,
-                    sequence_function=sequence_function,
-                )
-            else:
-                guarded_template = options.get("guarded_value_template")
-                expr_sql = str(assignment.get("expression") or "").strip()
-                if not isinstance(guarded_template, str) or not expr_sql:
-                    raise PostgreSQLGenerationError(
-                        "@@IDENTITY mapping is missing 'guarded_value_template'."
-                    )
-                sql = guarded_template.format(variable=variable, expression=expr_sql)
-            if isinstance(comment_template, str) and comment_template.strip():
-                lines.append(pad + comment_template.strip())
-        elif kind == "guarded_fallback":
-            guarded_template = options.get("guarded_value_template")
-            expr_sql = str(assignment.get("expression") or "").strip()
-            if not isinstance(guarded_template, str) or not expr_sql:
-                raise PostgreSQLGenerationError(
-                    "SCOPE_IDENTITY fallback mapping is missing 'guarded_value_template'."
-                )
-            sql = guarded_template.format(variable=variable, expression=expr_sql)
-            if isinstance(comment_template, str) and comment_template.strip():
-                lines.append(
-                    pad
-                    + comment_template.format(
-                        identity_name=assignment.get("identity_name") or "",
-                        table=assignment.get("table") or "target table",
-                    ).strip()
-                )
-        elif kind == "direct_expression":
-            expr_sql = str(assignment.get("expression") or "").strip()
-            if not expr_sql:
-                raise PostgreSQLGenerationError(
-                    "Identity assignment is missing target expression."
-                )
-            sql = f"{variable} := {expr_sql}"
-        else:
-            raise PostgreSQLGenerationError(
-                f"Unsupported identity assignment kind {kind!r}."
-            )
-
-        lines.extend(self._format_sql_statement(sql, pad))
-        return lines
 
     def _append_identity_returning(self, sql: str, attrs: dict) -> str:
         captures = attrs.get("identity_returning", [])

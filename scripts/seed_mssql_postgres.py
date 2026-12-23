@@ -364,7 +364,15 @@ MAPPINGS = [
     ('FUNCTION', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {}),
     ('FUNCTION', 'LOWER()', 'LOWER()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
-    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
+    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {
+        'reverse_supported': True,
+        'handler_options': {
+            'timestamp_without_time_zone_template': "__value + (__offset * INTERVAL '1 MINUTE')",
+            'timestamp_with_time_zone_template': "(__value AT TIME ZONE 'UTC') + (__offset * INTERVAL '1 MINUTE')",
+            'timestamp_without_time_zone_comment': 'Alternative when the PostgreSQL input is timestamp without time zone; Use the below commented expression.',
+            'timestamp_with_time_zone_comment': 'Active case: SWITCHOFFSET takes datetimeoffset, represented in PostgreSQL as timestamp with time zone; this returns the adjusted wall-clock timestamp.',
+        },
+    }),    
     ('FUNCTION', 'TODATETIMEOFFSET()', 'timestamp AT TIME ZONE offset', 'PATTERN', 'todatetimeoffset_handler', 90, {}),
     ('FUNCTION', 'ISNULL()', 'COALESCE()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
@@ -456,86 +464,26 @@ MAPPINGS = [
             'dynamic_strategy': 'trigger_aware_lastval',
             'target_function': 'LASTVAL',
             'sequence_function': 'CURRVAL',
-            'temp_schema_predicate': "tbl_ns.nspname LIKE 'pg_temp%'",
-            'qualified_schema_predicate': "tbl_ns.nspname = '{schema_lower}'",
-            'unqualified_schema_predicate': (
-                "tbl_ns.nspname NOT IN ('pg_catalog', 'information_schema') "
-                "AND tbl_ns.nspname NOT LIKE 'pg_temp%'"
-            ),
-            'unqualified_order_prefix': '(tbl_ns.nspname = CURRENT_SCHEMA) DESC, ',
-            'null_assignment_template': '{variable} := NULL',
-            'guarded_value_template': (
-                "BEGIN\n"
-                "    {variable} := {expression};\n"
-                "EXCEPTION\n"
-                "    WHEN object_not_in_prerequisite_state THEN\n"
-                "        {variable} := NULL;\n"
-                "END"
-            ),
-            'trigger_aware_template': (
-                "DECLARE\n"
-                "    _has_insert_trigger BOOLEAN := FALSE;\n"
-                "    _ident_seq REGCLASS;\n"
-                "BEGIN\n"
-                "    SELECT EXISTS (\n"
-                "        SELECT 1\n"
-                "        FROM pg_catalog.pg_trigger AS trg\n"
-                "        JOIN pg_catalog.pg_class AS tbl\n"
-                "          ON tbl.oid = trg.tgrelid\n"
-                "        JOIN pg_catalog.pg_namespace AS tbl_ns\n"
-                "          ON tbl_ns.oid = tbl.relnamespace\n"
-                "        WHERE tbl.relkind IN ('r', 'p')\n"
-                "          AND tbl.relname = '{table_lower}'\n"
-                "          AND {schema_predicate}\n"
-                "          AND NOT trg.tgisinternal\n"
-                "          AND trg.tgenabled <> 'D'\n"
-                "          AND (trg.tgtype & 4) <> 0\n"
-                "    )\n"
-                "    INTO _has_insert_trigger;\n"
-                "    IF _has_insert_trigger THEN\n"
-                "        BEGIN\n"
-                "            {variable} := {target_function}();\n"
-                "        EXCEPTION\n"
-                "            WHEN object_not_in_prerequisite_state THEN\n"
-                "                {variable} := NULL;\n"
-                "        END;\n"
-                "    ELSE\n"
-                "        SELECT seq.oid::regclass\n"
-                "        INTO _ident_seq\n"
-                "        FROM pg_catalog.pg_class AS tbl\n"
-                "        JOIN pg_catalog.pg_namespace AS tbl_ns\n"
-                "          ON tbl_ns.oid = tbl.relnamespace\n"
-                "        JOIN pg_catalog.pg_depend AS dep\n"
-                "          ON dep.refobjid = tbl.oid\n"
-                "         AND dep.refclassid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
-                "         AND dep.classid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
-                "         AND dep.deptype IN ('i', 'a')\n"
-                "        JOIN pg_catalog.pg_class AS seq\n"
-                "          ON seq.oid = dep.objid\n"
-                "         AND seq.relkind = 'S'\n"
-                "        WHERE tbl.relkind IN ('r', 'p')\n"
-                "          AND tbl.relname = '{table_lower}'\n"
-                "          AND {schema_predicate}\n"
-                "        ORDER BY {order_prefix}(dep.deptype = 'i') DESC, dep.refobjsubid\n"
-                "        LIMIT 1;\n"
-                "        IF _ident_seq IS NOT NULL THEN\n"
-                "            BEGIN\n"
-                "                {variable} := {sequence_function}(_ident_seq);\n"
-                "            EXCEPTION\n"
-                "                WHEN object_not_in_prerequisite_state THEN\n"
-                "                    {variable} := NULL;\n"
-                "            END;\n"
-                "        ELSE\n"
-                "            {variable} := NULL;\n"
-                "        END IF;\n"
-                "    END IF;\n"
-                "END"
-            ),
+            'catalog_schema': 'pg_catalog',
+            'class_catalog': 'pg_class',
+            'namespace_catalog': 'pg_namespace',
+            'depend_catalog': 'pg_depend',
+            'trigger_catalog': 'pg_trigger',
+            'table_relkinds': ['r', 'p'],
+            'sequence_relkind': 'S',
+            'identity_deptypes': ['i', 'a'],
+            'primary_identity_deptype': 'i',
+            'excluded_schemas': ['pg_catalog', 'information_schema'],
+            'temp_schema_pattern': 'pg_temp%',
+            'trigger_disabled_flag': 'D',
+            'trigger_insert_mask': 4,
+            'boolean_type': 'BOOLEAN',
+            'regclass_type': 'REGCLASS',
+            'uninitialized_sqlstate': 'object_not_in_prerequisite_state',
             'comment_template': (
-                '-- @@IDENTITY checks pg_trigger on the inserted table: uses LASTVAL() '
+                '-- @@IDENTITY checks {trigger_catalog} on the inserted table: uses {target_function}() '
                 'when an INSERT trigger exists (to capture trigger-generated identities), '
-                'or CURRVAL() on the table identity sequence otherwise (ignoring '
-                'non-identity standalone sequences).'
+                'or {sequence_function}() on the table identity sequence otherwise.'
             ),
         },
     }),
@@ -548,17 +496,10 @@ MAPPINGS = [
             'dynamic_strategy': 'returning_first',
             'target_function': 'LASTVAL',
             'fallback_target': 'LASTVAL()',
-            'guarded_value_template': (
-                "BEGIN\n"
-                "    {variable} := {expression};\n"
-                "EXCEPTION\n"
-                "    WHEN object_not_in_prerequisite_state THEN\n"
-                "        {variable} := NULL;\n"
-                "END"
-            ),
+            'uninitialized_sqlstate': 'object_not_in_prerequisite_state',
             'comment_template': (
-                '-- {identity_name} fallback to LASTVAL(): no IDENTITY_COLUMN '
-                'metadata for {table}; LASTVAL() is session-scoped if triggers '
+                '-- {identity_name} fallback to {target_function}(): no IDENTITY_COLUMN '
+                'metadata for {table}; {target_function}() is session-scoped if triggers '
                 'increment other sequences.'
             ),
         },
@@ -1111,7 +1052,36 @@ MAPPINGS = [
             ],
         },
     }),
-    ('SYSTEM_VARIABLE', '@@ERROR', 'exception handling', 'EXACT', 'error_handler', 80, {}),
+    ('SYSTEM_VARIABLE', '@@ERROR', 'exception handling', 'EXACT', 'error_handler', 80, {
+        'requires_handler_actions': True,
+        'handler_options': {
+            'actions': [
+                {
+                    'type': 'convert_error_status_guard',
+                    'source_value': '@@ERROR',
+                    'nonzero_patterns': [
+                        r'(?<![\w$@#])\(\s*@@ERROR\s*\)\s*(?:<>|!=|>)\s*0(?![\w$])',
+                        r'(?<![\w$@#])@@ERROR\s*(?:<>|!=|>)\s*0(?![\w$])',
+                        r'(?<![\w$@#])0\s*(?:<>|!=|<)\s*\(\s*@@ERROR\s*\)(?![\w$])',
+                        r'(?<![\w$@#])0\s*(?:<>|!=|<)\s*@@ERROR(?![\w$])',
+                    ],
+                    'zero_patterns': [
+                        r'(?<![\w$@#])\(\s*@@ERROR\s*\)\s*=\s*0(?![\w$])',
+                        r'(?<![\w$@#])@@ERROR\s*=\s*0(?![\w$])',
+                        r'(?<![\w$@#])0\s*=\s*\(\s*@@ERROR\s*\)(?![\w$])',
+                        r'(?<![\w$@#])0\s*=\s*@@ERROR(?![\w$])',
+                    ],
+                    'exception_clause': 'EXCEPTION WHEN OTHERS THEN',
+                    'omit_tx_actions_in_guard': ['BEGIN', 'COMMIT', 'ROLLBACK'],
+                },
+            ],
+        },
+        'semantic_difference': (
+            'SQL Server @@ERROR checks are converted to PostgreSQL BEGIN ... EXCEPTION WHEN OTHERS '
+            'blocks; explicit ROLLBACK/COMMIT statements tied to the guard are omitted because '
+            'PostgreSQL subtransactions roll back automatically on error and forbid transaction control inside EXCEPTION blocks.'
+        ),
+    }),
     ('SYSTEM_VARIABLE', '@@LANGUAGE', 'session locale/configuration', 'EXACT', 'language_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@DATEFIRST', 'week configuration', 'EXACT', 'datefirst_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@NESTLEVEL', 'call depth strategy', 'EXACT', 'nestlevel_handler', 80, {}),
@@ -1256,7 +1226,22 @@ MAPPINGS = [
         'auto_convert': True,
         'requires_review': False,
     }),
-    ('ERROR_HANDLING', 'RAISERROR', 'RAISE', 'CONTEXT', 'raiserror_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Severity, state, formatting, and NOWAIT behavior are not one-to-one.'}),
+    ('ERROR_HANDLING', 'RAISERROR', 'RAISE', 'CONTEXT', 'raiserror_handler', 90, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': 'Severity, state, formatting, and NOWAIT behavior are not one-to-one.',
+        'handler_options': {
+            'exception_target': 'RAISE EXCEPTION',
+            'notice_target': 'RAISE NOTICE',
+            'exception_min_severity': 11,
+            'exception_max_severity': 18,
+            'notice_max_severity': 10,
+            'message_placeholder': '%',
+            'printf_specifier_pattern': r'%(?:[-+# 0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:h|l|ll|I|I32|I64)?[diouxXscpgGeEfFaAn])',
+            'unsupported_with_options': ['NOWAIT', 'SETERROR'],
+        },
+    }),
     ('ERROR_HANDLING', 'ERROR_MESSAGE()', 'SQLERRM', 'CONTEXT', 'error_message_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_NUMBER()', 'SQLSTATE / exception diagnostics', 'CONTEXT', 'error_number_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_LINE()', 'diagnostics / source tracking', 'CONTEXT', 'error_line_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1348,67 +1333,22 @@ MAPPINGS = [
             'identity_mapping_category': 'IDENTITY_COLUMN',
             'sequence_metadata_field': 'sequence_name',
             'null_target_type': 'BIGINT',
-            'null_assignment_template': '{variable} := NULL',
-            'temp_schema_predicate': "tbl_ns.nspname LIKE 'pg_temp%'",
-            'qualified_schema_predicate': "tbl_ns.nspname = '{schema_lower}'",
-            'unqualified_schema_predicate': (
-                "tbl_ns.nspname NOT IN ('pg_catalog', 'information_schema') "
-                "AND tbl_ns.nspname NOT LIKE 'pg_temp%'"
-            ),
-            'unqualified_order_prefix': '(tbl_ns.nspname = CURRENT_SCHEMA) DESC, ',
+            'catalog_schema': 'pg_catalog',
+            'sequences_catalog': 'pg_sequences',
+            'class_catalog': 'pg_class',
+            'namespace_catalog': 'pg_namespace',
+            'depend_catalog': 'pg_depend',
+            'table_relkinds': ['r', 'p'],
+            'sequence_relkind': 'S',
+            'identity_deptypes': ['i', 'a'],
+            'primary_identity_deptype': 'i',
+            'excluded_schemas': ['pg_catalog', 'information_schema'],
+            'temp_schema_pattern': 'pg_temp%',
+            'regclass_type': 'REGCLASS',
             'target_template': 'SELECT last_value INTO {variable} FROM {sequence_name}',
-            'scalar_lookup_template': (
-                "SELECT CAST(s.last_value AS BIGINT)\n"
-                "FROM pg_catalog.pg_class AS tbl\n"
-                "JOIN pg_catalog.pg_namespace AS tbl_ns\n"
-                "  ON tbl_ns.oid = tbl.relnamespace\n"
-                "JOIN pg_catalog.pg_depend AS dep\n"
-                "  ON dep.refobjid = tbl.oid\n"
-                " AND dep.refclassid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
-                " AND dep.classid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
-                " AND dep.deptype IN ('i', 'a')\n"
-                "JOIN pg_catalog.pg_class AS seq\n"
-                "  ON seq.oid = dep.objid\n"
-                " AND seq.relkind = 'S'\n"
-                "JOIN pg_catalog.pg_namespace AS seq_ns\n"
-                "  ON seq_ns.oid = seq.relnamespace\n"
-                "JOIN pg_catalog.pg_sequences AS s\n"
-                "  ON s.schemaname = seq_ns.nspname\n"
-                " AND s.sequencename = seq.relname\n"
-                "WHERE tbl.relkind IN ('r', 'p')\n"
-                "  AND tbl.relname = '{table_lower}'\n"
-                "  AND {schema_predicate}\n"
-                "ORDER BY {order_prefix}(dep.deptype = 'i') DESC, dep.refobjsubid\n"
-                "LIMIT 1"
-            ),
-            'assignment_lookup_template': (
-                "SELECT s.last_value\n"
-                "INTO {variable}\n"
-                "FROM pg_catalog.pg_class AS tbl\n"
-                "JOIN pg_catalog.pg_namespace AS tbl_ns\n"
-                "  ON tbl_ns.oid = tbl.relnamespace\n"
-                "JOIN pg_catalog.pg_depend AS dep\n"
-                "  ON dep.refobjid = tbl.oid\n"
-                " AND dep.refclassid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
-                " AND dep.classid = CAST('pg_catalog.pg_class' AS REGCLASS)\n"
-                " AND dep.deptype IN ('i', 'a')\n"
-                "JOIN pg_catalog.pg_class AS seq\n"
-                "  ON seq.oid = dep.objid\n"
-                " AND seq.relkind = 'S'\n"
-                "JOIN pg_catalog.pg_namespace AS seq_ns\n"
-                "  ON seq_ns.oid = seq.relnamespace\n"
-                "JOIN pg_catalog.pg_sequences AS s\n"
-                "  ON s.schemaname = seq_ns.nspname\n"
-                " AND s.sequencename = seq.relname\n"
-                "WHERE tbl.relkind IN ('r', 'p')\n"
-                "  AND tbl.relname = '{table_lower}'\n"
-                "  AND {schema_predicate}\n"
-                "ORDER BY {order_prefix}(dep.deptype = 'i') DESC, dep.refobjsubid\n"
-                "LIMIT 1"
-            ),
             'comment_template': (
                 '-- IDENT_CURRENT resolves the table identity/serial sequence '
-                'dynamically across sessions via pg_catalog.pg_sequences.'
+                'dynamically across sessions via {catalog_schema}.{sequences_catalog}.'
             ),
         },
     }),
@@ -1653,7 +1593,30 @@ MAPPINGS = [
     ('WINDOW', 'FIRST_VALUE', 'first_value', 'CONTEXT', 'window_function_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('WINDOW', 'LAST_VALUE', 'last_value', 'CONTEXT', 'window_function_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Window frame defaults may differ; preserve explicit frame semantics.'}),
     ('TRANSACTION', 'SET XACT_ABORT ON', 'exception/transaction policy', 'CONTEXT', 'xact_abort_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'skip_generation': True}),
-    ('TRANSACTION', 'SET TRANSACTION ISOLATION LEVEL', 'SET TRANSACTION ISOLATION LEVEL', 'CONTEXT', 'isolation_level_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('TRANSACTION', 'SET TRANSACTION ISOLATION LEVEL', 'SET TRANSACTION ISOLATION LEVEL', 'CONTEXT', 'isolation_level_conversion', 20, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': (
+            'PostgreSQL requires SET TRANSACTION ISOLATION LEVEL before any query/snapshot in a transaction '
+            'and applies isolation level per-transaction rather than persisting across subsequent session transactions.'
+        ),
+        'handler_options': {
+            'directive_prefix': 'SET TRANSACTION ISOLATION LEVEL',
+            'target_template': 'SET TRANSACTION ISOLATION LEVEL {value}',
+            'value_mappings': {
+                'READ UNCOMMITTED': 'READ COMMITTED',
+                'READ COMMITTED': 'READ COMMITTED',
+                'REPEATABLE READ': 'REPEATABLE READ',
+                'SNAPSHOT': 'REPEATABLE READ',
+                'SERIALIZABLE': 'SERIALIZABLE',
+            },
+            'requires_clean_transaction': True,
+            'pre_statements_when_allowed': [
+                'COMMIT',
+            ],
+        },
+    }),
     ('ERROR_HANDLING', 'TRY ... CATCH', 'BEGIN ... EXCEPTION', 'CONTEXT', 'try_catch_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('PRIVILEGE', 'GRANT SELECT/INSERT/UPDATE/DELETE', 'GRANT privileges', 'CONTEXT', 'grant_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('PRIVILEGE', 'DENY', 'REVOKE or role design', 'CONTEXT', 'deny_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL has no SQL Server DENY equivalent with the same precedence model.'}),
