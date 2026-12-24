@@ -19,6 +19,13 @@ from src.formatters.registry import output_formatter_registry
 from src.generators.postgres_generator import PostgreSQLGenerator
 from src.parsers.mssql_parser import MSSQLParser
 from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
+from tests.integration.test_select_bdd_suite import load_all_bdd_scenarios
+
+
+_IDENTITY_SCENARIOS = {
+    scn["id"]: scn["sql"]
+    for scn in load_all_bdd_scenarios(pattern="identity_retrieval.feature")
+}
 
 
 def _convert_ir_and_sql(source_sql: str):
@@ -114,19 +121,7 @@ def pg_conn():
 
 
 def test_scope_identity_prefers_insert_returning_into():
-    source_sql = """
-    CREATE PROCEDURE dbo.sp_ins_097
-        @OrderCode VARCHAR(30),
-        @NewID INT OUTPUT
-    AS
-    BEGIN
-        DECLARE @GeneratedID INT;
-        INSERT INTO dbo.ParentOrders (OrderCode) VALUES (@OrderCode);
-        SET @GeneratedID = SCOPE_IDENTITY();
-        SET @NewID = @GeneratedID;
-    END;
-    """
-    pg_ir, pg_sql = _convert_ir_and_sql(source_sql)
+    pg_ir, pg_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-001"])
 
     assert re.search(r"\bRETURNING\s+parentid\s+INTO\s+p_generatedid\b", pg_sql, re.IGNORECASE)
     assert "LASTVAL()" not in pg_sql.upper()
@@ -137,17 +132,7 @@ def test_scope_identity_prefers_insert_returning_into():
 
 
 def test_scope_identity_falls_back_gracefully_for_unmapped_table():
-    source_sql = """
-    CREATE PROCEDURE dbo.sp_scope_unmapped
-        @Code VARCHAR(30),
-        @NewID INT OUTPUT
-    AS
-    BEGIN
-        INSERT INTO _ident_suite.CustomOrders (Code) VALUES (@Code);
-        SET @NewID = SCOPE_IDENTITY();
-    END;
-    """
-    pg_ir, pg_sql = _convert_ir_and_sql(source_sql)
+    pg_ir, pg_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-002"])
 
     assert "LASTVAL()" in pg_sql
     assert "object_not_in_prerequisite_state" in pg_sql
@@ -158,19 +143,7 @@ def test_scope_identity_falls_back_gracefully_for_unmapped_table():
 
 
 def test_sp_ins_098_at_at_identity_preserves_trigger_semantics_and_warnings():
-    source_sql = """
-    CREATE PROCEDURE dbo.sp_ins_098
-        @OrderCode VARCHAR(30)
-    AS
-    BEGIN
-        DECLARE @LastIdent INT;
-        INSERT INTO dbo.ParentOrders (OrderCode) VALUES (@OrderCode);
-        SET @LastIdent = @@IDENTITY;
-        INSERT INTO dbo.ImportLogs (BatchID, LogLevel, Message)
-        VALUES (@LastIdent, 'INFO', 'Created ParentOrder');
-    END;
-    """
-    pg_ir, pg_sql = _convert_ir_and_sql(source_sql)
+    pg_ir, pg_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-003"])
 
     assert "pg_catalog.pg_trigger" in pg_sql
     assert "LASTVAL()" in pg_sql
@@ -184,20 +157,7 @@ def test_sp_ins_098_at_at_identity_preserves_trigger_semantics_and_warnings():
 
 
 def test_sp_ins_099_ident_current_uses_dynamic_catalog_sequence_lookup():
-    source_sql = """
-    CREATE PROCEDURE dbo.sp_ins_099
-        @ItemName VARCHAR(50)
-    AS
-    BEGIN
-        DECLARE @CurrentIdent INT;
-        INSERT INTO dbo.IdentityItems (ItemName, Qty, UnitPrice, TotalVal)
-        VALUES (@ItemName, 2, 10.00, 20.00);
-        SET @CurrentIdent = IDENT_CURRENT('dbo.IdentityItems');
-        INSERT INTO dbo.ImportLogs (BatchID, LogLevel, Message)
-        VALUES (@CurrentIdent, 'INFO', 'IDENT_CURRENT logged');
-    END;
-    """
-    pg_ir, pg_sql = _convert_ir_and_sql(source_sql)
+    pg_ir, pg_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-004"])
 
     assert "pg_catalog.pg_sequences" in pg_sql
     assert "s.last_value" in pg_sql
@@ -209,32 +169,9 @@ def test_sp_ins_099_ident_current_uses_dynamic_catalog_sequence_lookup():
 
 
 def test_inline_ident_current_null_and_uninitialized_sequences(pg_conn):
-    source_sql = """
-    CREATE PROCEDURE _ident_suite.sp_sel_custom_ident
-    AS
-    BEGIN
-        SELECT IDENT_CURRENT('_ident_suite.CustomOrders') AS CurrentCustomID;
-    END;
-    """
-    null_sql = """
-    CREATE PROCEDURE _ident_suite.sp_sel_ident_null
-        @OutVal INT OUTPUT
-    AS
-    BEGIN
-        SET @OutVal = IDENT_CURRENT(NULL);
-    END;
-    """
-    no_ident_sql = """
-    CREATE PROCEDURE _ident_suite.sp_sel_plain_ident
-        @OutVal INT OUTPUT
-    AS
-    BEGIN
-        SET @OutVal = IDENT_CURRENT('_ident_suite.plain_no_ident');
-    END;
-    """
-    _, pg_sql = _convert_ir_and_sql(source_sql)
-    _, pg_null_sql = _convert_ir_and_sql(null_sql)
-    _, pg_no_ident_sql = _convert_ir_and_sql(no_ident_sql)
+    _, pg_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-005"])
+    _, pg_null_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-006"])
+    _, pg_no_ident_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-007"])
 
     assert "INOUT P_CURRENTCUSTOMID BIGINT" in pg_sql.upper()
     assert "REGCLASS DEFAULT" not in pg_sql.upper()
@@ -262,31 +199,8 @@ def test_inline_ident_current_null_and_uninitialized_sequences(pg_conn):
 
 
 def test_live_sp_ins_098_trigger_vs_scope_identity_behavior(pg_conn):
-    sp_098_sql = """
-    CREATE PROCEDURE _ident_suite.sp_ins_098_live
-        @OrderCode VARCHAR(30)
-    AS
-    BEGIN
-        DECLARE @LastIdent INT;
-        INSERT INTO _ident_suite.ParentOrders (OrderCode) VALUES (@OrderCode);
-        SET @LastIdent = @@IDENTITY;
-        INSERT INTO _ident_suite.ImportLogs (BatchID, LogLevel, Message)
-        VALUES (@LastIdent, 'INFO', 'Created ParentOrder');
-    END;
-    """
-    sp_scope_sql = """
-    CREATE PROCEDURE dbo.sp_scope_live
-        @OrderCode VARCHAR(30),
-        @ScopedID INT OUTPUT
-    AS
-    BEGIN
-        INSERT INTO dbo.ParentOrders (OrderCode) VALUES (@OrderCode);
-        SET @ScopedID = SCOPE_IDENTITY();
-    END;
-    """
-    _, pg_098 = _convert_ir_and_sql(sp_098_sql)
-
-    _, pg_scope = _convert_ir_and_sql(sp_scope_sql)
+    _, pg_098 = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-008"])
+    _, pg_scope = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-009"])
     # Scope RETURNING requires parentorders metadata -> map ParentID via dbo.ParentOrders;
     # rewrite schema reference to _ident_suite for isolated live execution.
     assert re.search(r"\bRETURNING\s+parentid\s+INTO\s+p_scopedid\b", pg_scope, re.IGNORECASE)
@@ -331,28 +245,8 @@ def test_live_sp_ins_098_trigger_vs_scope_identity_behavior(pg_conn):
 
 
 def test_live_at_at_identity_ignores_non_identity_sequences(pg_conn):
-    sp_plain_sql = """
-    CREATE PROCEDURE _ident_suite.sp_plain_at_identity
-        @PlainID INT,
-        @OutIdent INT OUTPUT
-    AS
-    BEGIN
-        INSERT INTO _ident_suite.plain_no_ident (PlainID) VALUES (@PlainID);
-        SET @OutIdent = @@IDENTITY;
-    END;
-    """
-    sp_multi_col_sql = """
-    CREATE PROCEDURE _ident_suite.sp_multi_col_at_identity
-        @Note VARCHAR(50),
-        @OutIdent INT OUTPUT
-    AS
-    BEGIN
-        INSERT INTO _ident_suite.multi_seq_items (Note) VALUES (@Note);
-        SET @OutIdent = @@IDENTITY;
-    END;
-    """
-    _, pg_plain = _convert_ir_and_sql(sp_plain_sql)
-    _, pg_multi_col = _convert_ir_and_sql(sp_multi_col_sql)
+    _, pg_plain = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-010"])
+    _, pg_multi_col = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-011"])
 
     with pg_conn.cursor() as cur:
         cur.execute("TRUNCATE _ident_suite.plain_no_ident, _ident_suite.multi_seq_items RESTART IDENTITY")
@@ -370,15 +264,7 @@ def test_live_at_at_identity_ignores_non_identity_sequences(pg_conn):
 
 
 def test_live_sp_ins_098_uninitialized_session_returns_null(pg_conn):
-    sp_no_insert = """
-    CREATE PROCEDURE _ident_suite.sp_uninit_at_identity
-        @OutIdent INT OUTPUT
-    AS
-    BEGIN
-        SET @OutIdent = @@IDENTITY;
-    END;
-    """
-    _, pg_sql = _convert_ir_and_sql(sp_no_insert)
+    _, pg_sql = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-012"])
     with psycopg.connect(_pg_dsn(), autocommit=True) as fresh_conn:
         with fresh_conn.cursor() as cur:
             cur.execute(pg_sql)
@@ -387,44 +273,8 @@ def test_live_sp_ins_098_uninitialized_session_returns_null(pg_conn):
 
 
 def test_live_sp_ins_099_multiple_sequences_and_concurrent_inserts(pg_conn):
-    sp_099_sql = """
-    CREATE PROCEDURE _ident_suite.sp_ins_099_live
-        @ItemName VARCHAR(50),
-        @OutIdent INT OUTPUT
-    AS
-    BEGIN
-        DECLARE @CurrentIdent INT;
-        INSERT INTO _ident_suite.IdentityItems (ItemName, Qty, UnitPrice, TotalVal)
-        VALUES (@ItemName, 2, 10.00, 20.00);
-        SET @CurrentIdent = IDENT_CURRENT('_ident_suite.IdentityItems');
-        SET @OutIdent = @CurrentIdent;
-        INSERT INTO _ident_suite.ImportLogs (BatchID, LogLevel, Message)
-        VALUES (@CurrentIdent, 'INFO', 'IDENT_CURRENT logged');
-    END;
-    """
-    sp_multi_seq_sql = """
-    CREATE PROCEDURE _ident_suite.sp_multi_seq_live
-        @OrderCode VARCHAR(30),
-        @ItemName VARCHAR(50),
-        @OrderIdent INT OUTPUT,
-        @ItemIdent INT OUTPUT,
-        @ParentTableCurrent INT OUTPUT,
-        @CustomTableCurrent INT OUTPUT
-    AS
-    BEGIN
-        INSERT INTO dbo.ParentOrders (OrderCode) VALUES (@OrderCode);
-        SET @OrderIdent = SCOPE_IDENTITY();
-
-        INSERT INTO dbo.IdentityItems (ItemName, Qty, UnitPrice, TotalVal)
-        VALUES (@ItemName, 1, 5.00, 5.00);
-        SET @ItemIdent = SCOPE_IDENTITY();
-
-        SET @ParentTableCurrent = IDENT_CURRENT('_ident_suite.ParentOrders');
-        SET @CustomTableCurrent = IDENT_CURRENT('_ident_suite.CustomOrders');
-    END;
-    """
-    _, pg_099 = _convert_ir_and_sql(sp_099_sql)
-    _, pg_multi = _convert_ir_and_sql(sp_multi_seq_sql)
+    _, pg_099 = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-013"])
+    _, pg_multi = _convert_ir_and_sql(_IDENTITY_SCENARIOS["IDENT-014"])
     pg_multi = pg_multi.replace("dbo.", "_ident_suite.")
 
     with pg_conn.cursor() as cur:

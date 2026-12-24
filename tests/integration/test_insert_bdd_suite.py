@@ -50,6 +50,14 @@ PG_INSERT_BUILTINS = {
     "sha256",
     "jsonb_to_recordset",
     "json_to_recordset",
+    "jsonb_to_record",
+    "jsonb_array_elements",
+    "jsonb_build_object",
+    "jsonb_build_array",
+    "jsonb_typeof",
+    "jsonb_each_text",
+    "jsonb_agg",
+    "jsonb_strip_nulls",
     "xpath",
     "regexp_replace",
     "repeat",
@@ -322,7 +330,16 @@ def validate_insert_ast_contract(
         if s_det["has_select"] and p_det["has_select"] and s_det["source_ast"] and p_det["source_ast"]:
             s_sig = _clause_signature(s_det["source_ast"])
             p_sig = _clause_signature(p_det["source_ast"])
+            is_pg_openjson_lateral = (
+                "OPENJSON" in s_det["source_ast"].sql(dialect="tsql").upper()
+                and any(
+                    fn.name.lower() in {"jsonb_to_record", "jsonb_array_elements", "jsonb_each_text"}
+                    for fn in p_det["source_ast"].find_all(exp.Anonymous)
+                )
+            )
             for key in ("has_distinct", "has_where", "has_group", "has_having", "join_count", "has_window", "has_cte", "set_ops"):
+                if key == "join_count" and is_pg_openjson_lateral:
+                    continue
                 if s_sig[key] != p_sig[key]:
                     errors.append(
                         f"INSERT #{idx}: Source SELECT mismatch on '{key}' (source={s_sig[key]} vs target={p_sig[key]})."
@@ -355,6 +372,7 @@ def validate_insert_in_memory_execution(
     upper_src = mssql_sql.upper()
     if (
         any(tok in upper_src for tok in SQLITE_UNSUPPORTED_INSERT_TOKENS)
+        or bool(re.search(r"\bEXEC(?:UTE)?\b", upper_src))
         or bool(re.search(r"\bVALUES\b[\s\S]*\bDEFAULT\b", upper_src))
         or bool(re.search(r"\bVALUES\s*\([\s\S]*\)\s*AS\s+\w+\s*\(", upper_src))
     ):

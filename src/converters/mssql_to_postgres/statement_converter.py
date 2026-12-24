@@ -91,6 +91,7 @@ class MSSQLStatementConverter:
         dynamic_sql_contexts: dict[str, dict[str, Any]] | None = None,
         identity_mapping_rules: dict[str, dict[str, Any]] | None = None,
         sequence_value_config: dict[str, Any] | None = None,
+        tvp_sources: dict[str, str] | None = None,
     ):
         self.datatype_mappings = datatype_mappings or {}
         self.variable_names = variable_names or {}
@@ -108,6 +109,12 @@ class MSSQLStatementConverter:
         }
         self.identity_mapping_rules = identity_mapping_rules or {}
         self.sequence_value_config = sequence_value_config
+        self.openxml_handles: dict[str, str] = {}
+        self.consumed_openxml_handles: set[str] = set()
+        self.tvp_sources = {
+            name.casefold(): expr
+            for name, expr in (tvp_sources or {}).items()
+        }
         self.function_mappings = {
             key.strip().upper().removesuffix("()"): value
             for key, value in (function_mappings or {}).items()
@@ -179,8 +186,12 @@ class MSSQLStatementConverter:
             function_handler_options=self.function_handler_options,
             function_mappings=self.function_mappings,
             variable_types=self.variable_types,
+            syntax_handlers=self.syntax_handlers,
+            syntax_handler_options=self.syntax_handler_options,
             json_document_variables=self.json_document_variables,
             sequence_value_config=self.sequence_value_config,
+            tvp_sources=self.tvp_sources,
+            openxml_handles=dict(self.openxml_handles),
         )
 
     def convert(self, node: Statement) -> Statement:
@@ -204,6 +215,7 @@ class MSSQLStatementConverter:
                         syntax_handlers=self.syntax_handlers,
                         syntax_handler_options=self.syntax_handler_options,
                         json_document_variables=self.json_document_variables,
+                        tvp_sources=self.tvp_sources,
                     )
                 except SQLFragmentTranslationError as exc:
                     converted.metadata = {
@@ -240,7 +252,10 @@ class MSSQLStatementConverter:
             if not mapped_output:
                 is_dynamic_sql = (
                     node.statement_type == StatementKind.INSERT
-                    and isinstance(node.attributes.get("dynamic_sql_exec"), dict)
+                    and (
+                        isinstance(node.attributes.get("dynamic_sql_exec"), dict)
+                        or isinstance(node.attributes.get("exec_call"), dict)
+                    )
                 ) or (
                     node.statement_type == StatementKind.DYNAMIC_SQL
                     and (node.attributes.get("dynamic_sql_variable")
@@ -275,7 +290,14 @@ class MSSQLStatementConverter:
                                 converted.attributes = deepcopy(node.attributes)
                                 translated = True
                             else:
-                                translated = self._translate_embedded_sql(node, converted)
+                                mapped_xml_doc_call = self._map_openxml_document_call(
+                                    node, converted
+                                )
+                                if mapped_xml_doc_call:
+                                    converted.attributes = deepcopy(node.attributes)
+                                    translated = True
+                                else:
+                                    translated = self._translate_embedded_sql(node, converted)
                 if translated:
                     # SQLGlot's complete statement is authoritative on this path.
                     # Keep source attributes for IR structure/intention, but don't
@@ -329,7 +351,10 @@ class MSSQLStatementConverter:
                 function_handlers=self.function_handlers,
                 datatype_mappings=self.datatype_mappings,
                 function_handler_options=self.function_handler_options,
+                syntax_handlers=self.syntax_handlers,
+                syntax_handler_options=self.syntax_handler_options,
                 json_document_variables=self.json_document_variables,
+                openxml_handles=dict(self.openxml_handles),
             )
         except SQLFragmentTranslationError as exc:
             converted.metadata = {
@@ -1057,6 +1082,113 @@ class MSSQLStatementConverter:
 
         return False
 
+    def _map_openxml_document_call(
+        self, source: Statement, converted: Statement
+    ) -> bool:
+        """Bind or retire SQL Server sp_xml_preparedocument / sp_xml_removedocument handles."""
+        if source.statement_type != StatementKind.CALL:
+            return False
+        call = source.attributes.get("call")
+        if not isinstance(call, dict):
+            return False
+        proc_name = (
+            str(call.get("procedure") or "")
+            .split(".")[-1]
+            .strip("[]\"` ")
+            .casefold()
+        )
+        openxml_opts = (
+            self.syntax_metadata.get("OPENXML", {}).get("handler_options", {})
+            if isinstance(self.syntax_metadata.get("OPENXML"), dict)
+            else {}
+        )
+        prepare_proc = str(
+            openxml_opts.get("prepare_procedure") or "sp_xml_preparedocument"
+        ).casefold()
+        remove_proc = str(
+            openxml_opts.get("remove_procedure") or "sp_xml_removedocument"
+        ).casefold()
+        arguments = call.get("arguments") or []
+
+        if proc_name == prepare_proc:
+            rule = self.syntax_metadata.get("SP_XML_PREPAREDOCUMENT", {})
+            opts = rule.get("handler_options", {}) if isinstance(rule, dict) else {}
+            if (
+                str(rule.get("handler_name") or "").casefold()
+                != "xml_prepare_document_handler"
+                or not isinstance(opts, dict)
+                or not opts.get("skip_generation")
+            ):
+                return False
+            handle_val = None
+            xml_val = None
+            ns_val = None
+            positional = []
+            for arg in arguments:
+                if not isinstance(arg, dict):
+                    continue
+                name = str(arg.get("name") or "").lstrip("@").casefold()
+                val = str(arg.get("value") or "").strip()
+                if not name:
+                    positional.append(val)
+                elif name in {"hdoc", "idoc"}:
+                    handle_val = val
+                elif name in {"xmltext", "xmldoc", "doc"}:
+                    xml_val = val
+                elif name in {"xpath_namespaces", "namespaces"}:
+                    ns_val = val
+            if handle_val is None and len(positional) >= 1:
+                handle_val = positional[0]
+            if xml_val is None and len(positional) >= 2:
+                xml_val = positional[1]
+            if ns_val is None and len(positional) >= 3:
+                ns_val = positional[2]
+            if ns_val is not None:
+                converted.metadata = {
+                    **converted.metadata,
+                    "semantic_function_translation_failed": True,
+                    "sqlglot_fallback_reason": (
+                        "sp_xml_preparedocument with xpath_namespaces requires manual XMLNAMESPACES mapping."
+                    ),
+                }
+                return True
+            if not handle_val or not xml_val:
+                return False
+            handle_key = handle_val.lstrip("@").strip("[]\" ").casefold()
+            self.openxml_handles[handle_key] = xml_val
+            self.consumed_openxml_handles.add(handle_key)
+            converted.metadata = {
+                **converted.metadata,
+                "skip_generation": True,
+                "postgres_sql": "",
+                "conversion_status": "mapped_by_xml_document_handler",
+            }
+            return True
+
+        if proc_name == remove_proc:
+            rule = self.syntax_metadata.get("SP_XML_REMOVEDOCUMENT", {})
+            opts = rule.get("handler_options", {}) if isinstance(rule, dict) else {}
+            if (
+                str(rule.get("handler_name") or "").casefold()
+                != "xml_remove_document_handler"
+                or not isinstance(opts, dict)
+                or not opts.get("skip_generation")
+            ):
+                return False
+            if arguments and isinstance(arguments[0], dict):
+                handle_val = str(arguments[0].get("value") or "").strip()
+                handle_key = handle_val.lstrip("@").strip("[]\" ").casefold()
+                self.openxml_handles.pop(handle_key, None)
+            converted.metadata = {
+                **converted.metadata,
+                "skip_generation": True,
+                "postgres_sql": "",
+                "conversion_status": "mapped_by_xml_document_handler",
+            }
+            return True
+
+        return False
+
     def _translate_embedded_sql(self, source: Statement, converted: Statement) -> bool:
         """Translate a DML statement fragment, never the enclosing procedure."""
         statement_kind = source.statement_type
@@ -1110,6 +1242,8 @@ class MSSQLStatementConverter:
                 syntax_handlers=self.syntax_handlers,
                 syntax_handler_options=self.syntax_handler_options,
                 sequence_value_config=self.sequence_value_config,
+                tvp_sources=self.tvp_sources,
+                openxml_handles=dict(self.openxml_handles),
                 remove_select_into=(
                     statement_kind == StatementKind.SELECT
                     and intent == SelectIntent.INTO_TABLE.value
@@ -1189,7 +1323,11 @@ class MSSQLStatementConverter:
             }
             if (
                 find_mapped_function_calls(source.original_sql, self.function_handlers)
-                or re.search(r"\bNEXT\s+VALUE\s+FOR\b", source.original_sql or "", re.IGNORECASE)
+                or re.search(
+                    r"\bNEXT\s+VALUE\s+FOR\b|\bOPENXML\s*\(|\.(?:nodes|value)\s*\(",
+                    source.original_sql or "",
+                    re.IGNORECASE,
+                )
             ):
                 converted.metadata["semantic_function_translation_failed"] = True
             return False

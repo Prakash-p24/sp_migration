@@ -27,7 +27,10 @@ from src.converters.mssql_to_postgres.statement_converter import (
     build_variable_name_map,
     build_variable_type_map,
 )
-from src.converters.mssql_to_postgres.sqlglot_transpiler import extract_tsql_data_types
+from src.converters.mssql_to_postgres.sqlglot_transpiler import (
+    extract_openxml_with_types,
+    extract_tsql_data_types,
+)
 from src.database.metadata_reader import load_procedure_mappings
 from src.ir.expressions import RawExpression
 from src.ir.procedure import Procedure, VariableDeclaration
@@ -85,6 +88,12 @@ class MSSQLProcedureConverter:
         syntax_constructs.update(self._collect_set_option_rules(node.body))
         syntax_constructs.update(self._collect_error_handling_constructs(node.body))
         syntax_constructs.update(self._collect_transaction_constructs(node.body))
+        if any(
+            getattr(parameter, "metadata", {}).get("parameter_kind")
+            == "TABLE_VALUED_PARAMETER"
+            for parameter in node.parameters
+        ):
+            syntax_constructs.add("TABLE-VALUED PARAMETER (TVP)")
         object_id_cleanup_locations = self._collect_temp_object_id_cleanup_locations(
             node.body
         )
@@ -120,6 +129,9 @@ class MSSQLProcedureConverter:
                 self._collect_json_mapping_constructs(node.body)
                 | self._collect_system_variable_constructs(node.body)
                 | self._collect_insert_table_names(node.body)
+                | self._collect_tvp_type_constructs(
+                    node.parameters, default_schema=node.header.schema
+                )
             ),
             # Scan executable procedure statements for mapped constructs.
             # The outer CREATE/ALTER PROCEDURE header is handled separately;
@@ -299,7 +311,12 @@ class MSSQLProcedureConverter:
                     "location": function_call.get("location", "unknown"),
                 })
         typed_nodes = [
-            *converted.parameters,
+            *(
+                parameter
+                for parameter in converted.parameters
+                if getattr(parameter, "metadata", {}).get("parameter_kind")
+                != "TABLE_VALUED_PARAMETER"
+            ),
             *(
                 item
                 for item in converted.declarations
@@ -313,7 +330,192 @@ class MSSQLProcedureConverter:
         if typed_nodes and not datatype_mappings:
             warnings.append({"code": "NO_DATA_TYPE_MAPPINGS_FOUND"})
 
+        tvp_rule = syntax_metadata.get("TABLE-VALUED PARAMETER (TVP)", {})
+        tvp_opts = (
+            tvp_rule.get("handler_options", {})
+            if isinstance(tvp_rule, dict)
+            else {}
+        )
+        inline_tvp_defs = node.metadata.get("table_type_definitions", {})
+        if not isinstance(inline_tvp_defs, dict):
+            inline_tvp_defs = {}
+        db_tvp_defs = loaded_mappings.source_mappings.get("TABLE_VALUED", {})
+        if not isinstance(db_tvp_defs, dict):
+            db_tvp_defs = {}
+        normalized_db_tvp_defs = {
+            re.sub(r'[\[\]"\s]', "", key).casefold(): mapping
+            for key, mapping in db_tvp_defs.items()
+        }
+
+        resolved_tvp_defs: dict[str, dict] = {}
+        missing_tvp_col_types: set[str] = set()
         for parameter in converted.parameters:
+            if parameter.metadata.get("parameter_kind") != "TABLE_VALUED_PARAMETER":
+                continue
+            type_schema = str(
+                parameter.data_type_metadata.get("type_schema") or ""
+            ).strip().strip('[]"')
+            base_type = parameter.data_type.strip().strip('[]"')
+            raw_qualified = f"{type_schema}.{base_type}" if type_schema else base_type
+            lookup_keys = [raw_qualified.casefold()]
+            if not type_schema:
+                if converted.header.schema:
+                    lookup_keys.append(
+                        f"{converted.header.schema.strip().strip('[]\"')}.{base_type}".casefold()
+                    )
+                lookup_keys.append(f"dbo.{base_type}".casefold())
+            else:
+                lookup_keys.append(base_type.casefold())
+
+            source_def = None
+            for key in lookup_keys:
+                if key in inline_tvp_defs:
+                    source_def = inline_tvp_defs[key]
+                    break
+            if source_def is None:
+                for key in lookup_keys:
+                    db_entry = normalized_db_tvp_defs.get(key)
+                    if isinstance(db_entry, dict):
+                        db_meta = db_entry.get("metadata", {})
+                        if isinstance(db_meta, dict) and isinstance(db_meta.get("columns"), list):
+                            source_def = {
+                                "schema": type_schema or None,
+                                "name": base_type,
+                                "columns": db_meta["columns"],
+                                "target": db_entry.get("target"),
+                            }
+                            break
+            if source_def is None or not source_def.get("columns"):
+                warnings.append({
+                    "code": "TVP_TYPE_METADATA_NOT_FOUND",
+                    "source_type": raw_qualified,
+                    "parameter_name": parameter.name,
+                    "message": (
+                        f"Table-valued parameter @{parameter.name} references user-defined "
+                        f"table type '{raw_qualified}', which has no CREATE TYPE ... AS TABLE "
+                        "definition or TABLE_VALUED column metadata configured."
+                    ),
+                    "location": self._location_text(parameter.location),
+                })
+                continue
+            if source_def.get("unsupported_features"):
+                warnings.append({
+                    "code": "TVP_TYPE_METADATA_NOT_FOUND",
+                    "source_type": raw_qualified,
+                    "parameter_name": parameter.name,
+                    "message": "; ".join(str(x) for x in source_def["unsupported_features"]),
+                    "location": self._location_text(parameter.location),
+                })
+                continue
+
+            resolved_tvp_defs[parameter.name.casefold()] = source_def
+            for col in source_def["columns"]:
+                col_type = str(col.get("data_type") or "").strip()
+                if col_type:
+                    missing_tvp_col_types.add(col_type)
+
+        if missing_tvp_col_types:
+            extra_mappings = load_procedure_mappings(
+                source_dialect,
+                target_dialect,
+                source_types=missing_tvp_col_types,
+                syntax_constructs=(),
+                outputs=(),
+                functions=(),
+                source_sql="",
+            )
+            if extra_mappings.data_types:
+                datatype_mappings = {
+                    **extra_mappings.data_types,
+                    **datatype_mappings,
+                }
+                datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
+                statement_converter.datatype_mappings = datatype_mappings
+                statement_converter.expression_converter.datatype_converter = (
+                    MSSQLDataTypeConverter(datatype_mappings)
+                )
+
+        tvp_sources: dict[str, dict[str, object]] = {}
+        alias_prefix = str(tvp_opts.get("alias_prefix") or "_tvp_")
+        for parameter in converted.parameters:
+            if (
+                parameter.metadata.get("parameter_kind") == "TABLE_VALUED_PARAMETER"
+                and isinstance(tvp_rule, dict)
+                and tvp_rule.get("auto_convert")
+                and isinstance(tvp_opts, dict)
+            ):
+                source_def = resolved_tvp_defs.get(parameter.name.casefold())
+                if source_def is None:
+                    continue
+                base_type = str(source_def.get("name") or parameter.data_type).strip().strip('[]"')
+                type_schema = str(
+                    parameter.data_type_metadata.get("type_schema")
+                    or source_def.get("schema")
+                    or ""
+                ).strip().strip('[]"')
+                if tvp_opts.get("lowercase_type_name", True):
+                    base_type = base_type.lower()
+                    type_schema = type_schema.lower() if type_schema else ""
+                qualified_type = (
+                    f"{type_schema}.{base_type}" if type_schema else base_type
+                )
+                converted_columns: list[dict[str, object]] = []
+                for col in source_def["columns"]:
+                    col_name = str(col.get("name") or "").strip()
+                    col_quoted = bool(col.get("quoted")) or col_name.startswith(("[", '"'))
+                    clean_col = col_name.strip('[]"')
+                    pg_col = clean_col if col_quoted else clean_col.lower()
+                    col_source_type = str(col.get("data_type") or "").strip()
+                    mapped_col_type, col_found = datatype_converter.convert_with_status(
+                        col_source_type
+                    )
+                    if not col_found:
+                        warnings.append({
+                            "code": "TYPE_MAPPING_NOT_FOUND",
+                            "source_type": col_source_type,
+                            "parameter_name": parameter.name,
+                            "column_name": clean_col,
+                            "location": self._location_text(parameter.location),
+                        })
+                    converted_columns.append({
+                        "name": clean_col,
+                        "pg_name": pg_col,
+                        "quoted": col_quoted,
+                        "data_type": mapped_col_type,
+                    })
+
+                type_template = str(
+                    tvp_opts.get("parameter_type_template") or "{target_type}[]"
+                )
+                from_template = str(
+                    tvp_opts.get("from_source_template")
+                    or "UNNEST({target_variable})"
+                )
+                parameter.data_type = type_template.format(
+                    target_type=qualified_type
+                )
+                parameter.metadata = {
+                    **parameter.metadata,
+                    "tvp_type_definition": {
+                        "schema": type_schema or None,
+                        "name": base_type,
+                        "qualified_type": qualified_type,
+                        "columns": converted_columns,
+                    },
+                }
+                source_name = parameter.name.removeprefix("@").casefold()
+                target_var = variable_names.get(
+                    source_name, f"p_{source_name}"
+                )
+                tvp_sources[target_var.casefold()] = {
+                    "expression": from_template.format(target_variable=target_var),
+                    "default_alias": f"{alias_prefix}{source_name}",
+                    "columns": [
+                        {"name": c["pg_name"], "quoted": c["quoted"]}
+                        for c in converted_columns
+                    ],
+                }
+                continue
             source_type = parameter.data_type
             mapped, found = datatype_converter.convert_with_status(source_type)
             parameter.data_type = mapped
@@ -330,6 +532,7 @@ class MSSQLProcedureConverter:
                     statement_converter.expression_converter,
                     loaded_mappings.typed_default_mappings,
                 )
+        statement_converter.tvp_sources = tvp_sources
 
         self._hoist_catch_diagnostic_assignments(
             converted.body, converted.declarations
@@ -483,6 +686,9 @@ class MSSQLProcedureConverter:
                 ),
             })
         converted.body = [statement_converter.convert(item) for item in source_body]
+        self._prune_unused_openxml_handle_declarations(
+            converted, statement_converter.consumed_openxml_handles
+        )
         self._apply_stateful_insert_rewrites(converted.body)
         converted.body, identity_warnings = apply_identity_mapping(
             converted.body,
@@ -540,6 +746,7 @@ class MSSQLProcedureConverter:
                 "STATEMENT_NOT_MAPPED",
                 "EXPRESSION_REQUIRES_REVIEW",
                 "TYPE_MAPPING_NOT_FOUND",
+                "TVP_TYPE_METADATA_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
                 "TABLE_VARIABLE_REQUIRES_REVIEW",
                 "DATABASE_MAPPING_REQUIRES_REVIEW",
@@ -954,6 +1161,32 @@ class MSSQLProcedureConverter:
             )
         return False
 
+    @staticmethod
+    def _collect_tvp_type_constructs(
+        parameters, default_schema: str | None = None
+    ) -> set[str]:
+        """Collect TABLE_VALUED type lookup names for READONLY parameters."""
+        constructs: set[str] = set()
+        clean_default_schema = (
+            str(default_schema).strip().strip('[]"') if default_schema else ""
+        )
+        for parameter in parameters or ():
+            if getattr(parameter, "metadata", {}).get("parameter_kind") != "TABLE_VALUED_PARAMETER":
+                continue
+            base_type = str(getattr(parameter, "data_type", "") or "").strip().strip('[]"')
+            type_schema = str(
+                getattr(parameter, "data_type_metadata", {}).get("type_schema") or ""
+            ).strip().strip('[]"')
+            if base_type:
+                constructs.add(base_type)
+            if type_schema and base_type:
+                constructs.add(f"{type_schema}.{base_type}")
+            elif base_type:
+                if clean_default_schema:
+                    constructs.add(f"{clean_default_schema}.{base_type}")
+                constructs.add(f"dbo.{base_type}")
+        return constructs
+
     @classmethod
     def _collect_source_types(cls, value) -> set[str]:
         """Collect IR data types and types from embedded T-SQL statements."""
@@ -969,6 +1202,21 @@ class MSSQLProcedureConverter:
                     for column in item.metadata.get("columns", [])
                 )
                 return
+            if (
+                getattr(item, "metadata", {}).get("parameter_kind")
+                == "TABLE_VALUED_PARAMETER"
+            ):
+                return
+            if hasattr(item, "metadata") and isinstance(getattr(item, "metadata", None), dict):
+                inline_tvps = item.metadata.get("table_type_definitions")
+                if isinstance(inline_tvps, dict):
+                    for tvp_def in inline_tvps.values():
+                        if isinstance(tvp_def, dict):
+                            found.update(
+                                str(col["data_type"])
+                                for col in tvp_def.get("columns", [])
+                                if isinstance(col, dict) and col.get("data_type")
+                            )
             if isinstance(item, Statement):
                 source_sql = item.original_sql or item.attributes.get("source_sql", "")
                 if item.statement_type in {
@@ -980,6 +1228,8 @@ class MSSQLProcedureConverter:
                     StatementKind.TEMPORARY_OBJECT,
                 } and source_sql:
                     found.update(extract_tsql_data_types(source_sql))
+                    if re.search(r"\bOPENXML\s*\(", source_sql, re.IGNORECASE):
+                        found.update(extract_openxml_with_types(source_sql))
             if isinstance(item, dict):
                 for key, child in item.items():
                     if key == "data_type" and isinstance(child, str):
@@ -1013,15 +1263,105 @@ class MSSQLProcedureConverter:
         return False
 
     @classmethod
+    def _prune_unused_openxml_handle_declarations(
+        cls, procedure: Procedure, consumed_handles: set[str]
+    ) -> None:
+        """Drop consumed OPENXML integer handle variables no longer used in target SQL."""
+        if not consumed_handles:
+            return
+
+        remaining_sql_parts: list[str] = []
+
+        def collect_remaining(statements: list[Statement]) -> None:
+            for statement in statements:
+                if statement.metadata.get("skip_generation"):
+                    continue
+                if statement.statement_type == StatementKind.DECLARE:
+                    continue
+                pg_sql = statement.metadata.get("postgres_sql")
+                if isinstance(pg_sql, str) and pg_sql.strip():
+                    remaining_sql_parts.append(pg_sql)
+                else:
+                    if statement.original_sql and not statement.body:
+                        remaining_sql_parts.append(statement.original_sql)
+                    for attr_val in statement.attributes.values():
+                        if isinstance(attr_val, str):
+                            remaining_sql_parts.append(attr_val)
+                collect_remaining(statement.body)
+                collect_remaining(statement.else_body)
+                collect_remaining(statement.attributes.get("catch_body", []))
+
+        collect_remaining(procedure.body)
+        collect_remaining(procedure.exception_handlers)
+        remaining_blob = "\n".join(remaining_sql_parts)
+
+        unused: set[str] = set()
+        for handle_key in consumed_handles:
+            pat = re.compile(
+                rf"(?<![\w$])(?:@{re.escape(handle_key)}|p_{re.escape(handle_key)})(?![\w$])",
+                re.IGNORECASE,
+            )
+            if not pat.search(remaining_blob):
+                unused.add(handle_key)
+
+        if not unused:
+            return
+
+        procedure.declarations = [
+            decl
+            for decl in procedure.declarations
+            if str(getattr(decl, "name", "")).lstrip("@").casefold() not in unused
+        ]
+
+        def mark_declare_skipped(statements: list[Statement]) -> None:
+            for statement in statements:
+                if statement.statement_type == StatementKind.DECLARE:
+                    decls = statement.attributes.get("declarations") or []
+                    kept = [
+                        d
+                        for d in decls
+                        if str(getattr(d, "name", "")).lstrip("@").casefold() not in unused
+                    ]
+                    if decls and not kept:
+                        statement.metadata["skip_generation"] = True
+                        statement.metadata["postgres_sql"] = ""
+                    elif len(kept) != len(decls):
+                        statement.attributes["declarations"] = kept
+                mark_declare_skipped(statement.body)
+                mark_declare_skipped(statement.else_body)
+                mark_declare_skipped(statement.attributes.get("catch_body", []))
+
+        mark_declare_skipped(procedure.body)
+        mark_declare_skipped(procedure.exception_handlers)
+
+    @classmethod
     def _collect_query_handler_rules(cls, statements: list[Statement]) -> set[str]:
         """Load syntax-handler mappings for relational AST constructs in a procedure."""
         requested: set[str] = set()
         construct_pattern = re.compile(
-            r"\b(PIVOT|UNPIVOT|TABLESAMPLE|SYSTEM_TIME)\b", re.IGNORECASE
+            r"\b(PIVOT|UNPIVOT|TABLESAMPLE|SYSTEM_TIME|OPENXML|SP_XML_PREPAREDOCUMENT|SP_XML_REMOVEDOCUMENT)\b",
+            re.IGNORECASE,
         )
+        xml_method_pattern = re.compile(r"\.(nodes|value)\s*\(", re.IGNORECASE)
 
         def visit(items):
             for statement in items:
+                if (
+                    statement.statement_type == StatementKind.INSERT
+                    and isinstance(statement.attributes.get("exec_call"), dict)
+                ):
+                    requested.add("INSERT EXEC")
+                if statement.statement_type == StatementKind.CALL and isinstance(
+                    statement.attributes.get("call"), dict
+                ):
+                    proc = (
+                        str(statement.attributes["call"].get("procedure") or "")
+                        .split(".")[-1]
+                        .strip("[]\"` ")
+                        .upper()
+                    )
+                    if proc in {"SP_XML_PREPAREDOCUMENT", "SP_XML_REMOVEDOCUMENT"}:
+                        requested.add(proc)
                 source_sql = (
                     statement.attributes.get("source_sql")
                     or statement.original_sql
@@ -1030,6 +1370,10 @@ class MSSQLProcedureConverter:
                 requested.update(
                     match.group(1).upper()
                     for match in construct_pattern.finditer(source_sql)
+                )
+                requested.update(
+                    f"XML.{match.group(1).upper()}()"
+                    for match in xml_method_pattern.finditer(source_sql)
                 )
                 visit(statement.body)
                 visit(statement.else_body)

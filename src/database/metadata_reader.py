@@ -15,6 +15,7 @@ _EXECUTABLE_MAPPING_CATEGORIES = {
     "FUNCTION",
     "SEQUENCE",
     "IDENTITY_COLUMN",
+    "TABLE_VALUED",
 }
 _PROTECTED_SQL = re.compile(
     r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\[(?:[^\]]|\]\])*\]"

@@ -1380,10 +1380,69 @@ MAPPINGS = [
     ('PERCENTILE', 'STDEVP()', 'population standard deviation', 'PATTERN', 'stdevp_handler', 90, {}),
     ('PERCENTILE', 'VAR()', 'VAR_SAMP()', 'PATTERN', 'variance_handler', 90, {}),
     ('PERCENTILE', 'VARP()', 'VAR_POP()', 'PATTERN', 'variance_population_handler', 90, {}),
-    ('XML', 'XML.value()', 'XPath extraction', 'PATTERN', 'xml_value_handler', 100, {}),
-    ('XML', 'XML.nodes()', 'XML set expansion', 'PATTERN', 'xml_nodes_handler', 100, {}),
+    ('XML', 'XML.value()', 'XPath extraction', 'PATTERN', 'xml_value_handler', 100, {
+        'handler_options': {
+            'target_construct': 'XMLTABLE',
+            'scalar_row_xpath': '.',
+            'scalar_alias_prefix': '_xml_val',
+            'scalar_column_name': 'xml_value',
+            'xml_type': 'XML',
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
+    ('XML', 'XML.nodes()', 'XML set expansion', 'PATTERN', 'xml_nodes_handler', 100, {
+        'handler_options': {
+            'target_construct': 'XMLTABLE',
+            'column_prefix': 'xml_col_',
+            'default_column_name': 'xml_node',
+            'default_column_type': 'TEXT',
+            'default_column_path': '.',
+            'default_table_alias': '_xml_nodes',
+            'xml_type': 'XML',
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
     ('XML', 'XML.query()', 'XPath query', 'PATTERN', 'xml_query_handler', 100, {}),
     ('XML', 'XML.exist()', 'XPath existence', 'PATTERN', 'xml_exist_handler', 100, {}),
+    ('XML', 'OPENXML', 'XMLTABLE', 'PATTERN', 'openxml_handler', 100, {
+        'handler_options': {
+            'target_construct': 'XMLTABLE',
+            'prepare_procedure': 'sp_xml_preparedocument',
+            'remove_procedure': 'sp_xml_removedocument',
+            'default_alias': '_openxml',
+            'default_flags': 1,
+            'xml_type': 'XML',
+            'flag_path_templates': {
+                '1': '@{column}',
+                '2': '{column}',
+                '3': '@{column}|{column}',
+                '8': '@{column}',
+            },
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
+    ('XML', 'sp_xml_preparedocument', 'XML document prepare (handled inline by XMLTABLE)', 'EXACT', 'xml_prepare_document_handler', 100, {
+        'handler_options': {
+            'skip_generation': True,
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
+    ('XML', 'sp_xml_removedocument', 'XML document cleanup (handled inline by XMLTABLE)', 'EXACT', 'xml_remove_document_handler', 100, {
+        'handler_options': {
+            'skip_generation': True,
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
     ('XML', 'XML.modify()', 'XML modification strategy', 'PATTERN', 'xml_modify_handler', 90, {}),
     ('XML', 'FOR XML PATH', 'XML aggregation', 'PATTERN', 'for_xml_handler', 90, {}),
     ('XML', 'FOR XML AUTO', 'XML aggregation', 'PATTERN', 'for_xml_auto_handler', 90, {}),
@@ -1583,7 +1642,22 @@ MAPPINGS = [
     ('PROCEDURE_RESULT', 'multiple result sets', 'multiple REFCURSOR outputs or staged result contract', 'CONTEXT', 'multiple_resultset_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Define result ordering, cursor names, caller transaction, and fetch behavior.'}),
     ('PROCEDURE', 'RETURN integer status', 'OUT parameter / procedure status contract', 'CONTEXT', 'procedure_return_status_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('PROCEDURE', 'EXEC procedure with named arguments', 'CALL procedure with named arguments', 'CONTEXT', 'procedure_call_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('PROCEDURE', 'INSERT EXEC', 'CALL plus staging/refcursor processing', 'CONTEXT', 'insert_exec_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('PROCEDURE', 'INSERT EXEC', 'CALL plus staging/refcursor processing', 'CONTEXT', 'insert_exec_conversion', 10, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': (
+            'PostgreSQL does not support INSERT INTO ... CALL; migrated procedures returning a result set '
+            'expose an INOUT refcursor parameter, so INSERT ... EXEC is converted to CALL + FETCH loop + INSERT + CLOSE.'
+        ),
+        'handler_options': {
+            'cursor_variable_name': 'v_exec_cursor',
+            'row_variable_name': 'v_exec_row',
+            'cursor_parameter_name': 'p_migration_result_2',
+            'fetch_direction': 'NEXT',
+            'requires_explicit_columns': True,
+        },
+    }),
     ('PROCEDURE', 'EXECUTE AS', 'SECURITY DEFINER or role-based design', 'CONTEXT', 'execute_as_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('CONTROL_FLOW', 'IF ... ELSE', 'IF ... THEN ... ELSE ... END IF', 'CONTEXT', 'if_else_conversion', 40, {'level': 4, 'auto_convert': False}),
     ('CONTROL_FLOW', 'DECLARE @variable', 'DECLARE variable', 'CONTEXT', 'variable_declaration_conversion', 40, {'level': 4, 'auto_convert': False}),
@@ -1695,8 +1769,30 @@ MAPPINGS = [
     ('PERFORMANCE', 'FORCE ORDER', 'join_collapse_limit = 1', 'PATTERN', 'performance_hint_handler', 70, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL planner respects FROM order when join_collapse_limit = 1.'}),
     ('PERFORMANCE', 'LOOP / MERGE / HASH JOIN hints', 'enable_nestloop / enable_mergejoin / enable_hashjoin', 'PATTERN', 'join_hint_handler', 70, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Session or query-level planner method flags.'}),
     ('PERFORMANCE', 'OPTIMIZE FOR UNKNOWN', 'generic query plan', 'PATTERN', 'optimize_hint_handler', 70, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Prevents parameter sniffing; in PostgreSQL, use PREPARE or plan_cache_mode = force_generic_plan.'}),
-    ('TABLE_VALUED', 'Table-Valued Parameter (TVP)', 'composite type array / temporary table / JSONB', 'CONTEXT', 'tvp_handler', 90, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Pass TVPs as array of composite type (my_type[]), JSONB, or stage in a temp table.'}),
+    ('TABLE_VALUED', 'Table-Valued Parameter (TVP)', 'composite type array / temporary table / JSONB', 'CONTEXT', 'tvp_handler', 90, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': (
+            'SQL Server READONLY table-valued parameters map to PostgreSQL composite type arrays '
+            '(schema.type[]) expanded via UNNEST(param) WITH explicit column aliases from the source table type.'
+        ),
+        'handler_options': {
+            'parameter_type_template': '{target_type}[]',
+            'from_source_template': 'UNNEST({target_variable})',
+            'alias_prefix': '_tvp_',
+            'lowercase_type_name': True,
+            'emit_composite_type_ddl': True,
+            'type_dollar_tag': '$sp_tvp$',
+        },
+    }),
     ('TABLE_VALUED', 'CREATE TYPE ... AS TABLE', 'CREATE TYPE ... AS (composite type)', 'CONTEXT', 'table_type_handler', 90, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Table types become PostgreSQL composite types or schemas for staging tables.'}),
+    ('TABLE_VALUED', 'dbo.TagInputType', 'dbo.taginputtype', 'EXACT', None, 100, {
+        'columns': [
+            {'name': 'TagID', 'data_type': 'INT'},
+            {'name': 'TagName', 'data_type': 'VARCHAR(50)'},
+        ],
+    }),
     ('SYNTAX', 'OUTPUT INTO @table', 'RETURNING ... INTO / staging CTE', 'PATTERN', 'output_into_handler', 90, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL uses RETURNING col INTO var or WITH inserted AS (...) INSERT INTO target.'}),
 ]
 

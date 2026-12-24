@@ -13,7 +13,13 @@ from src.generators.postgres_generator import (
 from src.parsers.mssql_parser import MSSQLParser
 from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
 from scripts.seed_mssql_postgres import MAPPINGS
+from tests.integration.test_select_bdd_suite import load_all_bdd_scenarios
 
+
+_XACT_SCENARIOS = {
+    scn["id"]: scn["sql"]
+    for scn in load_all_bdd_scenarios(pattern="xact_state_diagnostics.feature")
+}
 
 _XACT_STATE_REASON = (
     "XACT_STATE() tri-state transaction status cannot be safely translated "
@@ -40,19 +46,11 @@ def _convert(source_sql):
 
 
 @pytest.mark.parametrize(
-    "source_sql",
-    [
-        "CREATE PROCEDURE dbo.p AS BEGIN SELECT XACT_STATE() AS State; END;",
-        "CREATE PROCEDURE dbo.p AS BEGIN IF XACT_STATE() = 1 SELECT 1; END;",
-        "CREATE PROCEDURE dbo.p AS BEGIN DECLARE @State INT = XACT_STATE(); SELECT @State AS State; END;",
-        (
-            "CREATE PROCEDURE dbo.p AS BEGIN BEGIN TRY SELECT 1; END TRY "
-            "BEGIN CATCH IF XACT_STATE() = 1 COMMIT TRANSACTION; END CATCH; END;"
-        ),
-    ],
+    "scenario_id",
+    ["XACT-001", "XACT-002", "XACT-003", "XACT-004"],
 )
-def test_non_guard_xact_state_is_reported_without_fake_value(source_sql):
-    converted = _convert(source_sql)
+def test_non_guard_xact_state_is_reported_without_fake_value(scenario_id):
+    converted = _convert(_XACT_SCENARIOS[scenario_id])
 
     assert any(
         warning.get("reason_code") == "XACT_STATE_UNSUPPORTED"
@@ -68,22 +66,11 @@ def test_non_guard_xact_state_is_reported_without_fake_value(source_sql):
 
 
 @pytest.mark.parametrize(
-    "source_sql",
-    [
-        (
-            "CREATE PROCEDURE dbo.p AS BEGIN BEGIN TRY SELECT 1; END TRY "
-            "BEGIN CATCH DECLARE @State INT = XACT_STATE(); "
-            "SELECT @State AS State; END CATCH; END;"
-        ),
-        (
-            "CREATE PROCEDURE dbo.p AS BEGIN BEGIN TRY SELECT 1; END TRY "
-            "BEGIN CATCH SELECT XACT_STATE() AS TransactionState; "
-            "IF XACT_STATE() <> 0 ROLLBACK TRANSACTION; END CATCH; END;"
-        ),
-    ],
+    "scenario_id",
+    ["XACT-005", "XACT-006"],
 )
-def test_catch_xact_state_diagnostic_handled_explicitly_without_null_or_fake_value(source_sql):
-    converted = _convert(source_sql)
+def test_catch_xact_state_diagnostic_handled_explicitly_without_null_or_fake_value(scenario_id):
+    converted = _convert(_XACT_SCENARIOS[scenario_id])
 
     assert any(
         warning.get("code") == "XACT_STATE_SEMANTIC_DIFFERENCE"
@@ -100,21 +87,7 @@ def test_catch_xact_state_diagnostic_handled_explicitly_without_null_or_fake_val
 
 
 def test_pure_catch_xact_state_rollback_guard_is_removed():
-    converted = _convert(
-        """
-        CREATE PROCEDURE dbo.p AS
-        BEGIN
-            BEGIN TRY
-                SELECT 1;
-            END TRY
-            BEGIN CATCH
-                IF XACT_STATE() <> 0
-                    ROLLBACK TRANSACTION;
-                SELECT 2;
-            END CATCH;
-        END;
-        """
-    )
+    converted = _convert(_XACT_SCENARIOS["XACT-007"])
 
     assert not any(
         warning.get("reason_code") == "XACT_STATE_UNSUPPORTED"

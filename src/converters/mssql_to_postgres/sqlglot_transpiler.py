@@ -7,7 +7,10 @@ from collections.abc import Iterable
 from typing import Any
 
 from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
-from src.converters.mssql_to_postgres.dynamic_sql import resolve_sequence_nextval_sql
+from src.converters.mssql_to_postgres.dynamic_sql import (
+    resolve_sequence_nextval_sql,
+    split_sql_commas,
+)
 from src.converters.mssql_to_postgres.function_handlers import (
     FunctionHandlerError,
     apply_mssql_function_handler,
@@ -150,6 +153,8 @@ def transpile_tsql_statement_to_postgres(
     remove_select_into: bool = False,
     json_document_variables: dict[str, str] | None = None,
     sequence_value_config: dict[str, Any] | None = None,
+    tvp_sources: dict[str, str] | None = None,
+    openxml_handles: dict[str, str] | None = None,
 ) -> str:
     """Transpile a complete embedded statement, never a procedure body.
 
@@ -184,6 +189,13 @@ def transpile_tsql_statement_to_postgres(
         sql = sql[:maxrecursion.start()].rstrip().rstrip(";")
 
     sql = _rewrite_for_xml_path_stuff_aggregation(sql)
+    sql = _rewrite_openxml_clauses(
+        sql,
+        datatype_mappings=datatype_mappings,
+        syntax_handlers=syntax_handlers,
+        syntax_handler_options=syntax_handler_options,
+        openxml_handles=openxml_handles,
+    )
 
     handlers = {
         name.strip().upper().removesuffix("()"): value
@@ -265,6 +277,7 @@ def transpile_tsql_statement_to_postgres(
                 sqlglot,
                 syntax_handlers,
                 syntax_handler_options,
+                datatype_mappings=datatype_mappings,
             )
             for expression in expressions
         ]
@@ -292,6 +305,11 @@ def transpile_tsql_statement_to_postgres(
             )
             for expression in expressions
         ]
+        if tvp_sources:
+            expressions = [
+                _rewrite_tvp_table_sources(expression, sqlglot, tvp_sources)
+                for expression in expressions
+            ]
         datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
         expressions = [
             item.transform(
@@ -487,6 +505,284 @@ def _rewrite_for_xml_path_stuff_aggregation(sql: str) -> str:
     return sql
 
 
+_OPENXML_CLAUSE_KEYWORD_STOP = frozenset({
+    "WHERE", "ORDER", "GROUP", "HAVING", "INNER", "LEFT", "RIGHT", "FULL",
+    "CROSS", "OUTER", "JOIN", "ON", "UNION", "EXCEPT", "INTERSECT", "SET",
+    "VALUES", "OUTPUT", "RETURNING", "OPTION", "FOR", "INTO", "FROM",
+    "USING", "WHEN", "THEN", "ELSE", "END", "AS",
+})
+_OPENXML_XQUERY_EXT_RE = re.compile(
+    r"\bsql\s*:\s*(?:variable|column)\s*\(", re.IGNORECASE
+)
+
+
+def _find_matching_paren(sql: str, open_pos: int) -> int | None:
+    """Return index of the matching ')' for '(' at open_pos, skipping literals/comments."""
+    depth = 1
+    index = open_pos + 1
+    while index < len(sql):
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index + 2)
+            index = len(sql) if newline < 0 else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            index = _block_comment_end(sql, index)
+            continue
+        if sql[index] in {"'", '"', "["}:
+            closing = "]" if sql[index] == "[" else sql[index]
+            index = _quoted_end(sql, index, closing)
+            continue
+        if sql[index] == "(":
+            depth += 1
+        elif sql[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _split_openxml_column_spec(spec: str) -> tuple[str, str, str | None]:
+    """Parse '<ColName> <DataType> [ColPattern]' inside OPENXML WITH (...)."""
+    stripped = spec.strip()
+    ident_match = re.match(
+        r"^(?P<ident>\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*)\s+(?P<rest>[\s\S]+)$",
+        stripped,
+    )
+    if not ident_match:
+        raise SQLFragmentTranslationError(
+            f"Unsupported column specification in OPENXML WITH clause: {spec!r}"
+        )
+    ident = ident_match.group("ident").strip()
+    rest = ident_match.group("rest").strip()
+    # Find optional trailing string literal ColPattern outside parentheses.
+    pattern_start = None
+    index = 0
+    depth = 0
+    while index < len(rest):
+        ch = rest[index]
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and (
+            ch == "'"
+            or (
+                ch in "nN"
+                and index + 1 < len(rest)
+                and rest[index + 1] == "'"
+                and (index == 0 or rest[index - 1].isspace())
+            )
+        ):
+            quote_pos = index if ch == "'" else index + 1
+            end_pos = _quoted_end(rest, quote_pos, "'")
+            if not rest[end_pos:].strip():
+                pattern_start = index
+                break
+        index += 1
+
+    if pattern_start is not None:
+        raw_type = rest[:pattern_start].strip()
+        raw_pattern = rest[pattern_start:].strip()
+    else:
+        raw_type = rest
+        raw_pattern = None
+    if not raw_type:
+        raise SQLFragmentTranslationError(
+            f"Missing data type in OPENXML WITH column specification: {spec!r}"
+        )
+    return ident, raw_type, raw_pattern
+
+
+def extract_openxml_with_types(sql: str) -> set[str]:
+    """Collect T-SQL column data types declared inside OPENXML(...) WITH (...)."""
+    found: set[str] = set()
+    for match in re.finditer(r"\bOPENXML\s*\(", sql, re.IGNORECASE):
+        if not _is_sql_code_position(sql, match.start()):
+            continue
+        open_paren = sql.find("(", match.start())
+        close_paren = _find_matching_paren(sql, open_paren)
+        if close_paren is None:
+            continue
+        after_call = sql[close_paren + 1 :]
+        with_match = re.match(r"\s+WITH\s*\(", after_call, re.IGNORECASE)
+        if not with_match:
+            continue
+        with_open = close_paren + 1 + with_match.end() - 1
+        with_close = _find_matching_paren(sql, with_open)
+        if with_close is None:
+            continue
+        for item in split_sql_commas(sql[with_open + 1 : with_close]):
+            if not item.strip():
+                continue
+            try:
+                _, raw_type, _ = _split_openxml_column_spec(item)
+            except SQLFragmentTranslationError:
+                continue
+            found.add(raw_type)
+    return found
+
+
+def _normalize_openxml_xpath_literal(raw_literal: str, context: str) -> str:
+    text = raw_literal.strip()
+    if text[:2].upper() == "N'":
+        text = text[1:]
+    if not (text.startswith("'") and text.endswith("'") and len(text) >= 2):
+        raise SQLFragmentTranslationError(
+            f"{context} requires a static string XPath literal, got {raw_literal!r}."
+        )
+    inner = text[1:-1].replace("''", "'")
+    if not inner.strip():
+        raise SQLFragmentTranslationError(f"{context} XPath expression cannot be empty.")
+    if _OPENXML_XQUERY_EXT_RE.search(inner):
+        raise SQLFragmentTranslationError(
+            f"{context} with sql:variable()/sql:column() cannot be translated to XMLTABLE."
+        )
+    return "'" + inner.replace("'", "''") + "'"
+
+
+def _rewrite_openxml_clauses(
+    sql: str,
+    datatype_mappings: dict[str, str] | None = None,
+    syntax_handlers: dict[str, str] | None = None,
+    syntax_handler_options: dict[str, dict[str, Any]] | None = None,
+    openxml_handles: dict[str, str] | None = None,
+) -> str:
+    """Lower SQL Server OPENXML(...) WITH (...) sources to PostgreSQL XMLTABLE."""
+    matches = [
+        match
+        for match in re.finditer(r"\bOPENXML\s*\(", sql, re.IGNORECASE)
+        if _is_sql_code_position(sql, match.start())
+    ]
+    if not matches:
+        return sql
+
+    handler_name = (syntax_handlers or {}).get("OPENXML", "")
+    if handler_name.casefold() != "openxml_handler":
+        raise SQLFragmentTranslationError(
+            f"No structural query handler is registered for OPENXML (configured handler: {handler_name or 'none'})."
+        )
+    options = (syntax_handler_options or {}).get("OPENXML", {})
+    default_alias = str(options.get("default_alias") or "_openxml").strip() or "_openxml"
+    default_flags = int(options.get("default_flags", 1))
+    xml_type = str(options.get("xml_type") or "XML").strip() or "XML"
+    flag_templates = options.get("flag_path_templates") or {
+        "1": "@{column}",
+        "2": "{column}",
+        "3": "@{column}|{column}",
+        "8": "@{column}",
+    }
+
+    datatype_converter = MSSQLDataTypeConverter(datatype_mappings)
+    handles = {
+        str(key).strip().lstrip("@").strip("[]\" ").casefold(): str(val).strip()
+        for key, val in (openxml_handles or {}).items()
+        if str(key).strip() and str(val).strip()
+    }
+
+    replacements: list[tuple[int, int, str]] = []
+    for match in matches:
+        open_paren = sql.find("(", match.start())
+        close_paren = _find_matching_paren(sql, open_paren)
+        if close_paren is None:
+            raise SQLFragmentTranslationError("Unclosed OPENXML(...) argument list.")
+        args = split_sql_commas(sql[open_paren + 1 : close_paren])
+        if len(args) not in {2, 3}:
+            raise SQLFragmentTranslationError(
+                "OPENXML expects 2 or 3 arguments: (idoc, rowpattern[, flags])."
+            )
+        handle_token = args[0].strip()
+        handle_key = handle_token.lstrip("@").strip("[]\" ").casefold()
+        xml_source = handles.get(handle_key)
+        if not xml_source:
+            raise SQLFragmentTranslationError(
+                f"OPENXML handle {handle_token!r} has no active sp_xml_preparedocument binding."
+            )
+        row_xpath_lit = _normalize_openxml_xpath_literal(args[1], "OPENXML rowpattern")
+        flags = default_flags
+        if len(args) == 3 and args[2].strip():
+            flags_str = args[2].strip()
+            if not re.fullmatch(r"\d+", flags_str):
+                raise SQLFragmentTranslationError(
+                    f"OPENXML flags must be an integer constant, got {flags_str!r}."
+                )
+            flags = int(flags_str)
+        flag_mode = str((flags & 3) or 1)
+        path_template = str(flag_templates.get(flag_mode) or flag_templates.get("1") or "@{column}")
+
+        after_call = sql[close_paren + 1 :]
+        with_match = re.match(r"\s+WITH\s*", after_call, re.IGNORECASE)
+        if not with_match:
+            raise SQLFragmentTranslationError(
+                "OPENXML requires a WITH (...) column schema to translate to PostgreSQL XMLTABLE."
+            )
+        with_pos = close_paren + 1 + with_match.end()
+        if with_pos >= len(sql) or sql[with_pos] != "(":
+            raise SQLFragmentTranslationError(
+                "OPENXML ... WITH table_name without an explicit column list cannot be "
+                "translated to PostgreSQL XMLTABLE without target column metadata."
+            )
+        with_close = _find_matching_paren(sql, with_pos)
+        if with_close is None:
+            raise SQLFragmentTranslationError("Unclosed OPENXML WITH (...) column schema.")
+
+        col_specs = [
+            item.strip()
+            for item in split_sql_commas(sql[with_pos + 1 : with_close])
+            if item.strip()
+        ]
+        if not col_specs:
+            raise SQLFragmentTranslationError("OPENXML WITH (...) column schema cannot be empty.")
+
+        rendered_cols: list[str] = []
+        for col_spec in col_specs:
+            col_ident, raw_type, raw_pattern = _split_openxml_column_spec(col_spec)
+            pg_type, found = datatype_converter.convert_with_status(raw_type)
+            if not found:
+                raise SQLFragmentTranslationError(
+                    f"No PostgreSQL data type mapping is configured for {raw_type!r} in OPENXML WITH."
+                )
+            clean_col = col_ident.strip("[]\" ")
+            if raw_pattern is not None:
+                col_xpath_lit = _normalize_openxml_xpath_literal(
+                    raw_pattern, f"OPENXML column {clean_col!r}"
+                )
+            else:
+                default_xpath = path_template.format(column=clean_col)
+                col_xpath_lit = "'" + default_xpath.replace("'", "''") + "'"
+            safe_col_ident = (
+                col_ident
+                if re.fullmatch(r"[A-Za-z_][\w$]*", col_ident)
+                else '"' + clean_col.replace('"', '""') + '"'
+            )
+            rendered_cols.append(f"{safe_col_ident} {pg_type} PATH {col_xpath_lit}")
+
+        trailing = sql[with_close + 1 :]
+        alias_match = re.match(
+            r"\s+(?:(?P<as_kw>AS)\s+)?(?P<alias>\[[^\]]+\]|\"[^\"]+\"|[A-Za-z_][\w$]*)",
+            trailing,
+            re.IGNORECASE,
+        )
+        has_explicit_alias = bool(
+            alias_match
+            and (
+                alias_match.group("as_kw")
+                or alias_match.group("alias").strip("[]\" ").upper()
+                not in _OPENXML_CLAUSE_KEYWORD_STOP
+            )
+        )
+        alias_clause = "" if has_explicit_alias else f" AS {default_alias}"
+        xmltable_sql = (
+            f"XMLTABLE({row_xpath_lit} PASSING CAST({xml_source} AS {xml_type}) "
+            f"COLUMNS {', '.join(rendered_cols)}){alias_clause}"
+        )
+        replacements.append((match.start(), with_close + 1, xmltable_sql))
+
+    for start, end, replacement in reversed(replacements):
+        sql = sql[:start] + replacement + sql[end:]
+    return sql
+
+
 def _is_sql_code_position(sql: str, position: int) -> bool:
     """Check that a match starts outside SQL strings, identifiers, and comments."""
     index = 0
@@ -568,8 +864,12 @@ def transpile_tsql_expression_to_postgres(
     function_handler_options: dict[str, dict[str, Any]] | None = None,
     function_mappings: dict[str, str] | None = None,
     variable_types: dict[str, str] | None = None,
+    syntax_handlers: dict[str, str] | None = None,
+    syntax_handler_options: dict[str, dict[str, Any]] | None = None,
     json_document_variables: dict[str, str] | None = None,
     sequence_value_config: dict[str, Any] | None = None,
+    tvp_sources: dict[str, str] | None = None,
+    openxml_handles: dict[str, str] | None = None,
 ) -> str:
     """Translate one T-SQL expression using the statement handler pipeline."""
     try:
@@ -589,8 +889,12 @@ def transpile_tsql_expression_to_postgres(
         function_handler_options=function_handler_options,
         function_mappings=function_mappings,
         variable_types=variable_types,
+        syntax_handlers=syntax_handlers,
+        syntax_handler_options=syntax_handler_options,
         json_document_variables=json_document_variables,
         sequence_value_config=sequence_value_config,
+        tvp_sources=tvp_sources,
+        openxml_handles=openxml_handles,
     )
     try:
         select = sqlglot.parse_one(translated, read="postgres")
@@ -917,6 +1221,62 @@ def _quote_postgres_keyword_aliases(expression, sqlglot):
     return expression
 
 
+def _rewrite_tvp_table_sources(expression, sqlglot_module, tvp_sources: dict[str, Any]):
+    """Replace table-valued parameter relations with UNNEST(...) AS alias(col1, col2, ...)."""
+    exp = sqlglot_module.exp
+    normalized_sources = {
+        key.casefold(): value for key, value in tvp_sources.items() if value
+    }
+
+    def rewrite(node):
+        if (
+            isinstance(node, exp.Table)
+            and not node.args.get("db")
+            and not node.args.get("catalog")
+        ):
+            spec = normalized_sources.get(node.name.casefold())
+            if spec:
+                if isinstance(spec, dict):
+                    target_expr = str(spec.get("expression") or "")
+                    default_alias = str(spec.get("default_alias") or f"_tvp_{node.name}")
+                    columns = spec.get("columns") or []
+                else:
+                    target_expr = str(spec)
+                    default_alias = f"_tvp_{node.name}"
+                    columns = []
+                parsed = sqlglot_module.parse_one(target_expr, read="postgres")
+                alias = node.args.get("alias")
+                alias_id = (
+                    alias.this
+                    if isinstance(alias, exp.TableAlias) and alias.this is not None
+                    else exp.to_identifier(default_alias)
+                )
+                col_identifiers = (
+                    alias.args.get("columns")
+                    if isinstance(alias, exp.TableAlias) and alias.args.get("columns")
+                    else [
+                        exp.to_identifier(
+                            str(col["name"]),
+                            quoted=bool(col.get("quoted")),
+                        )
+                        for col in columns
+                        if isinstance(col, dict) and col.get("name")
+                    ]
+                )
+                if col_identifiers or alias is not None:
+                    return exp.Table(
+                        this=parsed,
+                        alias=exp.TableAlias(
+                            this=alias_id,
+                            columns=col_identifiers or None,
+                        ),
+                    )
+                return parsed
+        return node
+
+    return expression.transform(rewrite)
+
+
 def _rewrite_boolean_name_contexts(
     expression,
     exp,
@@ -1107,7 +1467,7 @@ def extract_tsql_data_types(sql: str) -> set[str]:
         ) from exc
 
     expressions = sqlglot.parse(sql, read="tsql", error_level=ErrorLevel.IGNORE)
-    return {
+    found = {
         spelling
         for expression in expressions
         if expression is not None
@@ -1117,6 +1477,35 @@ def extract_tsql_data_types(sql: str) -> set[str]:
             data_type.sql(dialect="tsql"),
         }
     }
+    # SQL Server XML .value(xpath, sql_type) passes its target SQL type as a
+    # string literal; parse those literals so DB DATA_TYPE mappings load too.
+    for expression in expressions:
+        if expression is None:
+            continue
+        for anon in expression.find_all(sqlglot.exp.Anonymous):
+            if (
+                isinstance(anon.parent, sqlglot.exp.Dot)
+                and str(anon.this).casefold() == "value"
+                and len(anon.expressions) == 2
+                and isinstance(anon.expressions[1], sqlglot.exp.Literal)
+                and anon.expressions[1].is_string
+            ):
+                raw_type = str(anon.expressions[1].this).strip()
+                if not raw_type:
+                    continue
+                found.add(raw_type)
+                parsed_cast = sqlglot.parse_one(
+                    f"CAST(NULL AS {raw_type})",
+                    read="tsql",
+                    error_level=ErrorLevel.IGNORE,
+                )
+                if isinstance(parsed_cast, sqlglot.exp.Cast) and isinstance(
+                    parsed_cast.args.get("to"), sqlglot.exp.DataType
+                ):
+                    dt = parsed_cast.args["to"]
+                    found.add(dt.sql())
+                    found.add(dt.sql(dialect="tsql"))
+    return found
 
 
 def _apply_data_type_mapping(node, datatype_converter, sqlglot):
