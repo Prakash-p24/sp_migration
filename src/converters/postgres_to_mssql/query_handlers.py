@@ -95,6 +95,14 @@ def rewrite_configured_expression_patterns(expression, sqlglot, rules):
                         elif pattern_item != candidate_item:
                             return False
                 elif pattern_value != candidate_value:
+                    if (
+                        key == "this"
+                        and isinstance(pattern, (exp.Anonymous, exp.Identifier, exp.Var))
+                        and isinstance(pattern_value, str)
+                        and isinstance(candidate_value, str)
+                        and pattern_value.casefold() == candidate_value.casefold()
+                    ):
+                        continue
                     return False
             return True
         return pattern == candidate
@@ -1028,13 +1036,31 @@ def rewrite_postgres_temp_tables(expression, sqlglot, temp_table_names: set[str]
         if isinstance(node, exp.Table) and not node.db:
             if node.name.casefold() in normalized and not node.name.startswith("#"):
                 copied = node.copy()
-                copied.set("this", exp.to_identifier("#" + node.name))
+                copied.set("this", exp.to_identifier("#" + node.name, quoted=False))
+                return copied
+            if (
+                node.name.startswith("#")
+                and node.name[1:].casefold() in normalized
+                and node.this.args.get("quoted")
+            ):
+                copied = node.copy()
+                copied.set("this", exp.to_identifier(node.name, quoted=False))
                 return copied
         if isinstance(node, exp.Column) and node.table and node.table.casefold() in normalized:
             if not node.table.startswith("#"):
                 copied = node.copy()
-                copied.set("table", exp.to_identifier("#" + node.table))
+                copied.set("table", exp.to_identifier("#" + node.table, quoted=False))
                 return copied
+        if (
+            isinstance(node, exp.Column)
+            and node.table.startswith("#")
+            and node.table[1:].casefold() in normalized
+            and node.args.get("table") is not None
+            and node.args["table"].args.get("quoted")
+        ):
+            copied = node.copy()
+            copied.set("table", exp.to_identifier(node.table, quoted=False))
+            return copied
         return node
 
     return expression.transform(rewrite)
@@ -1055,7 +1081,18 @@ def rewrite_postgres_datatype_nodes(
         target_type, found = datatype_converter.convert_with_status(source_type)
         if not found:
             return node
-        return exp.DataType.build(target_type, dialect="tsql")
+        mapped_type = exp.DataType.build(target_type, dialect="tsql")
+        # SQLGlot canonicalizes some SQL Server spellings (for example INT to
+        # INTEGER and DECIMAL to NUMERIC). Preserve the exact database-selected
+        # target spelling while retaining parsed length/precision arguments.
+        type_name = mapped_type.args.get("kind")
+        if not type_name:
+            type_token = mapped_type.args.get("this")
+            type_name = getattr(type_token, "value", type_token)
+        if type_name:
+            mapped_type.set("this", exp.DataType.Type.USERDEFINED)
+            mapped_type.set("kind", str(type_name))
+        return mapped_type
 
     return expression.transform(rewrite)
 
@@ -1250,6 +1287,129 @@ def rewrite_configured_constructor_components(expression, sqlglot, handler_optio
     return expression.transform(rewrite, copy=True)
 
 
+
+def rewrite_postgres_at_time_zone(
+    expression, sqlglot, rules
+):
+    """Apply database-configured PostgreSQL AT TIME ZONE transformations."""
+    if not rules:
+        return expression
+    exp = sqlglot.exp
+    configured = []
+    for rule in rules.values():
+        metadata = rule.get("metadata", {}) if isinstance(rule, dict) else {}
+        if isinstance(metadata, dict) and isinstance(metadata.get("transformations"), list):
+            configured.extend(metadata["transformations"])
+    if not configured:
+        return expression
+
+    def lower(node):
+        if type(node).__name__ not in {"AtTimeZone", "AtTimezone"}:
+            return node
+        zone = node.args.get("zone")
+        if zone is None:
+            raise QueryHandlerError("AT TIME ZONE has no parsed zone operand.")
+        zone_kind = (
+            "INTERVAL"
+            if any(type(child).__name__ == "Interval" for child in zone.walk())
+            else "NAMED_ZONE"
+        )
+        transformations = [
+            item for item in configured
+            if isinstance(item, dict)
+            and str(item.get("zone_expression_type", "")).upper() == zone_kind
+        ]
+        if not transformations:
+            raise QueryHandlerError(
+                f"AT TIME ZONE zone expression type {zone_kind} has no active database transformation rule."
+            )
+        target_function = next(
+            (item.get("target_function") for item in transformations if item.get("target_function")),
+            None,
+        )
+        if str(target_function or "").upper() == "TODATETIMEOFFSET":
+            offset = _configured_interval_offset_minutes(zone, transformations, exp)
+            if offset is None:
+                raise QueryHandlerError(
+                    "The configured fixed-offset rule cannot normalize this interval expression to SQL Server offset minutes."
+                )
+            template = next(
+                (item.get("mssql_template") for item in transformations
+                 if item.get("target_function") == target_function and item.get("mssql_template")),
+                None,
+            )
+            if not template:
+                raise QueryHandlerError(
+                    "The configured fixed-offset rule has no MSSQL expression template."
+                )
+            target = sqlglot.parse_one(template, read="tsql")
+            bindings = {
+                "__VALUE": node.this.copy(),
+                "__OFFSET_MINUTES": offset,
+            }
+            return target.transform(
+                lambda child: bindings.get(child.name.upper(), child)
+                if isinstance(child, exp.Column) else child,
+                copy=True,
+            )
+        return node
+
+    return expression.transform(lower)
+
+
+def _configured_interval_offset_minutes(zone, transformations, exp):
+    """Build an offset-minute expression using units declared by the mapping row."""
+    interval = next(
+        (child for child in zone.walk() if type(child).__name__ == "Interval"), None
+    )
+    if interval is None:
+        return None
+    rule = next(
+        (item for item in transformations
+         if str(item.get("target_function", "")).upper() == "TODATETIMEOFFSET"),
+        {},
+    )
+    multipliers = {
+        str(unit).upper(): value
+        for unit, value in rule.get("interval_unit_multipliers", {}).items()
+    }
+    raw_unit = interval.args.get("unit")
+    unit_name = str(getattr(raw_unit, "this", raw_unit) or "").strip("'\" ").upper()
+    raw_value = interval.args.get("this")
+    literal_value = str(getattr(raw_value, "this", raw_value) or "").strip("'\" ")
+    embedded = re.fullmatch(r"\s*([+-]?\d+(?:\.\d+)?)\s+([A-Za-z_]+)\s*", literal_value)
+    if embedded:
+        unit_name = unit_name or embedded.group(2).upper()
+        quantity = float(embedded.group(1))
+    else:
+        try:
+            quantity = float(literal_value)
+        except (TypeError, ValueError):
+            return None
+    multiplier = multipliers.get(unit_name)
+    if multiplier is None:
+        return None
+    scale = quantity * float(multiplier)
+    interval_nodes = list(interval.walk())
+    multiply = next(
+        (child for child in zone.walk()
+         if type(child).__name__ in {"Mul", "Multiply"}
+         and any(desc is interval for desc in child.walk())),
+        None,
+    )
+    scalar = None
+    if multiply is not None:
+        left, right = multiply.args.get("this"), multiply.args.get("expression")
+        scalar = right if any(desc in interval_nodes for desc in left.walk()) else left
+    if scalar is None:
+        return exp.Literal.number(str(int(scale)) if scale.is_integer() else str(scale))
+    scalar = scalar.copy()
+    if scale == 1:
+        return scalar
+    factor = str(int(scale)) if scale.is_integer() else str(scale)
+    return exp.Mul(this=scalar, expression=exp.Literal.number(factor))
+
+
 def apply_postgres_query_handlers(
     expression,
     sqlglot,
@@ -1257,6 +1417,7 @@ def apply_postgres_query_handlers(
     temp_table_names: set[str] | None = None,
     function_handler_options: dict[str, dict] | None = None,
     function_aliases: dict[str, str] | None = None,
+    time_zone_rules: dict[str, dict] | None = None,
 ):
     """Run all structural PostgreSQL-to-MSSQL query AST rewrites in safe order."""
     expression = rewrite_postgres_on_conflict(expression, sqlglot)
@@ -1268,6 +1429,9 @@ def apply_postgres_query_handlers(
     expression = rewrite_postgres_join_using(expression, sqlglot)
     expression = rewrite_postgres_ilike(expression, sqlglot)
     expression = rewrite_postgres_regex_operators(expression, sqlglot)
+    expression = rewrite_postgres_at_time_zone(
+        expression, sqlglot, time_zone_rules
+    )
     expression = rewrite_postgres_extract_and_datetime(
         expression, sqlglot, function_handler_options, function_aliases
     )

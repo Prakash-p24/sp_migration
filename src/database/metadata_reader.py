@@ -32,7 +32,7 @@ class ProcedureMappings:
     syntax: dict[str, str] = field(default_factory=dict)
     syntax_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     construct_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
-    outputs: dict[str, dict[str, str]] = field(default_factory=dict)
+    outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     operator_mappings: dict[str, str] = field(default_factory=dict)
     function_mappings: dict[str, str] = field(default_factory=dict)
     function_handlers: dict[str, str] = field(default_factory=dict)
@@ -461,7 +461,7 @@ def _build_syntax_rules(
 
 def _build_output_mappings(
     rows, requested: set[str]
-) -> dict[str, dict[str, str]]:
+) -> dict[str, dict[str, Any]]:
     mappings = {}
     for source_value, target_value, mapping_metadata, _ in _matching_rows(
         rows, requested, "OUTPUT"
@@ -469,11 +469,17 @@ def _build_output_mappings(
         if target_value is None:
             continue
         handler_name = (mapping_metadata or {}).get("handler_name")
+        handler_options = (mapping_metadata or {}).get("handler_options", {})
         mappings.setdefault(
             source_value.strip().upper(),
             {
                 "target": target_value.strip(),
                 "handler_name": handler_name.strip() if handler_name else "",
+                "handler_options": (
+                    dict(handler_options)
+                    if isinstance(handler_options, dict)
+                    else {}
+                ),
             },
         )
     return mappings
@@ -527,16 +533,22 @@ def _build_compound_assignment_mappings(rows) -> dict[str, str]:
     return mappings
 
 
-def _build_temp_table_rules(rows) -> dict[str, dict[str, Any]]:
+def _build_temp_table_rules(
+    rows, *, direction: str = "forward"
+) -> dict[str, dict[str, Any]]:
     """Load database-managed PostgreSQL temp-table rendering rules."""
     rules = {}
     for source_value, target_value, mapping_metadata, category_name in rows:
         if category_name.strip().upper() != "TEMP_TABLE":
             continue
         source = " ".join(source_value.strip().upper().split())
+        rule = dict(mapping_metadata) if isinstance(mapping_metadata, dict) else {}
+        if direction.strip().lower() == "reverse" and isinstance(
+            rule.get("reverse_temp_table"), dict
+        ):
+            rules.setdefault(source, rule)
         if source not in {"#LOCAL_TEMP", "##GLOBAL_TEMP", "@TABLE_VARIABLE", "TEMP TABLE DROP"}:
             continue
-        rule = dict(mapping_metadata) if isinstance(mapping_metadata, dict) else {}
         if target_value is not None:
             rule["target"] = target_value.strip()
         rules.setdefault(source, rule)
@@ -562,6 +574,8 @@ def _temp_table_values_in_sql(sql: str) -> set[str]:
         requested.add("#LOCAL_TEMP")
     if re.search(r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#{1,2}[A-Za-z_]", code, re.IGNORECASE):
         requested.add("TEMP TABLE DROP")
+    if re.search(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\b", code, re.IGNORECASE):
+        requested.add("CREATE TEMP TABLE")
     return requested
 
 
@@ -722,7 +736,7 @@ def load_procedure_mappings(
         handler_required=handler_required,
         function_handler_options=function_handler_options,
         compound_assignment_mappings=_build_compound_assignment_mappings(rows),
-        temp_table_rules=_build_temp_table_rules(rows),
+        temp_table_rules=_build_temp_table_rules(rows, direction=direction),
         source_mappings=source_mappings,
         mapping_ambiguities=mapping_ambiguities,
         mapping_rules=_build_mapping_rules(rows),

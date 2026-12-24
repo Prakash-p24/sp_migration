@@ -3,6 +3,9 @@
 import re
 
 from src.converters.postgres_to_mssql.query_handlers import simplify_tsql_redundant_casts
+from src.converters.postgres_to_mssql.sqlglot_transpiler import (
+    _generate_tsql_preserving_source_aliases,
+)
 from src.formatters.base import BaseOutputFormatter, OutputFormattingError
 
 
@@ -13,7 +16,7 @@ class MSSQLFormatter(BaseOutputFormatter):
         try:
             import sqlglot
             from sqlglot import exp
-            from sqlglot.errors import SqlglotError
+            from sqlglot.errors import ErrorLevel, SqlglotError
         except ImportError as exc:  # pragma: no cover - dependency/configuration failure
             raise OutputFormattingError(
                 "SQLGlot is required to format generated MSSQL SQL."
@@ -78,6 +81,8 @@ class MSSQLFormatter(BaseOutputFormatter):
         return "".join(pieces).strip()
 
     def _format_statement(self, source: str, sqlglot, exp) -> str:
+        from sqlglot.errors import ErrorLevel
+
         semicolon = source.rstrip().endswith(";")
         statement = source.rstrip()
         if semicolon:
@@ -95,8 +100,12 @@ class MSSQLFormatter(BaseOutputFormatter):
                 "Formatter encountered a statement that is not supported DML."
             )
         self._normalize_is_not_null(original, exp)
-        formatted = original.sql(
-            dialect="tsql", pretty=True, indent=4, max_text_width=120
+        formatted = _generate_tsql_preserving_source_aliases(
+            original,
+            sqlglot,
+            ErrorLevel,
+            indent=4,
+            max_text_width=120,
         )
         reparsed = sqlglot.parse_one(formatted, read="tsql")
         self._normalize_is_not_null(reparsed, exp)
@@ -105,10 +114,6 @@ class MSSQLFormatter(BaseOutputFormatter):
                 "Formatting changed the parsed T-SQL statement; "
                 "the original statement must be retained."
             )
-        formatted = self._remove_redundant_cte_column_aliases(
-            formatted, sqlglot, exp
-        )
-
         for marker, original_name in restores:
             formatted, count = re.subn(
                 rf"(?<![A-Za-z0-9_$]){re.escape(marker)}(?![A-Za-z0-9_$])",
@@ -305,50 +310,6 @@ class MSSQLFormatter(BaseOutputFormatter):
 
         expression.transform(rewrite, copy=False)
         return expression
-
-    @staticmethod
-    def _remove_redundant_cte_column_aliases(source: str, sqlglot, exp) -> str:
-        """Remove only same-name column aliases SQLGlot adds inside CTEs."""
-        from sqlglot.dialects import Dialect
-        from sqlglot.tokens import TokenType
-
-        try:
-            tree = sqlglot.parse_one(source, read="tsql")
-        except Exception:
-            return source
-
-        tokens = Dialect.get_or_raise("tsql").tokenizer().tokenize(source)
-        token_indexes = {token.start: index for index, token in enumerate(tokens)}
-        spans = []
-        for cte in tree.find_all(exp.CTE):
-            query = cte.this
-            if not isinstance(query, exp.Query):
-                continue
-            for select in query.find_all(exp.Select):
-                for projection in select.expressions:
-                    if not (
-                        isinstance(projection, exp.Alias)
-                        and isinstance(projection.this, exp.Column)
-                        and projection.alias == projection.this.name
-                    ):
-                        continue
-                    alias_identifier = projection.args.get("alias")
-                    alias_start = getattr(alias_identifier, "meta", {}).get("start")
-                    alias_index = token_indexes.get(alias_start)
-                    if alias_index is None or alias_index == 0:
-                        continue
-                    alias_token = tokens[alias_index]
-                    as_token = tokens[alias_index - 1]
-                    if as_token.token_type != TokenType.ALIAS:
-                        continue
-                    start = as_token.start
-                    while start > 0 and source[start - 1].isspace():
-                        start -= 1
-                    spans.append((start, alias_token.end + 1))
-
-        for start, end in sorted(set(spans), reverse=True):
-            source = source[:start] + source[end:]
-        return source
 
     @classmethod
     def _protect_function_names(

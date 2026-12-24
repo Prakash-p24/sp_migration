@@ -108,10 +108,13 @@ class PostgreSQLStatementConverter:
         function_mappings: dict[str, str] | None = None,
         function_handlers: dict[str, str] | None = None,
         function_handler_options: dict[str, dict[str, Any]] | None = None,
+        time_zone_rules: dict[str, dict[str, Any]] | None = None,
+        output_mappings: dict[str, dict[str, str]] | None = None,
         operator_mappings: dict[str, str] | None = None,
         warnings: list[dict[str, str]] | None = None,
         generated_declarations: list | None = None,
         temp_table_names: set[str] | None = None,
+        temp_table_rules: dict[str, dict[str, Any]] | None = None,
         control_flow_mappings: dict[str, dict[str, dict]] | None = None,
         integer_data_type: str | None = None,
         cursor_output_parameters: set[str] | None = None,
@@ -123,6 +126,11 @@ class PostgreSQLStatementConverter:
         self.function_mappings = function_mappings or {}
         self.function_handlers = function_handlers or {}
         self.function_handler_options = function_handler_options or {}
+        self.time_zone_rules = time_zone_rules or {}
+        self.output_mappings = {
+            key.strip().upper(): value
+            for key, value in (output_mappings or {}).items()
+        }
         self.operator_mappings = operator_mappings or {}
         self.warnings = warnings if warnings is not None else []
         self.generated_declarations = (
@@ -131,6 +139,8 @@ class PostgreSQLStatementConverter:
         self.temp_table_names = (
             temp_table_names if temp_table_names is not None else set()
         )
+        self.temp_table_rules = temp_table_rules or {}
+        self.temp_table_lifecycle: dict[str, str] = {}
         self.control_flow_mappings = control_flow_mappings or {}
         self._temp_counter = [0]
         self._needs_discard_var = False
@@ -171,6 +181,57 @@ class PostgreSQLStatementConverter:
                     metadata={"generated_by": "postgres_to_mssql_converter"},
                 )
             )
+
+    def build_temp_table_cleanup_statements(self) -> list[Statement]:
+        """Build procedure-end temp-table cleanup from database rule templates."""
+        if not self.temp_table_lifecycle:
+            return []
+        rule = next(
+            (
+                candidate["reverse_temp_table"]
+                for candidate in self.temp_table_rules.values()
+                if isinstance(candidate, dict)
+                and isinstance(candidate.get("reverse_temp_table"), dict)
+            ),
+            {},
+        )
+        cleanup_template = str(rule.get("cleanup_template", "")).strip()
+        comment_template = str(rule.get("cleanup_comment_template", "")).strip()
+        if not cleanup_template:
+            self.warnings.append(
+                self._warning(
+                    "POSTGRES_TEMP_TABLE_CLEANUP_MAPPING_MISSING",
+                    "A database temp-table cleanup template is required for PostgreSQL temporary tables converted to T-SQL.",
+                    None,
+                )
+            )
+            return []
+
+        statements = []
+        for source_name, on_commit in self.temp_table_lifecycle.items():
+            target_name = f"#{source_name}"
+            try:
+                cleanup_sql = cleanup_template.format(table_name=target_name)
+                if on_commit != "DROP" and comment_template:
+                    comment = comment_template.format(table_name=target_name)
+                    cleanup_sql = f"{comment}\n{cleanup_sql}"
+            except (KeyError, ValueError) as exc:
+                self.warnings.append(
+                    self._warning(
+                        "POSTGRES_TEMP_TABLE_CLEANUP_MAPPING_INVALID",
+                        f"The database temp-table cleanup template is invalid: {exc}",
+                        None,
+                    )
+                )
+                return []
+            statements.append(
+                Statement(
+                    statement_type=StatementKind.TEMPORARY_OBJECT,
+                    metadata={"mssql_sql": cleanup_sql},
+                    attributes={"generated_by": "database_temp_table_cleanup"},
+                )
+            )
+        return statements
 
     def convert_sequence(
         self,
@@ -336,6 +397,29 @@ class PostgreSQLStatementConverter:
                 )
                 converted.metadata["conversion_status"] = "unsupported"
             elif isinstance(source_sql, str):
+                level = str(attributes.get("raise_level") or "EXCEPTION").upper()
+                output_mapping = None
+                if level != "EXCEPTION":
+                    output_mapping = self.output_mappings.get(f"RAISE {level}")
+                    if output_mapping is None:
+                        output_mapping = self.output_mappings.get("RAISE NOTICE")
+                    if (
+                        output_mapping is None
+                        or str(output_mapping.get("handler_name", "")).casefold()
+                        != "print_handler"
+                    ):
+                        self.warnings.append(
+                            self._warning(
+                                "POSTGRES_RAISE_MAPPING_MISSING",
+                                f"No supported database OUTPUT mapping was found for RAISE {level}.",
+                                statement.location,
+                            )
+                        )
+                        converted.metadata["conversion_status"] = "unsupported"
+                        return converted
+                    output_target = str(output_mapping.get("target", "")).strip()
+                else:
+                    output_target = None
                 raise_sql, raise_warnings, blocking = convert_raise_statement(
                     source_sql,
                     attributes,
@@ -345,15 +429,25 @@ class PostgreSQLStatementConverter:
                         False,
                     ),
                     inside_exception_handler=inside_exception_handler,
+                    output_target=output_target,
+                    output_options=(
+                        output_mapping.get("handler_options", {})
+                        if output_mapping is not None
+                        else None
+                    ),
                 )
                 for w in raise_warnings:
-                    self.warnings.append(
-                        self._warning(w["code"], w["message"], statement.location)
+                    warning = self._warning(
+                        w["code"], w["message"], statement.location
                     )
+                    warning["blocking"] = blocking
+                    self.warnings.append(warning)
                 if blocking or raise_sql is None:
                     converted.metadata["conversion_status"] = "unsupported"
                 else:
                     converted.metadata["mssql_sql"] = raise_sql
+                    if output_mapping is not None:
+                        converted.metadata["output_mapping"] = output_mapping
 
         # 8. IF / LOOP / BREAK / CONTINUE conditions
         if statement.statement_type == StatementKind.IF:
@@ -511,6 +605,7 @@ class PostgreSQLStatementConverter:
                 function_handler_options=self.function_handler_options,
                 function_mappings=self.function_mappings,
                 operator_mappings=self.operator_mappings,
+                temp_table_lifecycle=self.temp_table_lifecycle,
             )
             for w in ddl_warnings:
                 self.warnings.append(
@@ -535,6 +630,7 @@ class PostgreSQLStatementConverter:
                     function_mappings=self.function_mappings,
                     operator_mappings=self.operator_mappings,
                     temp_table_names=self.temp_table_names,
+                    time_zone_rules=self.time_zone_rules,
                 )
                 if tsql:
                     converted.metadata["mssql_sql"] = tsql
@@ -566,6 +662,19 @@ class PostgreSQLStatementConverter:
             r"(?is)\bINTO\b", source_sql
         ):
             try:
+                strict_mapping = self.control_flow_mappings.get(
+                    "ERROR_HANDLING", {}
+                ).get("SELECT INTO STRICT", {})
+                strict_metadata = (
+                    strict_mapping.get("metadata", {})
+                    if isinstance(strict_mapping, dict)
+                    else {}
+                )
+                strict_options = (
+                    strict_metadata.get("handler_options", {})
+                    if isinstance(strict_metadata, dict)
+                    else {}
+                )
                 into_sql, _ = convert_select_into_statement(
                     source_sql,
                     variable_names=self.variable_names,
@@ -575,6 +684,7 @@ class PostgreSQLStatementConverter:
                     function_mappings=self.function_mappings,
                     operator_mappings=self.operator_mappings,
                     temp_table_names=self.temp_table_names,
+                    strict_row_count_options=strict_options,
                 )
                 if into_sql is not None:
                     return into_sql
@@ -657,6 +767,7 @@ class PostgreSQLStatementConverter:
                 function_mappings=self.function_mappings,
                 operator_mappings=self.operator_mappings,
                 temp_table_names=self.temp_table_names,
+                time_zone_rules=self.time_zone_rules,
             )
             ast = sqlglot.parse_one(tsql, read="tsql")
             if isinstance(ast, exp.Select) and ast.expressions:
@@ -709,12 +820,13 @@ class PostgreSQLStatementConverter:
                 function_mappings=self.function_mappings,
                 operator_mappings=self.operator_mappings,
                 temp_table_names=self.temp_table_names,
+                time_zone_rules=self.time_zone_rules,
             )
         except SQLFragmentTranslationError as exc:
             if warn_on_error:
                 self.warnings.append(
                     self._warning(
-                        "POSTGRES_SQL_TRANSLATION_FAILED",
+                        getattr(exc, "code", "POSTGRES_SQL_TRANSLATION_FAILED"),
                         f"Could not safely translate PostgreSQL {feature}: {exc}",
                         location,
                     )
@@ -738,11 +850,12 @@ class PostgreSQLStatementConverter:
                 function_mappings=self.function_mappings,
                 operator_mappings=self.operator_mappings,
                 boolean_value_context=boolean_value_context,
+                time_zone_rules=self.time_zone_rules,
             )
         except SQLFragmentTranslationError as exc:
             self.warnings.append(
                 self._warning(
-                    "POSTGRES_EXPRESSION_TRANSLATION_FAILED",
+                    getattr(exc, "code", "POSTGRES_EXPRESSION_TRANSLATION_FAILED"),
                     f"Could not safely translate PostgreSQL expression {text!r}: {exc}",
                     None,
                 )
@@ -1087,7 +1200,7 @@ class PostgreSQLStatementConverter:
         return "[" + value.replace("]", "]]") + "]"
 
     @staticmethod
-    def _warning(code: str, message: str, location) -> dict[str, str]:
+    def _warning(code: str, message: str, location) -> dict[str, object]:
         location_text = (
             f"{location.line}:{location.column}" if location is not None else "unknown"
         )

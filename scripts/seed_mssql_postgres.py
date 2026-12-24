@@ -338,8 +338,8 @@ _REVERSE_DATA_TYPE_PRIORITIES = {
     "NUMERIC": 100,
     "SMALLINT": 80,
     "TINYINT": 100,
-    "NVARCHAR": 80,
-    "VARCHAR": 100,
+    "NVARCHAR": 100,
+    "VARCHAR": 80,
     "NCHAR": 80,
     "CHAR": 100,
     "DATETIME2": 70,
@@ -358,6 +358,31 @@ _REVERSE_DATA_TYPE_PRIORITIES = {
 }
 
 MAPPINGS = [
+    ('DATE_TIME', 'AT TIME ZONE', 'AT TIME ZONE', 'CONTEXT', None, 50, {
+        'reverse_supported': True,
+        'source_pattern': 'AT TIME ZONE',
+        'target_functions': {
+            'FIXED_OFFSET': 'TODATETIMEOFFSET',
+            'NAMED_ZONE': 'AT TIME ZONE',
+        },
+        'transformations': [
+            {
+                'transformation_type': 'ATTACH_FIXED_OFFSET',
+                'zone_expression_type': 'INTERVAL',
+                'supported_data_types': ['TIMESTAMP', 'TIMESTAMP WITHOUT TIME ZONE'],
+                'target_function': 'TODATETIMEOFFSET',
+                'mssql_template': 'TODATETIMEOFFSET(__value, __offset_minutes)',
+                'interval_unit_multipliers': {'MINUTE': 1, 'HOUR': 60},
+            },
+            {
+                'transformation_type': 'CONVERT_NAMED_ZONE',
+                'zone_expression_type': 'NAMED_ZONE',
+                'supported_data_types': ['TIMESTAMP', 'TIMESTAMP WITHOUT TIME ZONE'],
+                'target_function': 'AT TIME ZONE',
+            },
+        ],
+        'active': True,
+    }),
     ('DATA_TYPE', 'INT', 'INTEGER', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BIGINT', 'BIGINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SMALLINT', 'SMALLINT', 'EXACT', None, 100, {}),
@@ -400,7 +425,15 @@ MAPPINGS = [
     }),
     ('FUNCTION', 'LOWER()', 'LOWER()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
-    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
+    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {
+        'reverse_supported': True,
+        'handler_options': {
+            'timestamp_without_time_zone_template': "__value + (__offset * INTERVAL '1 MINUTE')",
+            'timestamp_with_time_zone_template': "(__value AT TIME ZONE 'UTC') + (__offset * INTERVAL '1 MINUTE')",
+            'timestamp_without_time_zone_comment': 'Alternative when the PostgreSQL input is timestamp without time zone; Use the below commented expression.',
+            'timestamp_with_time_zone_comment': 'Active case: SWITCHOFFSET takes datetimeoffset, represented in PostgreSQL as timestamp with time zone; this returns the adjusted wall-clock timestamp.',
+        },
+    }),
     ('FUNCTION', 'TODATETIMEOFFSET()', 'timestamp AT TIME ZONE offset', 'PATTERN', 'todatetimeoffset_handler', 90, {}),
     ('FUNCTION', 'ISNULL()', 'COALESCE()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
@@ -525,7 +558,36 @@ MAPPINGS = [
     ('SYSTEM_VARIABLE', '@@VERSION', 'VERSION()', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@SPID', 'pg_backend_pid()', 'EXACT', None, 100, {}),
     ('BATCH', 'GO', '', 'EXACT', 'go_handler', 100, {'note': 'SQL Server batch separator; split batches'}),
-    ('OUTPUT', 'PRINT', 'RAISE NOTICE', 'PATTERN', 'print_handler', 90, {}),
+    ('OUTPUT', 'PRINT', 'RAISE NOTICE', 'PATTERN', 'print_handler', 90, {
+        'reverse_supported': True,
+        'handler_options': {
+            'argument_template': "COALESCE(CAST({value} AS NVARCHAR(MAX)), N'<NULL>')",
+            'literal_template': "N'{value}'",
+            'escaped_percent_literal': "N'%'",
+            'concat_function': 'CONCAT',
+            'semantic_warning': {
+                'code': 'POSTGRES_RAISE_SEMANTIC_DIFFERENCE',
+                'message_template': (
+                    'PostgreSQL RAISE {level} was mapped to T-SQL {target}; '
+                    'message severity and client behavior differ.'
+                ),
+            },
+        },
+    }),
+    ('ERROR_HANDLING', 'SELECT INTO STRICT', 'SELECT INTO STRICT', 'PATTERN', 'select_into_strict_handler', 100, {
+        'reverse_supported': True,
+        'handler_options': {
+            'strict_row_count_template': (
+                ';\nIF {row_count_expression} <> {expected_count} '
+                'THROW {error_number}, \'{message}\', {state}'
+            ),
+            'row_count_expression': '@@ROWCOUNT',
+            'expected_count': 1,
+            'error_number': 50000,
+            'state': 1,
+            'message': 'SELECT INTO STRICT expected exactly one row.',
+        },
+    }),
     ('DATA_TYPE', 'VARCHAR(MAX)', 'TEXT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'NVARCHAR(MAX)', 'TEXT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'VARBINARY(MAX)', 'BYTEA', 'EXACT', None, 100, {}),
@@ -1168,6 +1230,11 @@ MAPPINGS = [
     ('TRIGGER', 'recursive trigger', 'recursive trigger strategy', 'PATTERN', 'recursive_trigger_handler', 80, {}),
     ('TRIGGER', 'TRIGGER_NESTLEVEL()', 'trigger depth strategy', 'PATTERN', 'trigger_nestlevel_handler', 80, {}),
     ('TEMP_TABLE', '#local_temp', 'CREATE TEMP TABLE', 'PATTERN', 'local_temp_handler', 100, {
+        'reverse_supported': True,
+        'reverse_temp_table': {
+            'cleanup_template': 'DROP TABLE IF EXISTS {table_name};',
+            'cleanup_comment_template': '-- PostgreSQL temp table {table_name} has no ON COMMIT DROP clause; added procedure-end cleanup for the SQL Server local temp table.',
+        },
         'on_commit': 'DROP',
         'message_lines': [
             'Converted SQL Server local temp table #{name} to a PostgreSQL temp table.',
@@ -1669,6 +1736,18 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
         ],
         'expression_patterns': [
             {
+                'postgres_pattern': "timezone('UTC', CURRENT_TIMESTAMP)",
+                'mssql_template': 'GETUTCDATE()',
+            },
+            {
+                'postgres_pattern': "timezone('UTC', clock_timestamp())",
+                'mssql_template': 'SYSUTCDATETIME()',
+            },
+            {
+                'postgres_pattern': "(__value AT TIME ZONE 'UTC') + (__offset * INTERVAL '1 MINUTE')",
+                'mssql_template': 'SWITCHOFFSET(__value, __offset)',
+            },
+            {
                 'postgres_pattern': 'EXTRACT(YEAR FROM __end) - EXTRACT(YEAR FROM __start)',
                 'mssql_template': 'DATEDIFF(YEAR, __start, __end)',
             },
@@ -1764,6 +1843,63 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
         },
     },
     'TO_CHAR': {
+        'type_category_mappings': {
+            'numeric': ['SMALLINT', 'INT', 'INTEGER', 'BIGINT', 'TINYINT', 'DECIMAL', 'NUMERIC', 'REAL', 'FLOAT', 'DOUBLE PRECISION', 'MONEY', 'SMALLMONEY'],
+            'date': ['DATE'],
+            'time': ['TIME', 'TIME WITHOUT TIME ZONE', 'TIME WITH TIME ZONE'],
+            'timestamp': ['TIMESTAMP', 'TIMESTAMP WITHOUT TIME ZONE', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMPTZ', 'DATETIME', 'DATETIME2', 'SMALLDATETIME', 'DATETIMEOFFSET'],
+            'interval': ['INTERVAL'],
+            'text': ['TEXT', 'VARCHAR', 'CHARACTER VARYING', 'CHAR', 'CHARACTER', 'BPCHAR', 'NVARCHAR', 'NCHAR', 'STRING'],
+        },
+        'date_time_categories': ['date', 'time', 'timestamp'],
+        'numeric_category': 'numeric',
+        'ast_type_categories': {
+            'CurrentDate': 'date',
+            'CurrentTime': 'time',
+            'CurrentTimestamp': 'timestamp',
+        },
+        'result_functions': {
+            'NOW': 'TIMESTAMP WITH TIME ZONE',
+            'CLOCK_TIMESTAMP': 'TIMESTAMP WITH TIME ZONE',
+            'STATEMENT_TIMESTAMP': 'TIMESTAMP WITH TIME ZONE',
+            'TRANSACTION_TIMESTAMP': 'TIMESTAMP WITH TIME ZONE',
+        },
+        'numeric_format_detect_tokens': ['9', '0'],
+        'numeric_format_token_mappings': [
+            {
+                'source_token': source_token,
+                'target_token': target_token,
+                'transform_type': transform_type,
+                'priority': priority,
+                'is_active': True,
+                'category': 'modifier' if source_token == 'FM' else 'numeric',
+                'format_role': 'modifier' if source_token == 'FM' else 'field',
+                'category_priority': 10 if source_token == 'MI' else 100,
+                **({'unsupported_reason': reason} if reason else {}),
+                **({'sections': sections} if sections else {}),
+            }
+            for source_token, target_token, transform_type, priority, reason, sections in [
+                ('FM', '', 'FORMAT', 120, None, None),
+                ('9', '#', 'FORMAT', 100, None, None),
+                ('0', '0', 'FORMAT', 100, None, None),
+                ('EEEE', 'E', 'SCIENTIFIC', 120, None, None),
+                ('RN', '', 'UNSUPPORTED', 110, 'TO_CHAR RN Roman numeral formatting has no equivalent SQL Server numeric format.', None),
+                ('rn', '', 'UNSUPPORTED', 110, 'TO_CHAR rn Roman numeral formatting has no equivalent SQL Server numeric format.', None),
+                ('MI', '', 'UNSUPPORTED', 110, 'TO_CHAR MI sign placement is not equivalent to a SQL Server custom numeric format.', None),
+                ('PL', '', 'UNSUPPORTED', 110, 'TO_CHAR PL sign placement is not equivalent to a SQL Server custom numeric format.', None),
+                ('SG', '', 'UNSUPPORTED', 110, 'TO_CHAR SG sign placement is not equivalent to a SQL Server custom numeric format.', None),
+                ('PR', '', 'SECTIONS', 110, None, {
+                    'positive': '{pattern}',
+                    'negative': '<{pattern}>',
+                    'zero': '',
+                }),
+                ('V', '', 'UNSUPPORTED', 110, 'TO_CHAR V shifts the decimal scale and needs an explicit numeric expression rule.', None),
+                ('S', '', 'UNSUPPORTED', 100, 'TO_CHAR S sign formatting requires PostgreSQL-specific sign and fill behavior.', None),
+                ('D', '.', 'FORMAT', 100, None, None),
+                ('G', ',', 'FORMAT', 100, None, None),
+                ('L', 'C', 'CURRENCY', 100, None, None),
+            ]
+        ],
         'format_token_mappings': [
             {
                 'source_token': source_token,
@@ -1771,16 +1907,45 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
                 'transform_type': 'FORMAT',
                 'priority': 100,
                 'is_active': True,
+                'category': 'date_time',
+                'format_role': 'modifier' if source_token in ('FM', 'TM') else 'field',
+                'category_priority': 10 if source_token == 'MI' else 100,
             }
             for source_token, target_token in [
                 ('FMMonth', 'MMMM'), ('TMMonth', 'MMMM'), ('Month', 'MMMM'), ('MONTH', 'MMMM'),
                 ('Mon', 'MMM'), ('MON', 'MMM'), ('FMDay', 'dddd'), ('TMDay', 'dddd'),
                 ('Day', 'dddd'), ('DAY', 'dddd'), ('Dy', 'ddd'), ('DY', 'ddd'),
-                ('YYYY', 'yyyy'), ('YY', 'yy'), ('FMMM', 'M'), ('MM', 'MM'),
+                ('YYYY', 'yyyy'), ('YYY', 'yyy'), ('YY', 'yy'), ('Y', 'y'),
+                ('FMMM', 'M'), ('MM', 'MM'),
                 ('FMDD', 'd'), ('DD', 'dd'), ('HH24', 'HH'), ('FMHH24', 'H'),
                 ('HH12', 'hh'), ('FMHH12', 'h'), ('HH', 'hh'), ('FMMI', 'm'),
                 ('MI', 'mm'), ('FMSS', 's'), ('SS', 'ss'), ('US', 'ffffff'),
-                ('MS', 'fff'), ('AM', 'tt'), ('PM', 'tt'), ('TZH:TZM', 'zzz'), ('TZH', 'zz'),
+                ('MS', 'fff'), ('A.M.', 'tt'), ('P.M.', 'tt'), ('AM', 'tt'), ('PM', 'tt'),
+                ('TM', ''), ('FM', ''), ('TZH:TZM', 'zzz'), ('TZH', 'zz'),
+            ]
+        ] + [
+            {
+                'source_token': source_token,
+                'target_token': '',
+                'transform_type': 'UNSUPPORTED',
+                'priority': 120,
+                'is_active': True,
+                'unsupported_reason': reason,
+                'category': 'date_time',
+                'format_role': 'field',
+            }
+            for source_token, reason in [
+                ('IYYY', 'ISO week-year formatting has no direct SQL Server FORMAT token.'),
+                ('IYY', 'ISO week-year formatting has no direct SQL Server FORMAT token.'),
+                ('DDD', 'Day-of-year formatting requires a configured DATEPART expression.'),
+                ('SSSSS', 'Seconds-since-midnight formatting requires a composed expression.'),
+                ('IW', 'ISO week formatting has no direct SQL Server FORMAT token.'),
+                ('WW', 'PostgreSQL week-of-year numbering differs from SQL Server week formats.'),
+                ('W', 'PostgreSQL week-of-month formatting has no direct SQL Server equivalent.'),
+                ('Q', 'Quarter formatting has no direct SQL Server FORMAT token.'),
+                ('D', 'Day-of-week numbering depends on PostgreSQL semantics and SQL Server DATEFIRST.'),
+                ('TH', 'Ordinal suffix formatting requires a language-aware expression.'),
+                ('th', 'Ordinal suffix formatting requires a language-aware expression.'),
             ]
         ] + [
             {
@@ -1789,6 +1954,8 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
                 'transform_type': 'DATENAME',
                 'priority': 110,
                 'is_active': True,
+                'category': 'date_time',
+                'format_role': 'field',
             }
             for source_token, target_token in [
                 ('Month', 'MONTH'), ('FMMonth', 'MONTH'),

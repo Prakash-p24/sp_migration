@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 
 
@@ -37,6 +38,33 @@ def is_postgres_array_type(data_type: str) -> bool:
     return normalized.endswith("[]") or " ARRAY" in normalized or normalized == "ARRAY"
 
 
+@lru_cache(maxsize=256)
+def _sqlglot_type_spelling(data_type: str) -> str:
+    """Return SQLGlot's PostgreSQL spelling for a database-provided type key."""
+    try:
+        import sqlglot
+
+        expression = sqlglot.parse_one(
+            f"CAST(NULL AS {data_type})", read="postgres"
+        )
+        data_type_node = expression.find(sqlglot.exp.DataType)
+        if data_type_node is not None:
+            return normalize_postgres_type_name(
+                data_type_node.sql(dialect="postgres")
+            )
+    except Exception:
+        pass
+    return normalize_postgres_type_name(data_type)
+
+
+def _expand_sqlglot_type_spellings(mapping: dict[str, str]) -> dict[str, str]:
+    """Index DB type rules by their source and SQLGlot-canonical spellings."""
+    expanded = dict(mapping)
+    for source, target in mapping.items():
+        expanded.setdefault(_sqlglot_type_spelling(source), target)
+    return expanded
+
+
 class PostgreSQLDataTypeConverter:
     """Map PostgreSQL data types to MSSQL T-SQL types."""
 
@@ -50,11 +78,13 @@ class PostgreSQLDataTypeConverter:
             for source, target in (mappings or {}).items()
             if target is not None and str(target).strip()
         }
+        self.db_mappings = _expand_sqlglot_type_spellings(self.db_mappings)
         self.overrides = {
             normalize_postgres_type_name(source): str(target).strip()
             for source, target in (overrides or {}).items()
             if target is not None and str(target).strip()
         }
+        self.overrides = _expand_sqlglot_type_spellings(self.overrides)
         self.applied_mappings: list[dict[str, str]] = []
 
     def convert(self, data_type: str) -> str:

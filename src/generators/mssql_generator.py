@@ -38,10 +38,14 @@ class MSSQLGenerator(BaseGenerator):
             else ""
         )
         blocking_warnings = [
-            warning for warning in warnings if warning.get("blocking") is True
+            warning
+            for warning in warnings
+            if warning.get("blocking") is True
+            or (
+                "blocking" not in warning
+                and conversion_status in {"", "partial", "failed"}
+            )
         ]
-        if not blocking_warnings and warnings and conversion_status in {"", "partial", "failed"}:
-            blocking_warnings = warnings
         if blocking_warnings:
             details = sorted({
                 f"{warning.get('code')}: {warning.get('message', '')}"

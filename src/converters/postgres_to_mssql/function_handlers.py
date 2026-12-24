@@ -11,6 +11,10 @@ from src.converters.postgres_to_mssql.datatype_converter import PostgreSQLDataTy
 class FunctionHandlerError(ValueError):
     """Raised when a PostgreSQL function call cannot be safely mapped to T-SQL."""
 
+    def __init__(self, message: str, *, code: str | None = None):
+        super().__init__(message)
+        self.code = code
+
 
 class _FunctionCall(NamedTuple):
     source_name: str
@@ -19,6 +23,9 @@ class _FunctionCall(NamedTuple):
     sqlglot: Any
     options: dict[str, Any]
     datatype_converter: PostgreSQLDataTypeConverter
+    variable_types: dict[str, str]
+    function_result_types: dict[str, str]
+    function_aliases: dict[str, str]
 
 
 def _parse_tsql(template: str, sqlglot):
@@ -41,6 +48,9 @@ def apply_postgres_function_handler(
     matched: set[str],
     handler_options: dict[str, dict[str, Any]] | None = None,
     datatype_converter: PostgreSQLDataTypeConverter | None = None,
+    variable_types: dict[str, str] | None = None,
+    function_result_types: dict[str, str] | None = None,
+    function_aliases: dict[str, str] | None = None,
 ):
     """Rewrite a marked PostgreSQL function call using its registered MSSQL handler."""
     exp = sqlglot.exp
@@ -74,6 +84,9 @@ def apply_postgres_function_handler(
                 matched,
                 handler_options,
                 converter,
+                variable_types,
+                function_result_types,
+                function_aliases,
             )
         )
         if isinstance(argument, exp.Expression)
@@ -88,6 +101,9 @@ def apply_postgres_function_handler(
             sqlglot=sqlglot,
             options=options,
             datatype_converter=converter,
+            variable_types=variable_types or {},
+            function_result_types=function_result_types or {},
+            function_aliases=aliases,
         )
     )
 
@@ -243,21 +259,45 @@ def _translate_pg_datetime_format_to_dotnet(
     mappings = [
         mapping
         for mapping in token_mappings
-        if mapping["transform_type"].upper() == "FORMAT"
+        if mapping["transform_type"].upper() in {"FORMAT", "UNSUPPORTED"}
     ]
     result = []
     index = 0
     while index < len(pg_format):
         if pg_format[index] == '"':
-            end = pg_format.find('"', index + 1)
-            if end > index:
-                result.append("'" + pg_format[index + 1:end].replace("'", "\\'") + "'")
-                index = end + 1
-                continue
+            literal = []
+            index += 1
+            while index < len(pg_format):
+                if pg_format[index] == '"':
+                    if index + 1 < len(pg_format) and pg_format[index + 1] == '"':
+                        literal.append('"')
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                literal.append(pg_format[index])
+                index += 1
+            else:
+                raise FunctionHandlerError("TO_CHAR format contains an unterminated quoted literal.")
+            result.append("'" + "".join(literal).replace("'", "\\'") + "'")
+            continue
         matched = False
-        for mapping in mappings:
+        for mapping in sorted(
+            mappings,
+            key=lambda item: (-len(item["source_token"]), -item["priority"]),
+        ):
             source_token = mapping["source_token"]
             if pg_format.startswith(source_token, index):
+                if not mapping["is_active"]:
+                    raise FunctionHandlerError(
+                        f"TO_CHAR format token {source_token!r} has no active database mapping.",
+                        code="FORMAT_SEMANTICS_UNRESOLVED",
+                    )
+                if mapping["transform_type"].upper() == "UNSUPPORTED":
+                    raise FunctionHandlerError(
+                        str(mapping.get("unsupported_reason") or f"TO_CHAR token {source_token!r} is unsupported."),
+                        code="FORMAT_SEMANTICS_UNRESOLVED",
+                    )
                 result.append(mapping["target_token"])
                 index += len(source_token)
                 matched = True
@@ -265,17 +305,215 @@ def _translate_pg_datetime_format_to_dotnet(
         if not matched:
             if pg_format[index].isalpha():
                 raise FunctionHandlerError(
-                    f"TO_CHAR format token at {pg_format[index:]!r} has no active database mapping."
+                    f"TO_CHAR format token at {pg_format[index:]!r} has no active database mapping.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
                 )
             result.append(pg_format[index])
             index += 1
     return "".join(result)
 
 
+def _has_unquoted_format_token(pattern: str, tokens: list[str]) -> bool:
+    index = 0
+    while index < len(pattern):
+        if pattern[index] == '"':
+            index += 1
+            while index < len(pattern):
+                if pattern[index] == '"':
+                    if index + 1 < len(pattern) and pattern[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if any(token and pattern.startswith(token, index) for token in tokens):
+            return True
+        index += 1
+    return False
+
+
+def _category_for_data_type(data_type: str, categories: Any) -> str | None:
+    if not isinstance(categories, dict) or not categories:
+        return None
+    normalized = re.sub(r"\s+", " ", str(data_type or "").strip().upper())
+    normalized = re.sub(r"\s*\([^)]*\)", "", normalized)
+    for category, names in categories.items():
+        if isinstance(names, (list, tuple, set)) and normalized in {
+            str(name).strip().upper() for name in names
+        }:
+            return str(category).strip().casefold()
+    return "other" if normalized else None
+
+
+def _infer_to_char_input_type(call: _FunctionCall, node) -> tuple[str | None, str]:
+    """Return (category, evidence status) without consulting column names."""
+    exp = call.exp
+    categories = call.options.get("type_category_mappings", {})
+    if not isinstance(categories, dict):
+        categories = {}
+
+    # Explicit casts/converts override the type of their input expression.
+    type_node = node.args.get("to") if isinstance(node, exp.Expression) else None
+    if isinstance(type_node, exp.Expression):
+        category = _category_for_data_type(type_node.sql(dialect="postgres"), categories)
+        return category, "known"
+
+    if isinstance(node, exp.Interval):
+        return _category_for_data_type("INTERVAL", categories), "known"
+    if isinstance(node, exp.Literal):
+        return (
+            _category_for_data_type("TEXT" if node.is_string else "NUMERIC", categories),
+            "known",
+        )
+
+    variable_type_map = {
+        str(name).strip().lstrip("@").casefold(): str(data_type)
+        for name, data_type in call.variable_types.items()
+    }
+    parameter_name = None
+    if isinstance(node, exp.Parameter):
+        parameter_name = str(node.this or "").strip().lstrip("@").casefold()
+    elif isinstance(node, exp.Column) and not node.table:
+        parameter_name = node.name.casefold()
+    if parameter_name in variable_type_map:
+        return _category_for_data_type(variable_type_map[parameter_name], categories), "known"
+
+    ast_type_categories = call.options.get("ast_type_categories", {})
+    if isinstance(ast_type_categories, dict):
+        ast_category = ast_type_categories.get(type(node).__name__)
+        if isinstance(ast_category, str) and ast_category:
+            return ast_category.casefold(), "known"
+
+    if isinstance(node, exp.Anonymous):
+        raw_function_name = str(node.this or "").strip().upper()
+        function_name = call.function_aliases.get(raw_function_name, raw_function_name).removesuffix("()")
+        result_type = call.function_result_types.get(function_name)
+        if result_type:
+            return _category_for_data_type(result_type, categories), "known"
+
+    if isinstance(node, exp.Paren):
+        return _infer_to_char_input_type(call, node.this)
+
+    numeric_category = str(call.options.get("numeric_category", "numeric")).casefold()
+    date_categories = call.options.get(
+        "date_time_categories", ["date", "time", "timestamp", "datetime"]
+    )
+    date_categories = {
+        str(category).casefold() for category in date_categories
+    } if isinstance(date_categories, (list, tuple, set)) else set()
+    if type(node).__name__ in {"Add", "Sub", "Mul", "Div", "Mod"}:
+        left, left_status = _infer_to_char_input_type(call, node.this)
+        right, right_status = _infer_to_char_input_type(call, node.expression)
+        if left_status == "conflict" or right_status == "conflict":
+            return None, "conflict"
+        if left is None or right is None:
+            return None, "unknown"
+        if left == right == numeric_category:
+            return numeric_category, "known"
+        if type(node).__name__ == "Sub" and left in date_categories and right in date_categories:
+            return "interval", "known"
+        if type(node).__name__ in {"Add", "Sub"}:
+            if left in date_categories and right == "interval":
+                return left, "known"
+            if type(node).__name__ == "Add" and right in date_categories and left == "interval":
+                return right, "known"
+        return None, "conflict"
+
+    child_categories = []
+    for child in node.iter_expressions() if isinstance(node, exp.Expression) else ():
+        category, status = _infer_to_char_input_type(call, child)
+        if status == "conflict":
+            return None, "conflict"
+        if category is not None:
+            child_categories.append(category)
+    if child_categories and len(set(child_categories)) == 1:
+        return child_categories[0], "known"
+    if len(set(child_categories)) > 1:
+        return None, "conflict"
+    return None, "unknown"
+
+
+def _format_model_categories(pattern: str, options: dict[str, Any]) -> set[str]:
+    """Tokenize a mask without interpreting it as a value type."""
+    token_groups = []
+    for option_name, default_category in (
+        ("numeric_format_token_mappings", "numeric"),
+        ("format_token_mappings", "date_time"),
+    ):
+        raw = options.get(option_name, [])
+        if not isinstance(raw, list):
+            continue
+        token_groups.extend(
+            (
+                mapping.get("source_token"),
+                mapping.get("priority", 0),
+                mapping.get("category", default_category),
+                mapping.get("format_role"),
+                mapping.get("category_priority", 100),
+                mapping.get("is_active") is not False,
+                mapping.get("target_token"),
+                mapping.get("transform_type"),
+            )
+            for mapping in raw
+            if isinstance(mapping, dict)
+            and isinstance(mapping.get("source_token"), str)
+            and mapping.get("source_token")
+        )
+
+    category_scores: dict[str, int] = {}
+    index = 0
+    while index < len(pattern):
+        if pattern[index] == '"':
+            index += 1
+            while index < len(pattern):
+                if pattern[index] == '"':
+                    if index + 1 < len(pattern) and pattern[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        matches = [item for item in token_groups if item[5] and pattern.startswith(item[0], index)]
+        if not matches:
+            index += 1
+            continue
+        longest = max(len(item[0]) for item in matches)
+        for token, _, category, role, priority, _, target, transform_type in matches:
+            if (
+                len(token) == longest
+                and isinstance(category, str)
+                and category
+                and role != "modifier"
+                and (target or str(transform_type).upper() != "FORMAT")
+            ):
+                try:
+                    score = int(priority)
+                except (TypeError, ValueError):
+                    score = 0
+                category = category.casefold()
+                category_scores[category] = max(category_scores.get(category, score), score)
+        index += longest
+    if not category_scores:
+        return set()
+    strongest = max(category_scores.values())
+    return {
+        category for category, score in category_scores.items()
+        if score == strongest
+    }
+
+
 def _to_char(call: _FunctionCall):
     args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
     if len(args) != 2:
         raise FunctionHandlerError("TO_CHAR requires a value and a format pattern.")
+    if isinstance(args[0], exp.Interval):
+        raise FunctionHandlerError(
+            "TO_CHAR interval formatting is unsupported because SQL Server has no interval value type; "
+            "the interval fields and output pattern need an explicit conversion rule.",
+            code="FORMAT_SEMANTICS_UNRESOLVED",
+        )
     fmt_str = _extract_literal_string(args[1], exp)
     if fmt_str is None:
         raise FunctionHandlerError(
@@ -300,37 +538,201 @@ def _to_char(call: _FunctionCall):
             not isinstance(source_token, str)
             or not source_token
             or not isinstance(target_token, str)
-            or not target_token
             or not isinstance(transform_type, str)
-            or transform_type.upper() not in {"DATENAME", "FORMAT"}
+            or transform_type.upper() not in {"DATENAME", "FORMAT", "UNSUPPORTED"}
             or not isinstance(priority, int)
             or not isinstance(active, bool)
         ):
             raise FunctionHandlerError("TO_CHAR has an invalid database format token mapping.")
-        if active:
-            token_mappings.append(
-                {
-                    "source_token": source_token,
-                    "target_token": target_token,
-                    "transform_type": transform_type.upper(),
-                    "priority": priority,
-                }
-            )
-    token_mappings.sort(
-        key=lambda mapping: (
-            -mapping["priority"],
-            -len(mapping["source_token"]),
-            mapping["source_token"],
+        token_mappings.append(
+            {
+                "source_token": source_token,
+                "target_token": target_token,
+                "transform_type": transform_type.upper(),
+                "priority": priority,
+                "is_active": active,
+                "unsupported_reason": mapping.get("unsupported_reason"),
+            }
         )
+    token_mappings.sort(key=lambda mapping: (-len(mapping["source_token"]), -mapping["priority"]))
+    numeric_rules = call.options.get("numeric_format_token_mappings", [])
+    if not isinstance(numeric_rules, list):
+        raise FunctionHandlerError("TO_CHAR numeric format mappings must be a list.")
+    numeric_rules = [
+        rule for rule in numeric_rules
+        if isinstance(rule, dict)
+    ]
+    detector_tokens = call.options.get("numeric_format_detect_tokens", [])
+    if not isinstance(detector_tokens, list) or not all(isinstance(item, str) for item in detector_tokens):
+        raise FunctionHandlerError("TO_CHAR numeric format detection metadata is invalid.")
+    model_categories = _format_model_categories(fmt_str, call.options)
+    has_numeric_placeholders = bool(
+        detector_tokens and _has_unquoted_format_token(fmt_str, detector_tokens)
     )
-    if not token_mappings:
+    if has_numeric_placeholders:
+        model_categories.discard("date_time")
+        model_categories.add(str(call.options.get("numeric_category", "numeric")).casefold())
+
+    inferred_category, evidence_status = _infer_to_char_input_type(call, args[0])
+    if evidence_status == "conflict":
+        raise FunctionHandlerError(
+            "TO_CHAR input expression contains conflicting type evidence.",
+            code="FORMAT_SEMANTICS_UNRESOLVED",
+        )
+    datetime_categories = call.options.get(
+        "date_time_categories", ["date", "time", "timestamp", "datetime"]
+    )
+    datetime_categories = {
+        str(category).casefold() for category in datetime_categories
+    } if isinstance(datetime_categories, (list, tuple, set)) else set()
+    if inferred_category is None:
+        if evidence_status == "known":
+            raise FunctionHandlerError(
+                "TO_CHAR input type is known but its category is missing from database metadata.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
+        if len(model_categories) == 1:
+            selected_category = next(iter(model_categories))
+        else:
+            raise FunctionHandlerError(
+                "TO_CHAR input type is unavailable and the format model does not identify one unambiguous type category.",
+                code="TYPE_INFORMATION_MISSING",
+            )
+    else:
+        selected_category = inferred_category
+        compatible = (
+            selected_category == str(call.options.get("numeric_category", "numeric")).casefold()
+            and selected_category in model_categories
+        ) or (selected_category in datetime_categories and bool(model_categories & {"date_time", *datetime_categories}))
+        if selected_category == "interval":
+            raise FunctionHandlerError(
+                "TO_CHAR interval formatting needs an explicit interval conversion rule.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
+        if selected_category == "other" or not compatible:
+            raise FunctionHandlerError(
+                f"TO_CHAR input type category {selected_category!r} is not resolved by this format model.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
+
+    numeric_category = str(call.options.get("numeric_category", "numeric")).casefold()
+    if selected_category == numeric_category:
+        if not numeric_rules:
+            raise FunctionHandlerError(
+                "TO_CHAR numeric format mappings are not configured.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
+        dotnet_parts = []
+        index = 0
+        currency_format = None
+        scientific_format = None
+        numeric_sections = None
+        ordered_rules = sorted(
+            numeric_rules,
+            key=lambda item: (-len(str(item.get("source_token", ""))), -int(item.get("priority", 0))),
+        )
+        while index < len(fmt_str):
+            if fmt_str[index] == '"':
+                literal = []
+                index += 1
+                while index < len(fmt_str):
+                    if fmt_str[index] == '"':
+                        if index + 1 < len(fmt_str) and fmt_str[index + 1] == '"':
+                            literal.append('"')
+                            index += 2
+                            continue
+                        index += 1
+                        break
+                    literal.append(fmt_str[index])
+                    index += 1
+                else:
+                    raise FunctionHandlerError("TO_CHAR format contains an unterminated quoted literal.")
+                dotnet_parts.append("'" + "".join(literal).replace("'", "\\'") + "'")
+                continue
+            matched = False
+            for rule in ordered_rules:
+                source_token = rule.get("source_token")
+                if not isinstance(source_token, str) or not source_token:
+                    continue
+                if fmt_str.startswith(source_token, index):
+                    if rule.get("is_active") is not True:
+                        raise FunctionHandlerError(
+                            f"TO_CHAR numeric token {source_token!r} has no active database mapping.",
+                            code="FORMAT_SEMANTICS_UNRESOLVED",
+                        )
+                    if rule.get("transform_type") == "UNSUPPORTED":
+                        raise FunctionHandlerError(
+                            str(rule.get("unsupported_reason") or f"TO_CHAR numeric token {source_token!r} is unsupported."),
+                            code="FORMAT_SEMANTICS_UNRESOLVED",
+                        )
+                    if rule.get("transform_type") == "CURRENCY":
+                        currency_format = rule.get("target_token")
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if rule.get("transform_type") == "SCIENTIFIC":
+                        scientific_format = rule.get("target_token")
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if rule.get("transform_type") == "SECTIONS":
+                        numeric_sections = rule.get("sections")
+                        index += len(source_token)
+                        matched = True
+                        break
+                    target_token = rule.get("target_token")
+                    if not isinstance(target_token, str):
+                        raise FunctionHandlerError("TO_CHAR numeric format mapping is invalid.")
+                    dotnet_parts.append(target_token)
+                    index += len(source_token)
+                    matched = True
+                    break
+            if matched:
+                continue
+            if fmt_str[index].isalpha():
+                raise FunctionHandlerError(
+                    f"TO_CHAR numeric token at {fmt_str[index:]!r} has no active database mapping.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            dotnet_parts.append(fmt_str[index])
+            index += 1
+        dotnet_fmt = "".join(dotnet_parts)
+        if currency_format is not None:
+            precision = len(dotnet_fmt.rsplit(".", 1)[1]) if "." in dotnet_fmt else 0
+            return exp.Anonymous(
+                this="FORMAT",
+                expressions=[args[0].copy(), exp.Literal.string(f"{currency_format}{precision}")],
+            )
+        if scientific_format is not None:
+            precision = len(dotnet_fmt.rsplit(".", 1)[1]) if "." in dotnet_fmt else 0
+            return exp.Anonymous(
+                this="FORMAT",
+                expressions=[args[0].copy(), exp.Literal.string(f"{scientific_format}{precision}")],
+            )
+        if numeric_sections is not None:
+            if not isinstance(numeric_sections, dict) or not all(
+                isinstance(numeric_sections.get(key), str)
+                for key in ("positive", "negative", "zero")
+            ):
+                raise FunctionHandlerError("TO_CHAR numeric section metadata is invalid.")
+            dotnet_fmt = ";".join(
+                numeric_sections[key].format(pattern=dotnet_fmt)
+                for key in ("positive", "negative", "zero")
+            )
+        return exp.Anonymous(
+            this="FORMAT",
+            expressions=[args[0].copy(), exp.Literal.string(dotnet_fmt)],
+        )
+
+    if not any(mapping["is_active"] for mapping in token_mappings):
         raise FunctionHandlerError("TO_CHAR has no active database format token mappings.")
 
     datename_mapping = next(
         (
             mapping
             for mapping in token_mappings
-            if mapping["transform_type"] == "DATENAME"
+            if mapping["is_active"]
+            and mapping["transform_type"] == "DATENAME"
             and mapping["source_token"] == normalized
         ),
         None,
@@ -340,23 +742,6 @@ def _to_char(call: _FunctionCall):
             this="DATENAME",
             expressions=[exp.Var(this=datename_mapping["target_token"]), args[0].copy()],
         )
-    # Check simple numeric format like FM999,999.00 or 999.00
-    if re.fullmatch(r"(?:FM|L)?[90G,D.]+(?:EEEE|%)?", normalized, re.IGNORECASE):
-        if "EEEE" in normalized.upper():
-            precision = normalized.split(".")[1].count("0") if "." in normalized else 6
-            dotnet_fmt = f"E{precision}"
-        elif "," in normalized or "G" in normalized.upper():
-            precision = normalized.split(".")[1].count("0") if "." in normalized else 2
-            dotnet_fmt = f"N{precision}"
-        else:
-            precision = normalized.split(".")[1].count("0") if "." in normalized else 2
-            dotnet_fmt = f"F{precision}"
-        return _substitute(
-            _parse_tsql(f"FORMAT(__val, '{dotnet_fmt}')", sqlglot),
-            {"__val": args[0]},
-            exp,
-        )
-
     dotnet_fmt = _translate_pg_datetime_format_to_dotnet(fmt_str, token_mappings)
     return exp.Anonymous(
         this="FORMAT",

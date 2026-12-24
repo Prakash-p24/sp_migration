@@ -77,6 +77,7 @@ class PostgreSQLProcedureConverter:
             converted.body
         )
         diagnostics_keys = self._collect_diagnostics_items(converted.body)
+        strict_into_keys = self._collect_strict_into_constructs(converted.body)
         procedure_body_sql = self._collect_procedure_sql(converted)
         source_functions = {
             item.get("name", "")
@@ -91,9 +92,9 @@ class PostgreSQLProcedureConverter:
         mapping_request = {
             "source_types": source_types,
             "syntax_constructs": (),
-            "outputs": (),
+            "outputs": self._collect_output_constructs(converted.body),
             "functions": source_functions,
-            "source_constructs": control_flow_keys | diagnostics_keys,
+            "source_constructs": control_flow_keys | diagnostics_keys | strict_into_keys,
             "source_sql": procedure_body_sql,
             "direction": "reverse",
         }
@@ -230,7 +231,10 @@ class PostgreSQLProcedureConverter:
             function_mappings=function_mappings,
             function_handlers=function_handlers,
             function_handler_options=loaded_mappings.function_handler_options,
+            time_zone_rules=loaded_mappings.mapping_rules.get("DATE_TIME", {}),
+            output_mappings=loaded_mappings.outputs,
             operator_mappings=operator_mappings,
+            temp_table_rules=loaded_mappings.temp_table_rules,
             warnings=warnings,
             generated_declarations=generated_declarations,
             temp_table_names=temp_table_names,
@@ -321,6 +325,7 @@ class PostgreSQLProcedureConverter:
 
         # Convert body statements (handles control flow, loops, exceptions, DML, dynamic SQL, temp tables, etc.)
         converted.body = statement_converter.convert_sequence(converted.body)
+        converted.body.extend(statement_converter.build_temp_table_cleanup_statements())
         statement_converter.finalize_generated_declarations()
         if generated_declarations:
             converted.declarations.extend(generated_declarations)
@@ -343,6 +348,16 @@ class PostgreSQLProcedureConverter:
         for declaration in converted.declarations:
             if isinstance(declaration, VariableDeclaration):
                 declaration.name = normalize_postgres_variable_name(declaration.name)
+        pending_statements = list(converted.body)
+        while pending_statements:
+            statement = pending_statements.pop()
+            for declaration in statement.attributes.get("declarations", []) or []:
+                if isinstance(declaration, VariableDeclaration):
+                    declaration.name = normalize_postgres_variable_name(
+                        declaration.name
+                    )
+            pending_statements.extend(getattr(statement, "body", []) or [])
+            pending_statements.extend(getattr(statement, "else_body", []) or [])
 
         converted.header.source_dialect = node.header.source_dialect or "postgres"
         converted.header.target_dialect = "mssql"
@@ -473,15 +488,7 @@ class PostgreSQLProcedureConverter:
         def visit(item):
             if isinstance(item, Statement):
                 source_sql = item.original_sql or item.attributes.get("source_sql", "")
-                if source_sql and item.statement_type in {
-                    StatementKind.SELECT,
-                    StatementKind.INSERT,
-                    StatementKind.UPDATE,
-                    StatementKind.DELETE,
-                    StatementKind.MERGE,
-                    StatementKind.TEMPORARY_OBJECT,
-                    StatementKind.UNSUPPORTED,
-                }:
+                if source_sql:
                     found.update(extract_postgres_data_types(str(source_sql)))
             if isinstance(item, dict):
                 for key, child in item.items():
@@ -641,6 +648,63 @@ class PostgreSQLProcedureConverter:
                 if isinstance(item, Statement)
             )
         return items
+
+    @classmethod
+    def _collect_output_constructs(cls, statements: list[Statement]) -> set[str]:
+        """Collect procedural output levels needed for database mapping lookup."""
+        outputs: set[str] = set()
+        pending = list(statements)
+        while pending:
+            statement = pending.pop()
+            if statement.statement_type == StatementKind.OUTPUT:
+                level = str(statement.attributes.get("raise_level", "NOTICE")).upper()
+                outputs.add(f"RAISE {level}")
+            pending.extend(statement.body)
+            pending.extend(statement.else_body)
+            pending.extend(
+                item
+                for item in statement.attributes.get("catch_body", []) or []
+                if isinstance(item, Statement)
+            )
+            pending.extend(
+                item
+                for item in statement.attributes.get("exception_handlers", []) or []
+                if isinstance(item, Statement)
+            )
+        # The seeded RAISE NOTICE mapping provides the shared PRINT handler and
+        # target for all nonexception RAISE levels.
+        return {"RAISE NOTICE"} if outputs else set()
+
+    @classmethod
+    def _collect_strict_into_constructs(cls, statements: list[Statement]) -> set[str]:
+        """Request metadata when a SELECT INTO STRICT statement is present."""
+        found = False
+        pending = list(statements)
+        while pending:
+            statement = pending.pop()
+            source_sql = str(
+                statement.attributes.get("source_sql")
+                or statement.original_sql
+                or ""
+            )
+            if (
+                statement.statement_type == StatementKind.SELECT
+                and re.search(r"(?is)\bINTO\s+STRICT\b", source_sql)
+            ):
+                found = True
+            pending.extend(statement.body)
+            pending.extend(statement.else_body)
+            pending.extend(
+                item
+                for item in statement.attributes.get("catch_body", []) or []
+                if isinstance(item, Statement)
+            )
+            pending.extend(
+                item
+                for item in statement.attributes.get("exception_handlers", []) or []
+                if isinstance(item, Statement)
+            )
+        return {"SELECT INTO STRICT"} if found else set()
 
     @staticmethod
     def _warning(code: str, message: str, location) -> dict[str, str]:

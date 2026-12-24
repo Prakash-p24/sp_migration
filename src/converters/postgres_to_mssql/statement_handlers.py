@@ -1,4 +1,4 @@
-"""Specialized PL/pgSQL statement handlers for MSSQL T-SQL conversion."""
+﻿"""Specialized PL/pgSQL statement handlers for MSSQL T-SQL conversion."""
 
 from __future__ import annotations
 
@@ -79,6 +79,8 @@ def convert_raise_statement(
     variable_names: dict[str, str],
     translate_expression: Callable[[str], str],
     inside_exception_handler: bool = False,
+    output_target: str | None = None,
+    output_options: dict | None = None,
 ) -> tuple[str | None, list[dict[str, str]], bool]:
     """Convert PL/pgSQL `RAISE` statements into T-SQL `THROW` / `PRINT`.
 
@@ -148,8 +150,44 @@ def convert_raise_statement(
             False,
         )
 
-    # Non-exception RAISE levels (NOTICE, INFO, WARNING, DEBUG, LOG) -> PRINT
-    message_expr = _format_raise_message(main_part, using_options.get("MESSAGE"), translate_expression)
+    # Non-exception RAISE levels use the configured database output mapping.
+    options = output_options if isinstance(output_options, dict) else {}
+    argument_template = options.get("argument_template")
+    literal_template = options.get("literal_template")
+    escaped_percent_literal = options.get("escaped_percent_literal")
+    concat_function = options.get("concat_function")
+    warning_options = options.get("semantic_warning")
+    if (
+        not output_target
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", output_target) is None
+        or not isinstance(argument_template, str)
+        or argument_template.count("{value}") != 1
+        or not isinstance(literal_template, str)
+        or literal_template.count("{value}") != 1
+        or not isinstance(escaped_percent_literal, str)
+        or not isinstance(concat_function, str)
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", concat_function) is None
+        or not isinstance(warning_options, dict)
+        or not isinstance(warning_options.get("code"), str)
+        or not isinstance(warning_options.get("message_template"), str)
+    ):
+        return (
+            None,
+            [{
+                "code": "POSTGRES_RAISE_REQUIRES_REVIEW",
+                "message": "The configured PostgreSQL RAISE output mapping is missing valid handler options.",
+            }],
+            True,
+        )
+    message_expr = _format_raise_message(
+        main_part,
+        using_options.get("MESSAGE"),
+        translate_expression,
+        argument_template=argument_template,
+        literal_template=literal_template,
+        escaped_percent_literal=escaped_percent_literal,
+        concat_function=concat_function,
+    )
     if message_expr is None:
         return (
             None,
@@ -160,16 +198,23 @@ def convert_raise_statement(
             True,
         )
     warnings = [{
-        "code": "POSTGRES_RAISE_SEMANTIC_DIFFERENCE",
-        "message": f"PostgreSQL RAISE {level} was mapped to T-SQL PRINT; message severity and client behavior differ.",
+        "code": warning_options["code"],
+        "message": warning_options["message_template"].format(
+            level=level, target=output_target
+        ),
     }]
-    return f"PRINT {message_expr}", warnings, False
+    return f"{output_target} {message_expr}", warnings, False
 
 
 def _format_raise_message(
     main_part: str,
     using_message: str | None,
     translate_expression: Callable[[str], str],
+    *,
+    argument_template: str = "COALESCE(CAST({value} AS NVARCHAR(MAX)), N'<NULL>')",
+    literal_template: str = "N'{value}'",
+    escaped_percent_literal: str = "'%'",
+    concat_function: str = "CONCAT",
 ) -> str | None:
     if main_part:
         args = split_sql_commas(main_part)
@@ -181,7 +226,15 @@ def _format_raise_message(
             if not extra_args and "%" not in fmt_body:
                 return translate_expression(fmt_raw)
             if "%" in fmt_body:
-                return _expand_pg_raise_format(fmt_body, extra_args, translate_expression)
+                return _expand_pg_raise_format(
+                    fmt_body,
+                    extra_args,
+                    translate_expression,
+                    argument_template=argument_template,
+                    literal_template=literal_template,
+                    escaped_percent_literal=escaped_percent_literal,
+                    concat_function=concat_function,
+                )
             if not extra_args:
                 return translate_expression(fmt_raw)
         elif len(args) == 1:
@@ -195,6 +248,11 @@ def _expand_pg_raise_format(
     fmt_body: str,
     args: list[str],
     translate_expression: Callable[[str], str],
+    *,
+    argument_template: str,
+    literal_template: str,
+    escaped_percent_literal: str,
+    concat_function: str,
 ) -> str:
     tokens = re.split(r"(%%|%)", fmt_body)
     arg_idx = 0
@@ -203,21 +261,23 @@ def _expand_pg_raise_format(
         if not token:
             continue
         if token == "%%":
-            parts.append("'%'")
+            parts.append(escaped_percent_literal)
         elif token == "%":
             if arg_idx < len(args):
                 translated = translate_expression(args[arg_idx])
                 arg_idx += 1
-                parts.append(f"COALESCE(CAST({translated} AS NVARCHAR(MAX)), N'<NULL>')")
+                parts.append(argument_template.replace("{value}", translated))
             else:
-                parts.append("'%'")
+                parts.append(escaped_percent_literal)
         else:
-            parts.append("N'" + token.replace("'", "''") + "'")
+            parts.append(
+                literal_template.replace("{value}", token.replace("'", "''"))
+            )
     if not parts:
-        return "N''"
+        return literal_template.replace("{value}", "")
     if len(parts) == 1:
         return parts[0]
-    return f"CONCAT({', '.join(parts)})"
+    return f"{concat_function}({', '.join(parts)})"
 
 
 def _find_top_level_keyword(text: str, keyword: str) -> int | None:
@@ -268,6 +328,7 @@ def convert_select_into_statement(
     function_mappings: dict[str, str],
     operator_mappings: dict[str, str],
     temp_table_names: set[str],
+    strict_row_count_options: dict | None = None,
 ) -> tuple[str | None, str | None]:
     """Handle PL/pgSQL `SELECT ... INTO [STRICT] vars...` and `SELECT ... INTO TEMP TABLE`.
 
@@ -388,7 +449,44 @@ def convert_select_into_statement(
     )
     rendered = ast.sql(dialect="tsql")
     if strict:
-        rendered += ";\nIF @@ROWCOUNT <> 1 THROW 50000, 'SELECT INTO STRICT expected exactly one row.', 1"
+        options = (
+            strict_row_count_options
+            if isinstance(strict_row_count_options, dict)
+            else {}
+        )
+        template = options.get("strict_row_count_template")
+        row_count_expression = options.get("row_count_expression")
+        expected_count = options.get("expected_count")
+        error_number = options.get("error_number")
+        state = options.get("state")
+        message = options.get("message")
+        if (
+            not isinstance(template, str)
+            or not isinstance(row_count_expression, str)
+            or re.fullmatch(r"@@[A-Za-z_][A-Za-z0-9_]*", row_count_expression) is None
+            or not isinstance(expected_count, int)
+            or isinstance(expected_count, bool)
+            or not isinstance(error_number, int)
+            or isinstance(error_number, bool)
+            or not isinstance(state, int)
+            or isinstance(state, bool)
+            or not isinstance(message, str)
+        ):
+            raise SQLFragmentTranslationError(
+                "SELECT INTO STRICT has no valid database row-count handler options."
+            )
+        try:
+            rendered += template.format(
+                row_count_expression=row_count_expression,
+                expected_count=expected_count,
+                error_number=error_number,
+                message=message.replace("'", "''"),
+                state=state,
+            )
+        except (KeyError, ValueError, IndexError) as exc:
+            raise SQLFragmentTranslationError(
+                "SELECT INTO STRICT row-count template is invalid."
+            ) from exc
     return rendered, None
 
 
@@ -501,6 +599,7 @@ def convert_temp_table_or_ddl(
     function_handler_options: dict[str, dict],
     function_mappings: dict[str, str],
     operator_mappings: dict[str, str],
+    temp_table_lifecycle: dict[str, str] | None = None,
 ) -> tuple[str | None, list[dict[str, str]]]:
     """Convert PostgreSQL CREATE TEMP TABLE, DROP TABLE, and TRUNCATE TABLE statements."""
     cleaned = source_sql.strip().rstrip(";").strip()
@@ -510,7 +609,7 @@ def convert_temp_table_or_ddl(
     ctas_match = re.fullmatch(
         r'(?is)CREATE\s+(?:(?P<temp>TEMP(?:ORARY)?)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?'
         r'(?P<name>(?:"(?:""|[^"])+"|[\w$]+)(?:\s*\.\s*(?:"(?:""|[^"])+"|[\w$]+))?)'
-        r'(?:\s+ON\s+COMMIT\s+(?:PRESERVE\s+ROWS|DELETE\s+ROWS|DROP))?\s+AS\s+(?P<query>[\s\S]+)',
+        r'(?:\s+ON\s+COMMIT\s+(?P<on_commit>PRESERVE\s+ROWS|DELETE\s+ROWS|DROP))?\s+AS\s+(?P<query>[\s\S]+)',
         cleaned,
     )
     if ctas_match:
@@ -518,6 +617,10 @@ def convert_temp_table_or_ddl(
         is_temp = bool(ctas_match.group("temp"))
         if is_temp:
             temp_table_names.add(raw_name)
+            if temp_table_lifecycle is not None:
+                temp_table_lifecycle[raw_name] = " ".join(
+                    (ctas_match.group("on_commit") or "").upper().split()
+                )
         target_name = f"#{raw_name}" if is_temp else raw_name
         query_tsql = transpile_postgres_statement_to_tsql(
             ctas_match.group("query"),
@@ -541,7 +644,7 @@ def convert_temp_table_or_ddl(
     create_match = re.fullmatch(
         r'(?is)CREATE\s+(?:(?P<temp>TEMP(?:ORARY)?)\s+)?TABLE\s+(?P<if_not>IF\s+NOT\s+EXISTS\s+)?'
         r'(?P<name>(?:"(?:""|[^"])+"|[\w$]+)(?:\s*\.\s*(?:"(?:""|[^"])+"|[\w$]+))?)'
-        r'\s*\((?P<cols>[\s\S]+)\)(?:\s+ON\s+COMMIT\s+(?:PRESERVE\s+ROWS|DELETE\s+ROWS|DROP))?',
+        r'\s*\((?P<cols>[\s\S]+)\)(?:\s+ON\s+COMMIT\s+(?P<on_commit>PRESERVE\s+ROWS|DELETE\s+ROWS|DROP))?',
         cleaned,
     )
     if create_match:
@@ -552,10 +655,14 @@ def convert_temp_table_or_ddl(
             raw_name = name_parts[-1]
         if is_temp:
             temp_table_names.add(raw_name)
+            if temp_table_lifecycle is not None:
+                temp_table_lifecycle[raw_name] = " ".join(
+                    (create_match.group("on_commit") or "").upper().split()
+                )
         target_name = f"#{raw_name}" if is_temp else raw_name
         # Parse the intermediate statement as PostgreSQL. An unquoted # name
-        # is tokenized as an operator there, so quote the temp identifier;
-        # SQLGlot renders it as a quoted T-SQL temp-table name.
+        # is tokenized as an operator there, so quote it for parsing. The
+        # temp-table AST rewrite removes that quoting for the T-SQL output.
         escaped_target_name = target_name.replace('"', '""')
         parse_target_name = f'"{escaped_target_name}"' if is_temp else target_name
         target_sql = (

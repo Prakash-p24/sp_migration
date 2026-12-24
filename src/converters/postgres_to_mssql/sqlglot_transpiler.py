@@ -27,6 +27,10 @@ from src.converters.postgres_to_mssql.query_handlers import (
 class SQLFragmentTranslationError(ValueError):
     """Raised when SQLGlot cannot safely translate a PostgreSQL fragment to T-SQL."""
 
+    def __init__(self, message: str, *, code: str = "POSTGRES_SQL_TRANSLATION_FAILED"):
+        super().__init__(message)
+        self.code = code
+
 
 _IDENTIFIER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
@@ -88,6 +92,7 @@ def transpile_postgres_statement_to_tsql(
     function_mappings: dict[str, str] | None = None,
     operator_mappings: dict[str, str] | None = None,
     temp_table_names: set[str] | None = None,
+    time_zone_rules: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Translate a complete PostgreSQL SQL statement into MSSQL T-SQL."""
     try:
@@ -149,6 +154,7 @@ def transpile_postgres_statement_to_tsql(
             temp_table_names=temp_table_names,
             function_handler_options=function_handler_options,
             function_aliases=function_aliases,
+            time_zone_rules=time_zone_rules,
         )
         expression = _apply_current_timestamp_mapping(
             expression, direct_mappings, exp
@@ -156,6 +162,8 @@ def transpile_postgres_statement_to_tsql(
         expression = _normalize_postgres_fetch_with_ties(expression, exp)
 
         matched_handlers: set[str] = set()
+        handler_variable_types = _configured_variable_types(variable_types, variable_names)
+        handler_result_types = _configured_function_result_types(function_handler_options)
         expression = expression.transform(
             lambda node: _apply_handler_node(
                 node,
@@ -165,6 +173,9 @@ def transpile_postgres_statement_to_tsql(
                 matched_handlers,
                 function_handler_options,
                 converter,
+                handler_variable_types,
+                handler_result_types,
+                function_aliases,
             )
         )
         expression = rewrite_configured_constructor_components(
@@ -181,8 +192,8 @@ def transpile_postgres_statement_to_tsql(
             ),
             variable_types=_configured_variable_types(variable_types, variable_names),
         )
-        rendered = expression.sql(
-            dialect="tsql", pretty=True, unsupported_level=ErrorLevel.RAISE
+        rendered = _generate_tsql_preserving_source_aliases(
+            expression, sqlglot, ErrorLevel
         )
         rendered = _restore_direct_function_mappings(
             rendered, function_aliases, direct_mappings
@@ -196,13 +207,37 @@ def transpile_postgres_statement_to_tsql(
     except SQLFragmentTranslationError:
         raise
     except (FunctionHandlerError, QueryHandlerError) as exc:
-        raise SQLFragmentTranslationError(str(exc)) from exc
+        raise SQLFragmentTranslationError(
+            str(exc),
+            code=getattr(exc, "code", None) or "POSTGRES_SQL_TRANSLATION_FAILED",
+        ) from exc
     except Exception as exc:
         raise SQLFragmentTranslationError(
             f"SQLGlot could not translate the PostgreSQL statement: {exc}"
         ) from exc
 
     return rendered.strip().rstrip(";").strip()
+
+
+def _generate_tsql_preserving_source_aliases(
+    expression, sqlglot, error_level, **generator_options
+):
+    """Render T-SQL without adding aliases absent from the source AST."""
+    from sqlglot.dialects.tsql import TSQL
+
+    transforms = dict(TSQL.Generator.TRANSFORMS)
+    transforms.pop(sqlglot.exp.Subquery, None)
+    transforms.pop(sqlglot.exp.CTE, None)
+    generator = type(
+        "TSQLGeneratorPreservingSourceAliases",
+        (TSQL.Generator,),
+        {"TRANSFORMS": transforms},
+    )
+    return generator(
+        pretty=True,
+        unsupported_level=error_level.RAISE,
+        **generator_options,
+    ).generate(expression)
 
 
 def transpile_postgres_expression_to_tsql(
@@ -217,6 +252,7 @@ def transpile_postgres_expression_to_tsql(
     function_mappings: dict[str, str] | None = None,
     operator_mappings: dict[str, str] | None = None,
     boolean_value_context: bool = False,
+    time_zone_rules: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Translate a standalone PostgreSQL expression or predicate into T-SQL."""
     source = str(expression_sql or "").strip()
@@ -269,8 +305,11 @@ def transpile_postgres_expression_to_tsql(
             converter,
             function_handler_options=function_handler_options,
             function_aliases=function_aliases,
+            time_zone_rules=time_zone_rules,
         )
         matched_handlers: set[str] = set()
+        handler_variable_types = _configured_variable_types(variable_types, variable_names)
+        handler_result_types = _configured_function_result_types(function_handler_options)
         expr = expr.transform(
             lambda node: _apply_handler_node(
                 node,
@@ -280,6 +319,9 @@ def transpile_postgres_expression_to_tsql(
                 matched_handlers,
                 function_handler_options,
                 converter,
+                handler_variable_types,
+                handler_result_types,
+                function_aliases,
             )
         )
         expr = rewrite_configured_constructor_components(
@@ -312,7 +354,10 @@ def transpile_postgres_expression_to_tsql(
     except SQLFragmentTranslationError:
         raise
     except (FunctionHandlerError, QueryHandlerError) as exc:
-        raise SQLFragmentTranslationError(str(exc)) from exc
+        raise SQLFragmentTranslationError(
+            str(exc),
+            code=getattr(exc, "code", None) or "POSTGRES_SQL_TRANSLATION_FAILED",
+        ) from exc
     except Exception as exc:
         raise SQLFragmentTranslationError(
             f"Could not translate PostgreSQL expression {expression_sql!r}: {exc}"
@@ -440,6 +485,9 @@ def _apply_handler_node(
     matched_handlers: set[str],
     handler_options: dict[str, dict[str, Any]] | None,
     datatype_converter: PostgreSQLDataTypeConverter,
+    variable_types: dict[str, str] | None = None,
+    function_result_types: dict[str, str] | None = None,
+    function_aliases: dict[str, str] | None = None,
 ):
     return apply_postgres_function_handler(
         node,
@@ -449,6 +497,9 @@ def _apply_handler_node(
         matched_handlers,
         handler_options,
         datatype_converter,
+        variable_types,
+        function_result_types,
+        function_aliases,
     )
 
 
@@ -697,6 +748,15 @@ def _map_sql_tokens(
                 end = size if close < 0 else close + len(marker)
                 output.append(sql[index:end])
                 index = end
+                continue
+
+        # SQL Server local/global temp-table names begin with #. They are
+        # identifiers in generated T-SQL, not PostgreSQL's # XOR operator.
+        if char == "#" and (index == 0 or not (sql[index - 1].isalnum() or sql[index - 1] in "_$")):
+            temp_identifier = re.match(r"#{1,2}[A-Za-z_][A-Za-z0-9_$]*", sql[index:])
+            if temp_identifier:
+                output.append(temp_identifier.group(0))
+                index += len(temp_identifier.group(0))
                 continue
 
         operator_match = None
