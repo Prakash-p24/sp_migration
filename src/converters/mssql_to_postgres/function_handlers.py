@@ -1668,7 +1668,7 @@ def _charindex(call: _FunctionCall):
             {"__needle": needle, "__haystack": haystack, "__start": args[2]},
             exp,
         )
-    return exp.Position(this=needle.copy(), expression=haystack.copy())
+    return exp.StrPosition(this=haystack.copy(), substr=needle.copy())
 
 
 def _timefromparts(call: _FunctionCall):

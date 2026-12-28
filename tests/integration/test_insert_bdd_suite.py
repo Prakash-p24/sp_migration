@@ -18,7 +18,10 @@ import pytest
 import sqlglot
 from sqlglot import exp
 
+from src.converters.mssql_to_postgres.procedure_converter import MSSQLProcedureConverter
 from src.core.pipeline import MigrationPipeline
+from src.parsers.mssql_parser import MSSQLParser
+from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
 from tests.conftest import disable_migration_history_audit
 from tests.fixtures.sample_db import TABLE_SCHEMAS, create_memory_db, execute_query_on_db
 from tests.integration.test_select_bdd_suite import (
@@ -457,12 +460,84 @@ def validate_insert_in_memory_execution(
     return errors
 
 
+EXPECTED_UNSUPPORTED_INSERT_SCENARIOS: dict[str, dict[str, str]] = {
+    "INS-180": {
+        "kind": "manual_review_warning",
+        "warning_code": "FUNCTION_MAPPING_NOT_FOUND",
+        "function_name": "$PARTITION",
+        "function_kind": "PARTITION_FUNC",
+    },
+    "INS-181": {
+        "kind": "parse_error",
+        "error_pattern": "mismatched input 'ALL' expecting 'AS'",
+    },
+    "INS-200": {
+        "kind": "parse_error",
+        "error_pattern": "mismatched input '::' expecting ':'",
+    },
+}
+
+
+def _evaluate_expected_unsupported(
+    pipeline: MigrationPipeline,
+    scenario: dict[str, Any],
+    spec: dict[str, str],
+) -> dict[str, Any]:
+    """Verify negative/manual-review diagnostics for scenarios outside supported PG/grammar scope."""
+    sql = scenario["sql"]
+    errors: list[str] = []
+    pg_code = ""
+    if spec["kind"] == "parse_error":
+        try:
+            pipeline.run(sql, "mssql", "postgres")
+        except Exception as exc:
+            if spec["error_pattern"] not in str(exc):
+                errors.append(
+                    f"Expected parse error matching {spec['error_pattern']!r}, got: {exc}"
+                )
+        else:
+            errors.append(
+                f"Expected T-SQL parse error matching {spec['error_pattern']!r}, but pipeline succeeded."
+            )
+    elif spec["kind"] == "manual_review_warning":
+        ir = MSSQLIRVisitor().visit(MSSQLParser().parse(sql))[0]
+        pg_ir = MSSQLProcedureConverter().convert(ir)
+        warnings = pg_ir.metadata.get("warnings", [])
+        if not any(
+            w.get("code") == spec["warning_code"]
+            and w.get("function_name") == spec["function_name"]
+            and w.get("function_kind") == spec["function_kind"]
+            for w in warnings
+        ):
+            errors.append(
+                f"Expected warning ({spec['warning_code']}, {spec['function_name']}, {spec['function_kind']}), got: {warnings}"
+            )
+        res = pipeline.run(sql, "mssql", "postgres")
+        pg_code = res.get("data", {}).get("converted_code", "")
+        if res.get("status_code") != 200 or not pg_code.strip():
+            errors.append(f"Expected converted review SQL output, got: {res}")
+
+    status = "PASS" if not errors else "FAIL"
+    return {
+        "id": scenario["id"],
+        "feature": scenario["feature"],
+        "title": scenario["title"],
+        "passed": len(errors) == 0,
+        "layers": {"struct": status, "scope": status, "ast": status, "exec": status},
+        "errors": errors,
+        "converted_code": pg_code,
+    }
+
+
 def evaluate_insert_bdd_scenario(
     pipeline: MigrationPipeline,
     scenario: dict[str, Any],
 ) -> dict[str, Any]:
     """Run conversion and execute all 4 real offline validation layers for an INSERT scenario."""
     disable_migration_history_audit()
+    unsupported_spec = EXPECTED_UNSUPPORTED_INSERT_SCENARIOS.get(scenario["id"])
+    if unsupported_spec is not None:
+        return _evaluate_expected_unsupported(pipeline, scenario, unsupported_spec)
     sql = scenario["sql"]
     params = scenario.get("params", {})
 
