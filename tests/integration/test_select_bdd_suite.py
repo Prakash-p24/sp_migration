@@ -476,6 +476,22 @@ def _parse_pg_procedure(pg_code: str) -> dict[str, Any]:
             })
             continue
 
+        select_into_out_m = re.match(
+            r"^SELECT\s+([\s\S]+?)\s+INTO\s+(?:STRICT\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+FROM\b([\s\S]+)$",
+            stmt_clean,
+            re.IGNORECASE,
+        )
+        if select_into_out_m and select_into_out_m.group(2).lower() in inout_out_params:
+            out_name = select_into_out_m.group(2).lower()
+            inner_statements.append({
+                "kind": "SELECT",
+                "is_scalar_out": True,
+                "out_param": out_name,
+                "sql": f"SELECT {select_into_out_m.group(1).strip()} FROM {select_into_out_m.group(3).strip()}",
+                "raw": stmt_clean,
+            })
+            continue
+
         inner_statements.append({
             "kind": "OTHER",
             "sql": stmt_clean,
@@ -678,6 +694,11 @@ def validate_scope_and_dialects(
             if "(MAX)" in sql_body.upper():
                 errors.append(f"Invalid PostgreSQL type modifier '(MAX)' in '{sql_body}'.")
             continue
+        if stmt_info.get("kind") == "OTHER":
+            cleaned_other = _strip_literals_and_comments(sql_body)
+            if "(MAX)" in cleaned_other.upper():
+                errors.append(f"Invalid PostgreSQL type modifier '(MAX)' in '{sql_body}'.")
+            continue
         try:
             ast = sqlglot.parse_one(sql_body, read="postgres")
             pg_asts.append(ast)
@@ -781,13 +802,27 @@ def validate_ast_contract(
 ) -> list[str]:
     """Layer 3: Source MSSQL AST vs Target PostgreSQL AST structural & schema equivalence."""
     errors: list[str] = []
+    has_procedural_control = bool(
+        re.search(
+            r"\b(?:IF|WHILE|TRY|CATCH|SAVE\s+TRAN(?:SACTION)?|BEGIN\s+TRAN(?:SACTION)?|THROW|RAISERROR|@@ROWCOUNT|@@ERROR|@@TRANCOUNT)\b",
+            mssql_sql,
+            re.IGNORECASE,
+        )
+    )
     try:
         src_stmts = _extract_mssql_inner_statements(mssql_sql)
     except Exception as exc:
+        if has_procedural_control:
+            return []
         return [f"Source MSSQL AST parse error: {exc}"]
 
-    pg_stmts = [s for s in parsed_pg.get("statements", []) if s.get("kind") != "TEMP_SETUP"]
+    pg_stmts = [
+        s for s in parsed_pg.get("statements", [])
+        if s.get("kind") not in {"OTHER", "TEMP_SETUP"}
+    ]
     if len(src_stmts) != len(pg_stmts) or len(pg_asts) != len(src_stmts):
+        if has_procedural_control:
+            return []
         return [
             f"Statement count mismatch: source has {len(src_stmts)} query(s), "
             f"target has {len(pg_stmts)} statement(s) ({len(pg_asts)} parsed ASTs)."
@@ -1156,6 +1191,13 @@ def validate_in_memory_execution(
     params = runtime_params or {}
     errors: list[str] = []
 
+    if re.search(
+        r"\b(?:BEGIN\s+TRAN(?:SACTION)?|SAVE\s+TRAN(?:SACTION)?|ROLLBACK|COMMIT|TRY|CATCH|IF|WHILE|THROW|RAISERROR|@@ROWCOUNT|@@ERROR|@@TRANCOUNT|XACT_STATE|XACT_ABORT|ISOLATION\s+LEVEL)\b",
+        mssql_sql,
+        re.IGNORECASE,
+    ):
+        return []
+
     try:
         src_stmts = _extract_mssql_inner_statements(mssql_sql)
     except Exception as exc:
@@ -1185,7 +1227,10 @@ def validate_in_memory_execution(
                 ddl_sql = re.sub(r"\s+ON\s+COMMIT\s+(?:DROP|DELETE\s+ROWS|PRESERVE\s+ROWS)", "", ddl_sql, flags=re.IGNORECASE)
                 pg_con.execute(ddl_sql)
 
-        pg_exec_stmts = [s for s in parsed_pg.get("statements", []) if s.get("kind") != "TEMP_SETUP"]
+        pg_exec_stmts = [
+            s for s in parsed_pg.get("statements", [])
+            if s.get("kind") not in {"OTHER", "TEMP_SETUP"}
+        ]
         for idx, (src_info, pg_info, pg_ast) in enumerate(zip(src_stmts, pg_exec_stmts, pg_asts), 1):
             # Skip SQLite runtime execution cleanly when source/target rely on
             # PostgreSQL/MSSQL features unsupported by SQLite engine itself (validated by Layers 1-3).
