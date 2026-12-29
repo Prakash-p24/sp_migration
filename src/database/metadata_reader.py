@@ -18,6 +18,7 @@ _EXECUTABLE_MAPPING_CATEGORIES = {
     "IDENTITY_COLUMN",
     "CONTROL_FLOW",
     "ERROR_HANDLING",
+    "TABLE_VALUED",
 }
 _PROTECTED_SQL = re.compile(
     r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\[(?:[^\]]|\]\])*\]"
@@ -286,10 +287,7 @@ def _normalize_data_types(
 
 def _sql_code(sql: str) -> str:
     """Remove literals, quoted identifiers, and comments before source matching."""
-    return " ".join(
-        " " if index % 2 else part
-        for index, part in enumerate(_PROTECTED_SQL.split(sql))
-    ).upper()
+    return " ".join(_PROTECTED_SQL.sub(" ", sql).split()).upper()
 
 
 def _normalize_function_values(
@@ -570,8 +568,13 @@ def _temp_table_values_in_sql(sql: str) -> set[str]:
     requested = set()
     if re.search(r"##[A-Za-z_][\w$]*", code):
         requested.add("##GLOBAL_TEMP")
+        requested.add("TEMP TABLE DROP")
     if re.search(r"(?<!#)#[A-Za-z_][\w$]*", code):
         requested.add("#LOCAL_TEMP")
+        requested.add("TEMP TABLE DROP")
+    if re.search(r"\bDECLARE\s+@[A-Za-z_][\w$]*\s+(?:AS\s+)?TABLE\b", code, re.IGNORECASE):
+        requested.add("@TABLE_VARIABLE")
+        requested.add("TEMP TABLE DROP")
     if re.search(r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?#{1,2}[A-Za-z_]", code, re.IGNORECASE):
         requested.add("TEMP TABLE DROP")
     if re.search(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\b", code, re.IGNORECASE):

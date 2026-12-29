@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import re
+
+from src.converters.mssql_to_postgres.datatype_converter import MSSQLDataTypeConverter
+
 
 class QueryHandlerError(ValueError):
     """A structural SQL handler cannot safely lower a query construct."""
@@ -624,7 +628,11 @@ def _updatable_cte_target(update, query, relations, exp):
 
 
 def apply_mssql_query_handlers(
-    expression, sqlglot, handler_names=None, handler_options=None
+    expression,
+    sqlglot,
+    handler_names=None,
+    handler_options=None,
+    datatype_mappings=None,
 ):
     """Dispatch structural SQL Server query constructs to registered handlers."""
     exp = sqlglot.exp
@@ -640,6 +648,11 @@ def apply_mssql_query_handlers(
         }
     )
     options = handler_options or {}
+    datatype_converter = (
+        MSSQLDataTypeConverter(datatype_mappings)
+        if datatype_mappings is not None
+        else None
+    )
 
     def normalize_pivot_projection(node):
         if not isinstance(node, exp.Select):
@@ -713,7 +726,15 @@ def apply_mssql_query_handlers(
             relation = handler(relation, pivot, exp)
         return relation
 
-    return expression.transform(rewrite).transform(normalize_pivot_projection)
+    expression = expression.transform(rewrite).transform(normalize_pivot_projection)
+    expression = _rewrite_xml_shredding_constructs(
+        expression,
+        sqlglot,
+        handlers,
+        options,
+        datatype_converter,
+    )
+    return expression
 
 
 def _pivot_handler(source_relation, pivot, exp):
@@ -985,10 +1006,535 @@ def _fail(reason):
     raise QueryHandlerError(f"Cannot safely lower SQL Server PIVOT/UNPIVOT: {reason}")
 
 
+_TSQL_XQUERY_EXTENSION_RE = re.compile(
+    r"\bsql\s*:\s*(?:variable|column)\s*\(", re.IGNORECASE
+)
+
+
+def _resolve_registered_handler(handlers, construct, expected_handler=None):
+    handler_name = handlers.get(construct)
+    handler = (
+        _QUERY_HANDLER_REGISTRY.get(handler_name.casefold())
+        if handler_name
+        else None
+    )
+    if handler is None or (
+        expected_handler and handler_name.casefold() != expected_handler
+    ):
+        raise QueryHandlerError(
+            f"No structural query handler is registered for {construct} "
+            f"(configured handler: {handler_name or 'none'})."
+        )
+    return handler
+
+
+def _extract_xml_xpath_literal(call, method_name, expected_args, exp):
+    args = call.expressions or []
+    if len(args) != expected_args:
+        raise QueryHandlerError(
+            f"SQL Server XML {method_name} expects {expected_args} argument(s)."
+        )
+    xpath_arg = args[0]
+    if not isinstance(xpath_arg, exp.Literal) or not xpath_arg.is_string:
+        raise QueryHandlerError(
+            f"SQL Server XML {method_name} requires a static string XPath expression."
+        )
+    xpath_text = str(xpath_arg.this)
+    if not xpath_text.strip():
+        raise QueryHandlerError(
+            f"SQL Server XML {method_name} XPath expression cannot be empty."
+        )
+    if _TSQL_XQUERY_EXTENSION_RE.search(xpath_text):
+        raise QueryHandlerError(
+            f"SQL Server XML {method_name} with sql:variable()/sql:column() "
+            "cannot be safely rewritten to PostgreSQL XMLTABLE."
+        )
+    return xpath_text
+
+
+def _resolve_xml_value_type(type_arg, sqlglot, datatype_converter):
+    exp = sqlglot.exp
+    if not isinstance(type_arg, exp.Literal) or not type_arg.is_string:
+        raise QueryHandlerError(
+            "SQL Server XML .value() requires a static string SQL target type."
+        )
+    raw_type = str(type_arg.this).strip()
+    if not raw_type:
+        raise QueryHandlerError("SQL Server XML .value() target type cannot be empty.")
+    try:
+        parsed_cast = sqlglot.parse_one(f"CAST(NULL AS {raw_type})", read="tsql")
+    except Exception as exc:
+        raise QueryHandlerError(
+            f"Invalid target SQL type {raw_type!r} in SQL Server XML .value(): {exc}"
+        ) from exc
+    parsed_type = (
+        parsed_cast.args.get("to") if isinstance(parsed_cast, exp.Cast) else None
+    )
+    if not isinstance(parsed_type, exp.DataType):
+        raise QueryHandlerError(
+            f"Unsupported target SQL type {raw_type!r} in SQL Server XML .value()."
+        )
+    if datatype_converter is not None:
+        pg_type, found = datatype_converter.convert_with_status(raw_type)
+        if not found:
+            raise QueryHandlerError(
+                f"No PostgreSQL data type mapping is configured for {raw_type!r} "
+                "in XML .value()."
+            )
+        return exp.DataType.build(pg_type, dialect="postgres")
+    return parsed_type.copy()
+
+
+def _dot_chain_to_column(node, exp):
+    """Convert a pure identifier Dot chain (a.b.c) into an exp.Column when possible."""
+    parts = []
+    cur = node
+    while isinstance(cur, exp.Dot):
+        if not isinstance(cur.expression, exp.Identifier):
+            return node.copy()
+        parts.append(cur.expression.copy())
+        cur = cur.this
+    if isinstance(cur, exp.Identifier):
+        parts.append(cur.copy())
+    elif isinstance(cur, exp.Column) and not cur.args.get("table") and not cur.args.get("db") and not cur.args.get("catalog") and isinstance(cur.this, exp.Identifier):
+        parts.append(cur.this.copy())
+    else:
+        return node.copy()
+    parts.reverse()
+    if len(parts) == 1:
+        return exp.Column(this=parts[0])
+    if len(parts) == 2:
+        return exp.Column(this=parts[1], table=parts[0])
+    if len(parts) == 3:
+        return exp.Column(this=parts[2], table=parts[1], db=parts[0])
+    if len(parts) == 4:
+        return exp.Column(this=parts[3], table=parts[2], db=parts[1], catalog=parts[0])
+    return node.copy()
+
+
+def _xml_nodes_call_info(relation, exp):
+    """Extract (xml_source_expr, nodes_call, table_alias, column_alias) for XML.nodes()."""
+    if isinstance(relation, exp.Table):
+        inner = relation.this
+        nodes_call = None
+        base_expr = None
+        if isinstance(inner, exp.Anonymous) and str(inner.this).casefold() == "nodes":
+            nodes_call = inner
+            db_part = relation.args.get("db")
+            catalog_part = relation.args.get("catalog")
+            if db_part is not None and catalog_part is not None:
+                base_expr = exp.Column(this=db_part.copy(), table=catalog_part.copy())
+            elif db_part is not None:
+                base_expr = exp.Column(this=db_part.copy())
+        elif (
+            isinstance(inner, exp.Dot)
+            and isinstance(inner.expression, exp.Anonymous)
+            and str(inner.expression.this).casefold() == "nodes"
+        ):
+            nodes_call = inner.expression
+            db_part = relation.args.get("db")
+            catalog_part = relation.args.get("catalog")
+            if db_part is not None and isinstance(inner.this, exp.Identifier):
+                base_expr = exp.Column(
+                    this=inner.this.copy(),
+                    table=db_part.copy(),
+                    db=catalog_part.copy() if catalog_part is not None else None,
+                )
+            else:
+                base_expr = _dot_chain_to_column(inner.this, exp)
+        if nodes_call is None or base_expr is None:
+            return None
+        alias_node = relation.args.get("alias")
+    elif isinstance(relation, exp.Lateral):
+        inner = relation.this
+        if (
+            not isinstance(inner, exp.Dot)
+            or not isinstance(inner.expression, exp.Anonymous)
+            or str(inner.expression.this).casefold() != "nodes"
+        ):
+            return None
+        nodes_call = inner.expression
+        base_expr = _dot_chain_to_column(inner.this, exp)
+        alias_node = relation.args.get("alias")
+    else:
+        return None
+
+    columns = list(alias_node.columns) if isinstance(alias_node, exp.TableAlias) else []
+    if len(columns) > 1:
+        raise QueryHandlerError(
+            "SQL Server XML .nodes() alias must declare at most one node column."
+        )
+    table_alias_id = (
+        alias_node.this.copy()
+        if isinstance(alias_node, exp.TableAlias) and isinstance(alias_node.this, exp.Identifier)
+        else None
+    )
+    col_alias_id = (
+        columns[0].copy()
+        if columns and isinstance(columns[0], exp.Identifier)
+        else None
+    )
+    return base_expr, nodes_call, table_alias_id, col_alias_id
+
+
+def _scope_relation_aliases(scope, exp):
+    """Collect lowercase table aliases declared in a SELECT/DML scope's FROM/JOINs."""
+    aliases = set()
+    from_node = scope.args.get("from_")
+    joins = list(scope.args.get("joins") or [])
+    relations = []
+    if isinstance(from_node, exp.From):
+        if from_node.this is not None:
+            relations.append(from_node.this)
+        joins.extend(from_node.args.get("joins") or [])
+    elif isinstance(from_node, exp.Expression):
+        relations.append(from_node)
+    for join in joins:
+        if isinstance(join, exp.Join) and join.this is not None:
+            relations.append(join.this)
+    for relation in relations:
+        alias = relation.args.get("alias") if isinstance(relation, exp.Expression) else None
+        if isinstance(alias, exp.TableAlias) and isinstance(alias.this, exp.Identifier):
+            aliases.add(alias.this.name.casefold())
+        elif isinstance(relation, exp.Table) and relation.name:
+            aliases.add(relation.name.casefold())
+    return aliases
+
+
+def _matches_xml_nodes_receiver(receiver, table_alias_key, col_alias_key, exp):
+    """Check whether receiver in receiver.value(...) refers to AS table_alias(col_alias)."""
+    if col_alias_key:
+        if (
+            isinstance(receiver, exp.Dot)
+            and isinstance(receiver.this, exp.Identifier)
+            and isinstance(receiver.expression, exp.Identifier)
+            and receiver.this.name.casefold() == table_alias_key
+            and receiver.expression.name.casefold() == col_alias_key
+        ):
+            return True
+        if (
+            isinstance(receiver, exp.Column)
+            and isinstance(receiver.this, exp.Identifier)
+            and isinstance(receiver.args.get("table"), exp.Identifier)
+            and not receiver.args.get("db")
+            and receiver.args["table"].name.casefold() == table_alias_key
+            and receiver.this.name.casefold() == col_alias_key
+        ):
+            return True
+        return False
+    if (
+        isinstance(receiver, exp.Identifier)
+        and receiver.name.casefold() == table_alias_key
+    ):
+        return True
+    if (
+        isinstance(receiver, exp.Column)
+        and isinstance(receiver.this, exp.Identifier)
+        and not receiver.args.get("table")
+        and not receiver.args.get("db")
+        and receiver.this.name.casefold() == table_alias_key
+    ):
+        return True
+    return False
+
+
+def _transform_in_xml_scope(node, root_scope, table_alias_key, fn, exp):
+    """Visit descendants inside root_scope, stopping at child scopes that shadow alias."""
+    if node is not root_scope and isinstance(node, (exp.Select, exp.Update, exp.Delete)):
+        if table_alias_key in _scope_relation_aliases(node, exp):
+            return node
+    new_node = node
+    for arg_key, arg_val in list(node.args.items()):
+        if isinstance(arg_val, exp.Expression):
+            updated = _transform_in_xml_scope(
+                arg_val, root_scope, table_alias_key, fn, exp
+            )
+            if updated is not arg_val:
+                new_node.set(arg_key, updated)
+        elif isinstance(arg_val, list):
+            changed = False
+            new_list = []
+            for item in arg_val:
+                if isinstance(item, exp.Expression):
+                    updated = _transform_in_xml_scope(
+                        item, root_scope, table_alias_key, fn, exp
+                    )
+                    changed = changed or (updated is not item)
+                    new_list.append(updated)
+                else:
+                    new_list.append(item)
+            if changed:
+                new_node.set(arg_key, new_list)
+    return fn(new_node)
+
+
+def _xml_nodes_handler(
+    scope,
+    binding_entries,
+    sqlglot,
+    handlers,
+    options,
+    datatype_converter,
+):
+    """Rewrite XML .nodes() sources and bound .value() calls in one scope to XMLTABLE."""
+    exp = sqlglot.exp
+    nodes_opts = options.get("XML.NODES()", {})
+    col_prefix = str(nodes_opts.get("column_prefix") or "xml_col_").strip() or "xml_col_"
+    default_col_name = str(nodes_opts.get("default_column_name") or "xml_node").strip() or "xml_node"
+    default_col_type = str(nodes_opts.get("default_column_type") or "TEXT").strip() or "TEXT"
+    default_col_path = str(nodes_opts.get("default_column_path") or ".").strip() or "."
+    default_table_alias = str(nodes_opts.get("default_table_alias") or "_xml_nodes").strip() or "_xml_nodes"
+    xml_type = str(nodes_opts.get("xml_type") or "XML").strip() or "XML"
+
+    used_aliases = _scope_relation_aliases(scope, exp)
+    next_alias_idx = 1
+
+    for container, relation, base_expr, nodes_call, table_alias_id, col_alias_id in binding_entries:
+        row_xpath = _extract_xml_xpath_literal(nodes_call, ".nodes()", 1, exp)
+        if table_alias_id is None:
+            candidate = default_table_alias
+            while candidate.casefold() in used_aliases:
+                next_alias_idx += 1
+                candidate = f"{default_table_alias}_{next_alias_idx}"
+            table_alias_id = exp.to_identifier(candidate)
+            used_aliases.add(candidate.casefold())
+
+        table_alias_key = table_alias_id.name.casefold()
+        col_alias_key = col_alias_id.name.casefold() if col_alias_id is not None else None
+        column_specs: dict[tuple[str, str], tuple[str, object]] = {}
+        col_counter = 0
+
+        def rewrite_bound_value(ast_node):
+            nonlocal col_counter
+            if (
+                isinstance(ast_node, exp.Dot)
+                and isinstance(ast_node.expression, exp.Anonymous)
+                and str(ast_node.expression.this).casefold() == "value"
+                and _matches_xml_nodes_receiver(
+                    ast_node.this, table_alias_key, col_alias_key, exp
+                )
+            ):
+                _resolve_registered_handler(
+                    handlers, "XML.VALUE()", "xml_value_handler"
+                )
+                args = ast_node.expression.expressions or []
+                xpath_str = _extract_xml_xpath_literal(
+                    ast_node.expression, ".value()", 2, exp
+                )
+                target_dt = _resolve_xml_value_type(
+                    args[1], sqlglot, datatype_converter
+                )
+                spec_key = (xpath_str, target_dt.sql(dialect="postgres").upper())
+                if spec_key not in column_specs:
+                    col_counter += 1
+                    column_specs[spec_key] = (f"{col_prefix}{col_counter}", target_dt)
+                col_name, _ = column_specs[spec_key]
+                return exp.Column(
+                    this=exp.to_identifier(col_name),
+                    table=table_alias_id.copy(),
+                )
+            return ast_node
+
+        def verify_no_remaining_node_refs(ast_node):
+            if _matches_xml_nodes_receiver(ast_node, table_alias_key, col_alias_key, exp):
+                raise QueryHandlerError(
+                    "SQL Server XML .nodes() node reference can only be converted when "
+                    "accessed via .value() in PostgreSQL."
+                )
+            return ast_node
+
+        _transform_in_xml_scope(scope, scope, table_alias_key, rewrite_bound_value, exp)
+        _transform_in_xml_scope(
+            scope, scope, table_alias_key, verify_no_remaining_node_refs, exp
+        )
+
+        if column_specs:
+            columns = [
+                exp.ColumnDef(
+                    this=exp.to_identifier(col_name),
+                    kind=target_dt,
+                    constraints=[
+                        exp.ColumnConstraint(
+                            kind=exp.PathColumnConstraint(
+                                this=exp.Literal.string(xpath_str)
+                            )
+                        )
+                    ],
+                )
+                for (xpath_str, _), (col_name, target_dt) in column_specs.items()
+            ]
+        else:
+            columns = [
+                exp.ColumnDef(
+                    this=exp.to_identifier(default_col_name),
+                    kind=exp.DataType.build(default_col_type, dialect="postgres"),
+                    constraints=[
+                        exp.ColumnConstraint(
+                            kind=exp.PathColumnConstraint(
+                                this=exp.Literal.string(default_col_path)
+                            )
+                        )
+                    ],
+                )
+            ]
+
+        xmltable = exp.XMLTable(
+            this=exp.Literal.string(row_xpath),
+            passing=[
+                exp.Cast(
+                    this=base_expr.copy(),
+                    to=exp.DataType.build(xml_type, dialect="postgres"),
+                )
+            ],
+            columns=columns,
+        )
+        clean_alias = exp.TableAlias(this=table_alias_id.copy())
+        if isinstance(relation, exp.Table):
+            replacement_table = exp.Table(this=xmltable, alias=clean_alias)
+            if isinstance(container, exp.From):
+                container.set("this", replacement_table)
+            elif isinstance(container, exp.Join):
+                container.set("this", replacement_table)
+        elif isinstance(relation, exp.Lateral) and isinstance(container, exp.Join):
+            is_cross_apply = bool(relation.args.get("cross_apply"))
+            new_lateral = exp.Lateral(this=xmltable, alias=clean_alias)
+            container.set("this", new_lateral)
+            container.set("side", None)
+            if is_cross_apply:
+                container.set("kind", "CROSS")
+                container.set("on", None)
+            else:
+                container.set("kind", "LEFT")
+                container.set("on", exp.Boolean(this=True))
+
+
+def _xml_value_handler(node, sqlglot, handlers, options, datatype_converter, alias_idx):
+    """Rewrite a standalone scalar xml_expr.value(xpath, type) call via XMLTABLE."""
+    exp = sqlglot.exp
+    value_opts = options.get("XML.VALUE()", {})
+    row_xpath = str(value_opts.get("scalar_row_xpath") or ".").strip() or "."
+    alias_prefix = str(value_opts.get("scalar_alias_prefix") or "_xml_val").strip() or "_xml_val"
+    col_name = str(value_opts.get("scalar_column_name") or "xml_value").strip() or "xml_value"
+    xml_type = str(value_opts.get("xml_type") or "XML").strip() or "XML"
+
+    args = node.expression.expressions or []
+    xpath_str = _extract_xml_xpath_literal(node.expression, ".value()", 2, exp)
+    target_dt = _resolve_xml_value_type(args[1], sqlglot, datatype_converter)
+    xml_source = _dot_chain_to_column(node.this, exp)
+    alias_name = alias_prefix if alias_idx == 1 else f"{alias_prefix}_{alias_idx}"
+
+    return exp.Subquery(
+        this=exp.Select(
+            expressions=[
+                exp.Column(
+                    this=exp.to_identifier(col_name),
+                    table=exp.to_identifier(alias_name),
+                )
+            ],
+            from_=exp.From(
+                this=exp.Table(
+                    this=exp.XMLTable(
+                        this=exp.Literal.string(row_xpath),
+                        passing=[
+                            exp.Cast(
+                                this=xml_source,
+                                to=exp.DataType.build(xml_type, dialect="postgres"),
+                            )
+                        ],
+                        columns=[
+                            exp.ColumnDef(
+                                this=exp.to_identifier(col_name),
+                                kind=target_dt,
+                                constraints=[
+                                    exp.ColumnConstraint(
+                                        kind=exp.PathColumnConstraint(
+                                            this=exp.Literal.string(xpath_str)
+                                        )
+                                    )
+                                ],
+                            )
+                        ],
+                    ),
+                    alias=exp.TableAlias(this=exp.to_identifier(alias_name)),
+                )
+            ),
+        )
+    )
+
+
+def _rewrite_xml_shredding_constructs(
+    expression,
+    sqlglot,
+    handlers,
+    options,
+    datatype_converter,
+):
+    """Lower SQL Server XML .nodes() and .value() expressions to PostgreSQL XMLTABLE."""
+    exp = sqlglot.exp
+
+    # Process inner SELECT/DML scopes before outer ones so identically named
+    # .nodes() aliases in nested CTEs/subqueries resolve locally first.
+    scopes = list(expression.find_all(exp.Select, exp.Update, exp.Delete))
+    scopes.reverse()
+    for scope in scopes:
+        entries = []
+        from_node = scope.args.get("from_")
+        if isinstance(from_node, exp.From) and from_node.this is not None:
+            info = _xml_nodes_call_info(from_node.this, exp)
+            if info is not None:
+                entries.append((from_node, from_node.this, *info))
+            for join in from_node.args.get("joins") or []:
+                if isinstance(join, exp.Join) and join.this is not None:
+                    info = _xml_nodes_call_info(join.this, exp)
+                    if info is not None:
+                        entries.append((join, join.this, *info))
+        for join in scope.args.get("joins") or []:
+            if isinstance(join, exp.Join) and join.this is not None:
+                info = _xml_nodes_call_info(join.this, exp)
+                if info is not None:
+                    entries.append((join, join.this, *info))
+        if entries:
+            handler = _resolve_registered_handler(
+                handlers, "XML.NODES()", "xml_nodes_handler"
+            )
+            handler(scope, entries, sqlglot, handlers, options, datatype_converter)
+
+    # Reject any remaining unrewritten .nodes() call outside FROM/APPLY scopes.
+    for anon in expression.find_all(exp.Anonymous):
+        if str(anon.this).casefold() == "nodes" and (
+            isinstance(anon.parent, (exp.Dot, exp.Table))
+        ):
+            raise QueryHandlerError(
+                "SQL Server XML .nodes() is only supported in FROM, CROSS APPLY, or OUTER APPLY."
+            )
+
+    scalar_idx = 0
+
+    def rewrite_scalar_value(node):
+        nonlocal scalar_idx
+        if (
+            isinstance(node, exp.Dot)
+            and isinstance(node.expression, exp.Anonymous)
+            and str(node.expression.this).casefold() == "value"
+        ):
+            handler = _resolve_registered_handler(
+                handlers, "XML.VALUE()", "xml_value_handler"
+            )
+            scalar_idx += 1
+            return handler(
+                node, sqlglot, handlers, options, datatype_converter, scalar_idx
+            )
+        return node
+
+    return expression.transform(rewrite_scalar_value)
+
+
 _QUERY_HANDLER_REGISTRY = {
     "pivot_handler": _pivot_handler,
     "unpivot_handler": _unpivot_handler,
     "tablesample_handler": _tablesample_handler,
+    "xml_nodes_handler": _xml_nodes_handler,
+    "xml_value_handler": _xml_value_handler,
 }
 
 REGISTERED_QUERY_HANDLERS = frozenset(_QUERY_HANDLER_REGISTRY)

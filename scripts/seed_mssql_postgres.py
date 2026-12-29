@@ -429,15 +429,7 @@ MAPPINGS = [
     }),
     ('FUNCTION', 'LOWER()', 'LOWER()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
-    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {
-        'reverse_supported': True,
-        'handler_options': {
-            'timestamp_without_time_zone_template': "__value + (__offset * INTERVAL '1 MINUTE')",
-            'timestamp_with_time_zone_template': "(__value AT TIME ZONE 'UTC') + (__offset * INTERVAL '1 MINUTE')",
-            'timestamp_without_time_zone_comment': 'Alternative when the PostgreSQL input is timestamp without time zone; Use the below commented expression.',
-            'timestamp_with_time_zone_comment': 'Active case: SWITCHOFFSET takes datetimeoffset, represented in PostgreSQL as timestamp with time zone; this returns the adjusted wall-clock timestamp.',
-        },
-    }),
+    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
     ('FUNCTION', 'TODATETIMEOFFSET()', 'timestamp AT TIME ZONE offset', 'PATTERN', 'todatetimeoffset_handler', 90, {}),
     ('FUNCTION', 'ISNULL()', 'COALESCE()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
@@ -515,23 +507,74 @@ MAPPINGS = [
     ('SYNTAX', 'ALTER VIEW', 'CREATE OR REPLACE VIEW', 'PATTERN', 'alter_view_handler', 90, {}),
     ('SYNTAX', '[identifier]', '"identifier"', 'PATTERN', 'identifier_handler', 90, {}),
     ('SYSTEM_VARIABLE', '@@IDENTITY', 'LASTVAL()', 'EXACT', 'identity_handler', 80, {
-        'note': 'Not always equivalent; prefer INSERT RETURNING',
+        'requires_review': True,
+        'semantic_difference': (
+            'SQL Server @@IDENTITY returns the last identity generated across all scopes '
+            'in the session (including triggers); PostgreSQL checks pg_trigger on the '
+            'inserted table to use LASTVAL() when INSERT triggers exist or CURRVAL() on '
+            'the table identity sequence otherwise.'
+        ),
         'handler_options': {
             'identity_assignment': True,
             'identity_mapping_category': 'IDENTITY_COLUMN',
-            'dynamic_strategy': 'lastval',
+            'identity_scope': 'session_global_trigger_aware',
+            'dynamic_strategy': 'trigger_aware_lastval',
+            'target_function': 'LASTVAL',
+            'sequence_function': 'CURRVAL',
+            'catalog_schema': 'pg_catalog',
+            'class_catalog': 'pg_class',
+            'namespace_catalog': 'pg_namespace',
+            'depend_catalog': 'pg_depend',
+            'trigger_catalog': 'pg_trigger',
+            'table_relkinds': ['r', 'p'],
+            'sequence_relkind': 'S',
+            'identity_deptypes': ['i', 'a'],
+            'primary_identity_deptype': 'i',
+            'excluded_schemas': ['pg_catalog', 'information_schema'],
+            'temp_schema_pattern': 'pg_temp%',
+            'trigger_disabled_flag': 'D',
+            'trigger_insert_mask': 4,
+            'boolean_type': 'BOOLEAN',
+            'regclass_type': 'REGCLASS',
+            'uninitialized_sqlstate': 'object_not_in_prerequisite_state',
+            'comment_template': (
+                '-- @@IDENTITY checks {trigger_catalog} on the inserted table: uses {target_function}() '
+                'when an INSERT trigger exists (to capture trigger-generated identities), '
+                'or {sequence_function}() on the table identity sequence otherwise.'
+            ),
         },
     }),
-    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', None, 90, {
+    ('SYSTEM_VARIABLE', 'SCOPE_IDENTITY()', 'LASTVAL()', 'EXACT', 'identity_handler', 90, {
         'requires_review': False,
         'handler_options': {
             'identity_assignment': True,
             'identity_mapping_category': 'IDENTITY_COLUMN',
-            'dynamic_strategy': 'lastval',
+            'identity_scope': 'statement_returning',
+            'dynamic_strategy': 'returning_first',
+            'target_function': 'LASTVAL',
+            'fallback_target': 'LASTVAL()',
+            'uninitialized_sqlstate': 'object_not_in_prerequisite_state',
+            'comment_template': (
+                '-- {identity_name} fallback to {target_function}(): no IDENTITY_COLUMN '
+                'metadata for {table}; {target_function}() is session-scoped if triggers '
+                'increment other sequences.'
+            ),
         },
     }),
     ('IDENTITY_COLUMN', 'dbo.IdentityItems', 'ItemID', 'EXACT', None, 100, {
-        'sequence_name': 'identityitems_itemid_seq',
+        'sequence_name': 'dbo.identityitems_itemid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.ParentOrders', 'ParentID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.parentorders_parentid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.ChildItems', 'ChildID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.childitems_childid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.ImportLogs', 'LogID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.importlogs_logid_seq',
+    }),
+    ('IDENTITY_COLUMN', 'dbo.JobTickets', 'TicketID', 'EXACT', None, 100, {
+        'sequence_name': 'dbo.jobtickets_ticketid_seq',
     }),
     ('SEQUENCE', 'dbo.SeqTagID', 'dbo.seqtagid', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@ROWCOUNT', 'GET DIAGNOSTICS', 'EXACT', None, 90, {
@@ -1036,7 +1079,17 @@ MAPPINGS = [
     ('FUNCTION', 'JSON_QUERY()', 'JSON extraction', 'PATTERN', 'json_query_handler', 90, {}),
     ('FUNCTION', 'JSON_MODIFY()', 'JSON update expression', 'PATTERN', 'json_modify_handler', 90, {}),
     ('FUNCTION', 'STRING_ESCAPE()', 'JSON string escaping', 'PATTERN', 'string_escape_handler', 90, {}),
-    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {}),
+    ('FUNCTION', 'XACT_STATE()', 'exception-block transaction-state guard', 'PATTERN', 'xact_state_handler', 90, {
+        'handler_options': {
+            'catch_guard_patterns': [
+                r'\bXACT_STATE\s*\(\s*\)\s*(?:=\s*-1|<>\s*0|!=\s*0)',
+            ],
+            'unsupported_outside_guard_reason': (
+                'XACT_STATE() tri-state transaction status cannot be safely translated '
+                'outside a pure CATCH rollback guard in PostgreSQL.'
+            ),
+        },
+    }),
     ('FUNCTION', 'HASHBYTES()', 'digest()', 'PATTERN', 'hashbytes_handler', 90, {
         'handler_options': {
             'target_function': 'DIGEST',
@@ -1078,12 +1131,43 @@ MAPPINGS = [
                     'type': 'remove_guarded_statement',
                     'scope': 'catch_body',
                     'guard_source': '@@TRANCOUNT',
+                    'guard_pattern': r'(?<![\w$@#])\(?\s*@@TRANCOUNT\s*\)?\s*(?:>\s*0|>=\s*1|<>\s*0|!=\s*0)',
                     'statement_keyword': 'ROLLBACK',
+                    'optional': True,
                 },
             ],
         },
     }),
-    ('SYSTEM_VARIABLE', '@@ERROR', 'exception handling', 'EXACT', 'error_handler', 80, {}),
+    ('SYSTEM_VARIABLE', '@@ERROR', 'exception handling', 'EXACT', 'error_handler', 80, {
+        'requires_handler_actions': True,
+        'handler_options': {
+            'actions': [
+                {
+                    'type': 'convert_error_status_guard',
+                    'source_value': '@@ERROR',
+                    'nonzero_patterns': [
+                        r'(?<![\w$@#])\(\s*@@ERROR\s*\)\s*(?:<>|!=|>)\s*0(?![\w$])',
+                        r'(?<![\w$@#])@@ERROR\s*(?:<>|!=|>)\s*0(?![\w$])',
+                        r'(?<![\w$@#])0\s*(?:<>|!=|<)\s*\(\s*@@ERROR\s*\)(?![\w$])',
+                        r'(?<![\w$@#])0\s*(?:<>|!=|<)\s*@@ERROR(?![\w$])',
+                    ],
+                    'zero_patterns': [
+                        r'(?<![\w$@#])\(\s*@@ERROR\s*\)\s*=\s*0(?![\w$])',
+                        r'(?<![\w$@#])@@ERROR\s*=\s*0(?![\w$])',
+                        r'(?<![\w$@#])0\s*=\s*\(\s*@@ERROR\s*\)(?![\w$])',
+                        r'(?<![\w$@#])0\s*=\s*@@ERROR(?![\w$])',
+                    ],
+                    'exception_clause': 'EXCEPTION WHEN OTHERS THEN',
+                    'omit_tx_actions_in_guard': ['BEGIN', 'COMMIT', 'ROLLBACK'],
+                },
+            ],
+        },
+        'semantic_difference': (
+            'SQL Server @@ERROR checks are converted to PostgreSQL BEGIN ... EXCEPTION WHEN OTHERS '
+            'blocks; explicit ROLLBACK/COMMIT statements tied to the guard are omitted because '
+            'PostgreSQL subtransactions roll back automatically on error and forbid transaction control inside EXCEPTION blocks.'
+        ),
+    }),
     ('SYSTEM_VARIABLE', '@@LANGUAGE', 'session locale/configuration', 'EXACT', 'language_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@DATEFIRST', 'week configuration', 'EXACT', 'datefirst_handler', 80, {}),
     ('SYSTEM_VARIABLE', '@@NESTLEVEL', 'call depth strategy', 'EXACT', 'nestlevel_handler', 80, {}),
@@ -1151,12 +1235,65 @@ MAPPINGS = [
     ('DYNAMIC_SQL', 'dynamic literals', "format('%L', value)", 'PATTERN', 'dynamic_literal_handler', 90, {}),
     ('DYNAMIC_SQL', 'dynamic SQL concatenation', 'safe format/parameterization', 'PATTERN', 'dynamic_concat_handler', 100, {}),
     ('DYNAMIC_SQL', 'dynamic ORDER BY', 'validated identifier formatting', 'PATTERN', 'dynamic_order_handler', 90, {}),
-    ('TRANSACTION', 'BEGIN TRANSACTION', 'BEGIN', 'CONTEXT', 'transaction_begin_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'COMMIT TRANSACTION', 'COMMIT', 'CONTEXT', 'transaction_commit_conversion', 40, {'level': 4, 'auto_convert': False}),
-    ('TRANSACTION', 'ROLLBACK TRANSACTION', 'ROLLBACK', 'CONTEXT', 'transaction_rollback_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'SAVE TRANSACTION', 'SAVEPOINT', 'CONTEXT', 'savepoint_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('TRANSACTION', 'ROLLBACK TO SAVEPOINT', 'ROLLBACK TO SAVEPOINT', 'PATTERN', 'rollback_savepoint_handler', 90, {}),
-    ('TRANSACTION', 'nested transaction', 'savepoint-based rewrite', 'CONTEXT', 'nested_transaction_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL does not implement SQL Server nested transactions identically.'}),
+    ('TRANSACTION', 'BEGIN TRANSACTION', 'BEGIN', 'CONTEXT', 'transaction_begin_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'BEGIN',
+            'nested_mode': 'flatten_nested_transaction',
+        },
+    }),
+    ('TRANSACTION', 'COMMIT TRANSACTION', 'COMMIT', 'CONTEXT', 'transaction_commit_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'COMMIT',
+            'nested_mode': 'commit_outermost_only',
+        },
+    }),
+    ('TRANSACTION', 'ROLLBACK TRANSACTION', 'ROLLBACK', 'CONTEXT', 'transaction_rollback_conversion', 80, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'ROLLBACK',
+            'pre_cursor_subtransaction': True,
+            'subtransaction_sqlstate': 'PTX01',
+        },
+    }),
+    ('TRANSACTION', 'SAVE TRANSACTION', 'BEGIN ... EXCEPTION (lexical subtransaction)', 'CONTEXT', 'savepoint_conversion', 75, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'tx_action': 'SAVEPOINT',
+            'supported': True,
+            'strategy': 'subtransaction_exception_block',
+            'sqlstate_prefix': 'PS',
+            'reason_code': 'SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL',
+        },
+    }),
+    ('TRANSACTION', 'ROLLBACK TO SAVEPOINT', 'RAISE SQLSTATE (subtransaction rollback)', 'PATTERN', 'rollback_savepoint_handler', 80, {
+        'handler_options': {
+            'tx_action': 'ROLLBACK_SAVEPOINT',
+            'supported': True,
+            'strategy': 'subtransaction_exception_block',
+            'sqlstate_prefix': 'PS',
+            'reason_code': 'SAVEPOINT_NOT_SUPPORTED_IN_PLPGSQL',
+        },
+    }),
+    ('TRANSACTION', 'nested transaction', 'flattened outermost-commit transaction', 'CONTEXT', 'nested_transaction_conversion', 75, {
+        'level': 3,
+        'auto_convert': True,
+        'requires_review': False,
+        'handler_options': {
+            'supported': True,
+            'strategy': 'flatten_nested_transaction',
+        },
+        'semantic_difference': 'Inner BEGIN/COMMIT are flattened into PostgreSQL outer transaction scope without premature commit.',
+    }),
     ('TRANSACTION', 'distributed transaction', 'distributed transaction review', 'PATTERN', 'distributed_transaction_handler', 70, {}),
     ('TRANSACTION', 'implicit transaction mode', 'transaction mode review', 'PATTERN', 'implicit_transaction_handler', 80, {}),
     ('ERROR_HANDLING', 'TRY...CATCH', 'BEGIN...EXCEPTION', 'PATTERN', 'try_catch_handler', 100, {
@@ -1175,7 +1312,22 @@ MAPPINGS = [
         'auto_convert': True,
         'requires_review': False,
     }),
-    ('ERROR_HANDLING', 'RAISERROR', 'RAISE', 'CONTEXT', 'raiserror_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Severity, state, formatting, and NOWAIT behavior are not one-to-one.'}),
+    ('ERROR_HANDLING', 'RAISERROR', 'RAISE', 'CONTEXT', 'raiserror_handler', 90, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': 'Severity, state, formatting, and NOWAIT behavior are not one-to-one.',
+        'handler_options': {
+            'exception_target': 'RAISE EXCEPTION',
+            'notice_target': 'RAISE NOTICE',
+            'exception_min_severity': 11,
+            'exception_max_severity': 18,
+            'notice_max_severity': 10,
+            'message_placeholder': '%',
+            'printf_specifier_pattern': r'%(?:[-+# 0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:h|l|ll|I|I32|I64)?[diouxXscpgGeEfFaAn])',
+            'unsupported_with_options': ['NOWAIT', 'SETERROR'],
+        },
+    }),
     ('ERROR_HANDLING', 'ERROR_MESSAGE()', 'SQLERRM', 'CONTEXT', 'error_message_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_NUMBER()', 'SQLSTATE / exception diagnostics', 'CONTEXT', 'error_number_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_LINE()', 'diagnostics / source tracking', 'CONTEXT', 'error_line_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1240,6 +1392,7 @@ MAPPINGS = [
             'cleanup_comment_template': '-- PostgreSQL temp table {table_name} has no ON COMMIT DROP clause; added procedure-end cleanup for the SQL Server local temp table.',
         },
         'on_commit': 'DROP',
+        'drop_before_create': True,
         'message_lines': [
             'Converted SQL Server local temp table #{name} to a PostgreSQL temp table.',
             'It is dropped at transaction commit.',
@@ -1247,6 +1400,7 @@ MAPPINGS = [
     }),
     ('TEMP_TABLE', '##global_temp', 'CREATE TEMP TABLE', 'PATTERN', 'global_temp_handler', 80, {
         'on_commit': 'DROP',
+        'drop_before_create': True,
         'message_lines': [
             'PostgreSQL does not support SQL Server global temp tables.',
             'Converted ##{name} to session-local temp table {name}.',
@@ -1255,7 +1409,7 @@ MAPPINGS = [
     }),
     ('TEMP_TABLE', '@table_variable', 'CREATE TEMP TABLE', 'PATTERN', 'table_variable_handler', 90, {
         'on_commit': 'DROP',
-        'drop_before_create': False,
+        'drop_before_create': True,
     }),
     ('TEMP_TABLE', 'temp table index', 'temporary index', 'PATTERN', 'temp_index_handler', 90, {}),
     ('TEMP_TABLE', 'temp table scope', 'session/transaction lifecycle', 'PATTERN', 'temp_scope_handler', 90, {}),
@@ -1268,6 +1422,7 @@ MAPPINGS = [
     ('CTE', 'recursive cycle detection', 'cycle detection strategy', 'PATTERN', 'recursive_cycle_handler', 90, {}),
     ('WINDOW', 'OVER(PARTITION BY)', 'OVER(PARTITION BY)', 'PATTERN', 'partition_handler', 100, {}),
     ('WINDOW', 'ROWS BETWEEN', 'ROWS BETWEEN', 'PATTERN', 'window_frame_handler', 100, {}),
+    ('WINDOW', 'ROW_NUMBER()', 'ROW_NUMBER()', 'EXACT', None, 100, {}),
     ('WINDOW', 'RANK()', 'RANK()', 'EXACT', None, 100, {}),
     ('WINDOW', 'DENSE_RANK()', 'DENSE_RANK()', 'EXACT', None, 100, {}),
     ('WINDOW', 'NTILE()', 'NTILE()', 'PATTERN', None, 100, {}),
@@ -1295,12 +1450,36 @@ MAPPINGS = [
         },
     }),
     ('SEQUENCE', 'IDENT_CURRENT()', 'sequence lookup strategy', 'PATTERN', 'ident_current_handler', 90, {
+        'requires_review': True,
+        'semantic_difference': (
+            'SQL Server IDENT_CURRENT(table) is table-wide and cross-session; PostgreSQL '
+            'resolves the table identity/serial sequence via pg_catalog.pg_sequences.last_value '
+            '(NULL when uninitialized), which is cross-session but differs for unowned '
+            'custom DEFAULT sequences or cached sequence gaps.'
+        ),
         'handler_options': {
             'identity_assignment': True,
-            'identity_lookup': 'sequence_last_value',
+            'identity_lookup': 'dynamic_catalog_sequence',
             'identity_mapping_category': 'IDENTITY_COLUMN',
             'sequence_metadata_field': 'sequence_name',
+            'null_target_type': 'BIGINT',
+            'catalog_schema': 'pg_catalog',
+            'sequences_catalog': 'pg_sequences',
+            'class_catalog': 'pg_class',
+            'namespace_catalog': 'pg_namespace',
+            'depend_catalog': 'pg_depend',
+            'table_relkinds': ['r', 'p'],
+            'sequence_relkind': 'S',
+            'identity_deptypes': ['i', 'a'],
+            'primary_identity_deptype': 'i',
+            'excluded_schemas': ['pg_catalog', 'information_schema'],
+            'temp_schema_pattern': 'pg_temp%',
+            'regclass_type': 'REGCLASS',
             'target_template': 'SELECT last_value INTO {variable} FROM {sequence_name}',
+            'comment_template': (
+                '-- IDENT_CURRENT resolves the table identity/serial sequence '
+                'dynamically across sessions via {catalog_schema}.{sequences_catalog}.'
+            ),
         },
     }),
     ('SEQUENCE', 'sp_sequence_get_range', 'sequence range strategy', 'PATTERN', 'sequence_range_handler', 80, {}),
@@ -1331,10 +1510,69 @@ MAPPINGS = [
     ('PERCENTILE', 'STDEVP()', 'population standard deviation', 'PATTERN', 'stdevp_handler', 90, {}),
     ('PERCENTILE', 'VAR()', 'VAR_SAMP()', 'PATTERN', 'variance_handler', 90, {}),
     ('PERCENTILE', 'VARP()', 'VAR_POP()', 'PATTERN', 'variance_population_handler', 90, {}),
-    ('XML', 'XML.value()', 'XPath extraction', 'PATTERN', 'xml_value_handler', 100, {}),
-    ('XML', 'XML.nodes()', 'XML set expansion', 'PATTERN', 'xml_nodes_handler', 100, {}),
+    ('XML', 'XML.value()', 'XPath extraction', 'PATTERN', 'xml_value_handler', 100, {
+        'handler_options': {
+            'target_construct': 'XMLTABLE',
+            'scalar_row_xpath': '.',
+            'scalar_alias_prefix': '_xml_val',
+            'scalar_column_name': 'xml_value',
+            'xml_type': 'XML',
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
+    ('XML', 'XML.nodes()', 'XML set expansion', 'PATTERN', 'xml_nodes_handler', 100, {
+        'handler_options': {
+            'target_construct': 'XMLTABLE',
+            'column_prefix': 'xml_col_',
+            'default_column_name': 'xml_node',
+            'default_column_type': 'TEXT',
+            'default_column_path': '.',
+            'default_table_alias': '_xml_nodes',
+            'xml_type': 'XML',
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
     ('XML', 'XML.query()', 'XPath query', 'PATTERN', 'xml_query_handler', 100, {}),
     ('XML', 'XML.exist()', 'XPath existence', 'PATTERN', 'xml_exist_handler', 100, {}),
+    ('XML', 'OPENXML', 'XMLTABLE', 'PATTERN', 'openxml_handler', 100, {
+        'handler_options': {
+            'target_construct': 'XMLTABLE',
+            'prepare_procedure': 'sp_xml_preparedocument',
+            'remove_procedure': 'sp_xml_removedocument',
+            'default_alias': '_openxml',
+            'default_flags': 1,
+            'xml_type': 'XML',
+            'flag_path_templates': {
+                '1': '@{column}',
+                '2': '{column}',
+                '3': '@{column}|{column}',
+                '8': '@{column}',
+            },
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
+    ('XML', 'sp_xml_preparedocument', 'XML document prepare (handled inline by XMLTABLE)', 'EXACT', 'xml_prepare_document_handler', 100, {
+        'handler_options': {
+            'skip_generation': True,
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
+    ('XML', 'sp_xml_removedocument', 'XML document cleanup (handled inline by XMLTABLE)', 'EXACT', 'xml_remove_document_handler', 100, {
+        'handler_options': {
+            'skip_generation': True,
+        },
+        'level': 2,
+        'auto_convert': True,
+        'requires_review': False,
+    }),
     ('XML', 'XML.modify()', 'XML modification strategy', 'PATTERN', 'xml_modify_handler', 90, {}),
     ('XML', 'FOR XML PATH', 'XML aggregation', 'PATTERN', 'for_xml_handler', 90, {}),
     ('XML', 'FOR XML AUTO', 'XML aggregation', 'PATTERN', 'for_xml_auto_handler', 90, {}),
@@ -1516,7 +1754,22 @@ MAPPINGS = [
     ('PROCEDURE_RESULT', 'multiple result sets', 'multiple REFCURSOR outputs or staged result contract', 'CONTEXT', 'multiple_resultset_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Define result ordering, cursor names, caller transaction, and fetch behavior.'}),
     ('PROCEDURE', 'RETURN integer status', 'OUT parameter / procedure status contract', 'CONTEXT', 'procedure_return_status_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('PROCEDURE', 'EXEC procedure with named arguments', 'CALL procedure with named arguments', 'CONTEXT', 'procedure_call_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
-    ('PROCEDURE', 'INSERT EXEC', 'CALL plus staging/refcursor processing', 'CONTEXT', 'insert_exec_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('PROCEDURE', 'INSERT EXEC', 'CALL plus staging/refcursor processing', 'CONTEXT', 'insert_exec_conversion', 10, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': (
+            'PostgreSQL does not support INSERT INTO ... CALL; migrated procedures returning a result set '
+            'expose an INOUT refcursor parameter, so INSERT ... EXEC is converted to CALL + FETCH loop + INSERT + CLOSE.'
+        ),
+        'handler_options': {
+            'cursor_variable_name': 'v_exec_cursor',
+            'row_variable_name': 'v_exec_row',
+            'cursor_parameter_name': 'p_migration_result_2',
+            'fetch_direction': 'NEXT',
+            'requires_explicit_columns': True,
+        },
+    }),
     ('PROCEDURE', 'EXECUTE AS', 'SECURITY DEFINER or role-based design', 'CONTEXT', 'execute_as_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('CONTROL_FLOW', 'IF ... ELSE', 'IF ... THEN ... ELSE ... END IF', 'CONTEXT', 'if_else_conversion', 40, {'level': 4, 'auto_convert': False}),
     ('CONTROL_FLOW', 'DECLARE @variable', 'DECLARE variable', 'CONTEXT', 'variable_declaration_conversion', 40, {'level': 4, 'auto_convert': False}),
@@ -1574,7 +1827,30 @@ MAPPINGS = [
     ('WINDOW', 'FIRST_VALUE', 'first_value', 'CONTEXT', 'window_function_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('WINDOW', 'LAST_VALUE', 'last_value', 'CONTEXT', 'window_function_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Window frame defaults may differ; preserve explicit frame semantics.'}),
     ('TRANSACTION', 'SET XACT_ABORT ON', 'exception/transaction policy', 'CONTEXT', 'xact_abort_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'skip_generation': True}),
-    ('TRANSACTION', 'SET TRANSACTION ISOLATION LEVEL', 'SET TRANSACTION ISOLATION LEVEL', 'CONTEXT', 'isolation_level_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('TRANSACTION', 'SET TRANSACTION ISOLATION LEVEL', 'SET TRANSACTION ISOLATION LEVEL', 'CONTEXT', 'isolation_level_conversion', 20, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': (
+            'PostgreSQL requires SET TRANSACTION ISOLATION LEVEL before any query/snapshot in a transaction '
+            'and applies isolation level per-transaction rather than persisting across subsequent session transactions.'
+        ),
+        'handler_options': {
+            'directive_prefix': 'SET TRANSACTION ISOLATION LEVEL',
+            'target_template': 'SET TRANSACTION ISOLATION LEVEL {value}',
+            'value_mappings': {
+                'READ UNCOMMITTED': 'READ COMMITTED',
+                'READ COMMITTED': 'READ COMMITTED',
+                'REPEATABLE READ': 'REPEATABLE READ',
+                'SNAPSHOT': 'REPEATABLE READ',
+                'SERIALIZABLE': 'SERIALIZABLE',
+            },
+            'requires_clean_transaction': True,
+            'pre_statements_when_allowed': [
+                'COMMIT',
+            ],
+        },
+    }),
     ('ERROR_HANDLING', 'TRY ... CATCH', 'BEGIN ... EXCEPTION', 'CONTEXT', 'try_catch_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('PRIVILEGE', 'GRANT SELECT/INSERT/UPDATE/DELETE', 'GRANT privileges', 'CONTEXT', 'grant_conversion', 40, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('PRIVILEGE', 'DENY', 'REVOKE or role design', 'CONTEXT', 'deny_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL has no SQL Server DENY equivalent with the same precedence model.'}),
@@ -1644,7 +1920,6 @@ MAPPINGS = [
         {'mssql_codes': [2714], 'sqlstate': '42P07', 'condition': 'duplicate_table'},
         {'mssql_codes': [229], 'sqlstate': '42501', 'condition': 'insufficient_privilege'},
         {'mssql_codes': [102], 'sqlstate': '42601', 'condition': 'syntax_error'},
-        {'mssql_codes': [50000], 'sqlstate': 'P0001', 'condition': 'raise_exception'},
     ]}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
     ('FUNCTION_CONVERSION', 'ERROR_MESSAGE()', 'SQLERRM', 'PATTERN', 'error_message_handler', 100, {'handler_options': {}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
     ('FUNCTION_CONVERSION', 'ERROR_STATE()', 'NULL::INTEGER', 'PATTERN', 'unavailable_error_value_handler', 100, {'handler_options': {'target_type': 'INTEGER'}, 'level': 1, 'auto_convert': True, 'requires_review': False}),
@@ -1654,8 +1929,30 @@ MAPPINGS = [
     ('PERFORMANCE', 'FORCE ORDER', 'join_collapse_limit = 1', 'PATTERN', 'performance_hint_handler', 70, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL planner respects FROM order when join_collapse_limit = 1.'}),
     ('PERFORMANCE', 'LOOP / MERGE / HASH JOIN hints', 'enable_nestloop / enable_mergejoin / enable_hashjoin', 'PATTERN', 'join_hint_handler', 70, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Session or query-level planner method flags.'}),
     ('PERFORMANCE', 'OPTIMIZE FOR UNKNOWN', 'generic query plan', 'PATTERN', 'optimize_hint_handler', 70, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Prevents parameter sniffing; in PostgreSQL, use PREPARE or plan_cache_mode = force_generic_plan.'}),
-    ('TABLE_VALUED', 'Table-Valued Parameter (TVP)', 'composite type array / temporary table / JSONB', 'CONTEXT', 'tvp_handler', 90, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Pass TVPs as array of composite type (my_type[]), JSONB, or stage in a temp table.'}),
+    ('TABLE_VALUED', 'Table-Valued Parameter (TVP)', 'composite type array / temporary table / JSONB', 'CONTEXT', 'tvp_handler', 90, {
+        'level': 4,
+        'auto_convert': True,
+        'requires_review': False,
+        'semantic_difference': (
+            'SQL Server READONLY table-valued parameters map to PostgreSQL composite type arrays '
+            '(schema.type[]) expanded via UNNEST(param) WITH explicit column aliases from the source table type.'
+        ),
+        'handler_options': {
+            'parameter_type_template': '{target_type}[]',
+            'from_source_template': 'UNNEST({target_variable})',
+            'alias_prefix': '_tvp_',
+            'lowercase_type_name': True,
+            'emit_composite_type_ddl': True,
+            'type_dollar_tag': '$sp_tvp$',
+        },
+    }),
     ('TABLE_VALUED', 'CREATE TYPE ... AS TABLE', 'CREATE TYPE ... AS (composite type)', 'CONTEXT', 'table_type_handler', 90, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Table types become PostgreSQL composite types or schemas for staging tables.'}),
+    ('TABLE_VALUED', 'dbo.TagInputType', 'dbo.taginputtype', 'EXACT', None, 100, {
+        'columns': [
+            {'name': 'TagID', 'data_type': 'INT'},
+            {'name': 'TagName', 'data_type': 'VARCHAR(50)'},
+        ],
+    }),
     ('SYNTAX', 'OUTPUT INTO @table', 'RETURNING ... INTO / staging CTE', 'PATTERN', 'output_into_handler', 90, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL uses RETURNING col INTO var or WITH inserted AS (...) INSERT INTO target.'}),
 ]
 
