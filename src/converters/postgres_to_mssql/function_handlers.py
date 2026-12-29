@@ -333,6 +333,11 @@ def _has_unquoted_format_token(pattern: str, tokens: list[str]) -> bool:
     return False
 
 
+def _quote_dotnet_numeric_literal(value: str) -> str:
+    """Quote a literal for a .NET custom numeric format string."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
 def _category_for_data_type(data_type: str, categories: Any) -> str | None:
     if not isinstance(categories, dict) or not categories:
         return None
@@ -558,10 +563,24 @@ def _to_char(call: _FunctionCall):
     numeric_rules = call.options.get("numeric_format_token_mappings", [])
     if not isinstance(numeric_rules, list):
         raise FunctionHandlerError("TO_CHAR numeric format mappings must be a list.")
-    numeric_rules = [
-        rule for rule in numeric_rules
-        if isinstance(rule, dict)
-    ]
+    if any(not isinstance(rule, dict) for rule in numeric_rules):
+        raise FunctionHandlerError(
+            "TO_CHAR numeric format mappings must be objects.",
+            code="FORMAT_SEMANTICS_UNRESOLVED",
+        )
+    for rule in numeric_rules:
+        if (
+            not isinstance(rule.get("source_token"), str)
+            or not rule["source_token"]
+            or not isinstance(rule.get("target_token"), str)
+            or not isinstance(rule.get("transform_type"), str)
+            or not isinstance(rule.get("priority"), int)
+            or not isinstance(rule.get("is_active"), bool)
+        ):
+            raise FunctionHandlerError(
+                "TO_CHAR numeric format mapping is invalid.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
     detector_tokens = call.options.get("numeric_format_detect_tokens", [])
     if not isinstance(detector_tokens, list) or not all(isinstance(item, str) for item in detector_tokens):
         raise FunctionHandlerError("TO_CHAR numeric format detection metadata is invalid.")
@@ -623,16 +642,39 @@ def _to_char(call: _FunctionCall):
                 code="FORMAT_SEMANTICS_UNRESOLVED",
             )
         dotnet_parts = []
+        overflow_parts = []
         index = 0
         currency_format = None
         scientific_format = None
         numeric_sections = None
+        fill_mode = False
+        blank_zero = False
+        integer_slots = 0
+        output_width = 0
+        in_fraction = False
+        fraction_parts = []
+        scale_pending = False
+        scale_digits = 0
+        scale_invalid = False
+        ordinal_rule = None
+        locale_sensitive = False
+        sign_rule = None
+        sign_marker = "__PG_NUMERIC_SIGN__"
+        sign_brackets = False
+        roman_rule = None
+        scientific_compatible = True
         ordered_rules = sorted(
             numeric_rules,
             key=lambda item: (-len(str(item.get("source_token", ""))), -int(item.get("priority", 0))),
         )
         while index < len(fmt_str):
+            if scientific_format is not None:
+                raise FunctionHandlerError(
+                    "TO_CHAR EEEE must be the final format token.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
             if fmt_str[index] == '"':
+                scientific_compatible = False
                 literal = []
                 index += 1
                 while index < len(fmt_str):
@@ -647,7 +689,12 @@ def _to_char(call: _FunctionCall):
                     index += 1
                 else:
                     raise FunctionHandlerError("TO_CHAR format contains an unterminated quoted literal.")
-                dotnet_parts.append("'" + "".join(literal).replace("'", "\\'") + "'")
+                literal_text = "".join(literal)
+                dotnet_parts.append(
+                    _quote_dotnet_numeric_literal(literal_text)
+                )
+                overflow_parts.append(literal_text)
+                output_width += len(literal_text)
                 continue
             matched = False
             for rule in ordered_rules:
@@ -665,17 +712,161 @@ def _to_char(call: _FunctionCall):
                             str(rule.get("unsupported_reason") or f"TO_CHAR numeric token {source_token!r} is unsupported."),
                             code="FORMAT_SEMANTICS_UNRESOLVED",
                         )
-                    if rule.get("transform_type") == "CURRENCY":
+                    transform_type = str(rule.get("transform_type", "FORMAT")).upper()
+                    semantic = str(rule.get("numeric_role", "")).casefold()
+                    target_token = rule.get("target_token")
+                    if scale_pending and not (
+                        semantic in {"optional_digit", "required_digit", "ordinal_suffix", "ordinal"}
+                        or target_token in {"#", "0"}
+                    ):
+                        scale_invalid = True
+                    if (
+                        semantic in {"fill_mode", "fill"}
+                        or transform_type == "FILL_MODE"
+                        or (transform_type == "FORMAT" and target_token == "")
+                    ):
+                        # FM may follow a quoted prefix (for example a currency
+                        # symbol) while still preceding the numeric field.
+                        # It cannot be repeated or introduced after numeric
+                        # placeholders/separators have started.
+                        if fill_mode or integer_slots or in_fraction or scale_pending:
+                            raise FunctionHandlerError(
+                                "TO_CHAR numeric fill mode must appear once at the start of the model.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
+                        fill_mode = True
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if semantic == "roman" or transform_type == "ROMAN":
+                        scientific_compatible = False
+                        if roman_rule is not None:
+                            raise FunctionHandlerError(
+                                "TO_CHAR numeric mask contains more than one Roman numeral token.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
+                        roman_rule = rule
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if semantic in {"blank_zero", "blank_if_zero"} or transform_type == "BLANK_ZERO":
+                        scientific_compatible = False
+                        blank_zero = True
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if semantic in {"scale", "decimal_shift"} or transform_type == "SCALE":
+                        scientific_compatible = False
+                        if scale_pending:
+                            raise FunctionHandlerError(
+                                "TO_CHAR numeric mask contains more than one scale token.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
+                        scale_pending = True
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if semantic in {"ordinal_suffix", "ordinal"} or transform_type == "ORDINAL":
+                        scientific_compatible = False
+                        if ordinal_rule is not None:
+                            raise FunctionHandlerError(
+                                "TO_CHAR numeric mask contains more than one ordinal suffix.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
+                        ordinal_rule = rule
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if (
+                        (semantic.startswith("sign") and semantic != "sign_brackets")
+                        or transform_type in {"SIGN", "SIGN_BRACKETS"}
+                    ):
+                        scientific_compatible = False
+                        if sign_rule is not None:
+                            raise FunctionHandlerError(
+                                "TO_CHAR numeric mask contains more than one sign token.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
+                        sign_rule = rule
+                        sign_brackets = transform_type == "SIGN_BRACKETS"
+                        dotnet_parts.append(_quote_dotnet_numeric_literal(sign_marker))
+                        output_width += 1
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if semantic == "locale_currency" or transform_type == "LOCALE_CURRENCY":
+                        scientific_compatible = False
+                        culture = call.options.get("numeric_culture") or call.options.get("culture_context")
+                        context_symbol = None
+                        if isinstance(culture, dict):
+                            context_symbol = culture.get("currency_symbol")
+                            culture = culture.get("culture")
+                        symbol = rule.get("literal") or context_symbol
+                        symbols = call.options.get("currency_symbols", {})
+                        if symbol is None and isinstance(symbols, dict) and isinstance(culture, str):
+                            symbol = next(
+                                (value for key, value in symbols.items() if str(key).casefold() == culture.casefold()),
+                                None,
+                            )
+                        if not isinstance(culture, str) or not culture.strip() or not isinstance(symbol, str):
+                            raise FunctionHandlerError(
+                                "TO_CHAR L token needs a configured source culture and currency symbol.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
+                        dotnet_parts.append(_quote_dotnet_numeric_literal(symbol))
+                        overflow_parts.append(symbol)
+                        output_width += len(symbol)
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if semantic == "iso_currency" or transform_type == "ISO_CURRENCY":
+                        scientific_compatible = False
+                        culture = call.options.get("numeric_culture") or call.options.get("culture_context")
+                        context_code = None
+                        if isinstance(culture, dict):
+                            context_code = culture.get("currency_code")
+                            culture = culture.get("culture")
+                        code = rule.get("literal") or context_code
+                        codes = call.options.get("currency_codes", {})
+                        if code is None and isinstance(codes, dict) and isinstance(culture, str):
+                            code = next(
+                                (value for key, value in codes.items() if str(key).casefold() == culture.casefold()),
+                                None,
+                            )
+                        if not isinstance(code, str) or not code:
+                            raise FunctionHandlerError(
+                                "TO_CHAR C token needs a configured ISO currency code.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
+                        dotnet_parts.append(_quote_dotnet_numeric_literal(code))
+                        overflow_parts.append(code)
+                        output_width += len(code)
+                        index += len(source_token)
+                        matched = True
+                        break
+                    if transform_type == "CURRENCY":
+                        scientific_compatible = False
+                        if currency_format is not None:
+                            raise FunctionHandlerError(
+                                "TO_CHAR numeric mask contains more than one currency token.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
                         currency_format = rule.get("target_token")
                         index += len(source_token)
                         matched = True
                         break
-                    if rule.get("transform_type") == "SCIENTIFIC":
+                    if transform_type == "SCIENTIFIC":
+                        if scientific_format is not None:
+                            raise FunctionHandlerError(
+                                "TO_CHAR numeric mask contains more than one exponent token.",
+                                code="FORMAT_SEMANTICS_UNRESOLVED",
+                            )
                         scientific_format = rule.get("target_token")
                         index += len(source_token)
                         matched = True
                         break
-                    if rule.get("transform_type") == "SECTIONS":
+                    if transform_type == "SECTIONS":
+                        scientific_compatible = False
                         numeric_sections = rule.get("sections")
                         index += len(source_token)
                         matched = True
@@ -684,6 +875,42 @@ def _to_char(call: _FunctionCall):
                     if not isinstance(target_token, str):
                         raise FunctionHandlerError("TO_CHAR numeric format mapping is invalid.")
                     dotnet_parts.append(target_token)
+                    if semantic in {"optional_digit", "required_digit"}:
+                        output_width += 1
+                        overflow_parts.append("#")
+                        if not in_fraction:
+                            integer_slots += 1
+                        if scale_pending:
+                            scale_digits += 1
+                        if in_fraction:
+                            fraction_parts.append(target_token)
+                    elif target_token in {"#", "0"}:
+                        # Compatibility with existing database configurations
+                        # that predate numeric_role metadata.
+                        output_width += 1
+                        overflow_parts.append("#")
+                        if not in_fraction:
+                            integer_slots += 1
+                        if scale_pending:
+                            scale_digits += 1
+                        if in_fraction:
+                            fraction_parts.append(target_token)
+                    elif semantic in {"decimal_separator", "group_separator"}:
+                        locale_sensitive = True
+                        if semantic != "decimal_separator":
+                            scientific_compatible = False
+                        output_width += 1
+                        overflow_parts.append(target_token)
+                        if semantic == "decimal_separator" or target_token == ".":
+                            in_fraction = True
+                    elif target_token == ".":
+                        output_width += 1
+                        overflow_parts.append(target_token)
+                        in_fraction = True
+                    else:
+                        scientific_compatible = False
+                        output_width += len(source_token)
+                        overflow_parts.append(target_token)
                     index += len(source_token)
                     matched = True
                     break
@@ -694,21 +921,220 @@ def _to_char(call: _FunctionCall):
                     f"TO_CHAR numeric token at {fmt_str[index:]!r} has no active database mapping.",
                     code="FORMAT_SEMANTICS_UNRESOLVED",
                 )
-            dotnet_parts.append(fmt_str[index])
+            char = fmt_str[index]
+            if scale_pending:
+                scale_invalid = True
+            if char != ".":
+                scientific_compatible = False
+            if char == ".":
+                # PostgreSQL's literal radix mark is a literal, unlike D,
+                # which follows lc_numeric. Quote it so FORMAT culture cannot
+                # silently change the output character.
+                dotnet_parts.append("'.'")
+                in_fraction = True
+            elif char == ",":
+                dotnet_parts.append("','")
+            else:
+                dotnet_parts.append(char)
+            overflow_parts.append(char)
+            output_width += 1
             index += 1
         dotnet_fmt = "".join(dotnet_parts)
+        if not fill_mode and sign_rule is None and numeric_sections is None:
+            # PostgreSQL reserves one output column for an implicit sign.
+            output_width += 1
+        if scale_pending and not scale_digits:
+            raise FunctionHandlerError(
+                "TO_CHAR V token must be followed by at least one digit placeholder.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
+        if scale_invalid:
+            raise FunctionHandlerError(
+                "TO_CHAR V cannot be combined with separators or non-digit patterns.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
+        if roman_rule is not None:
+            roman_token = str(roman_rule.get("source_token", ""))
+            fill_tokens = [
+                str(rule.get("source_token"))
+                for rule in numeric_rules
+                if isinstance(rule, dict)
+                and (
+                    str(rule.get("numeric_role", "")).casefold() == "fill_mode"
+                    or str(rule.get("transform_type", "")).upper() == "FILL_MODE"
+                    or (
+                        str(rule.get("transform_type", "")).upper() == "FORMAT"
+                        and rule.get("target_token") == ""
+                    )
+                )
+            ]
+            fill_prefix = "(?:" + "|".join(re.escape(item) for item in fill_tokens) + ")?" if fill_tokens else ""
+            if not roman_token or not re.fullmatch(fill_prefix + re.escape(roman_token), fmt_str):
+                raise FunctionHandlerError(
+                    "TO_CHAR RN/rn cannot be combined with other numeric format patterns.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            place_maps = call.options.get("roman_digit_mappings")
+            if not isinstance(place_maps, list) or not place_maps:
+                raise FunctionHandlerError(
+                    "TO_CHAR RN/rn requires roman_digit_mappings metadata.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            value = args[0].copy()
+            rounded = exp.Anonymous(
+                this="ROUND",
+                expressions=[value.copy(), exp.Literal.number(0)],
+            )
+            parts = []
+            width = 0
+            for place in place_maps:
+                if (
+                    not isinstance(place, dict)
+                    or not isinstance(place.get("divisor"), int)
+                    or not isinstance(place.get("digits"), list)
+                    or len(place["digits"]) != 10
+                    or not all(isinstance(item, str) for item in place["digits"])
+                ):
+                    raise FunctionHandlerError(
+                        "TO_CHAR roman_digit_mappings metadata is invalid.",
+                        code="FORMAT_SEMANTICS_UNRESOLVED",
+                    )
+                digits = place["digits"]
+                if str(roman_rule.get("case", "upper")).casefold() == "lower":
+                    digits = [item.lower() for item in digits]
+                width += max(len(item) for item in digits)
+                digit_value = exp.Mod(
+                    this=exp.Anonymous(
+                        this="FLOOR",
+                        expressions=[
+                            exp.Div(
+                                this=rounded.copy(),
+                                expression=exp.Literal.number(place["divisor"]),
+                            )
+                        ],
+                    ),
+                    expression=exp.Literal.number(10),
+                )
+                parts.append(
+                    exp.Case(
+                        ifs=[
+                            exp.If(
+                                this=exp.EQ(
+                                    this=digit_value.copy(),
+                                    expression=exp.Literal.number(digit),
+                                ),
+                                true=exp.Literal.string(text),
+                            )
+                            for digit, text in enumerate(digits)
+                        ],
+                        default=exp.Literal.string(""),
+                    )
+                )
+            maximum = call.options.get("roman_max")
+            invalid = call.options.get("roman_invalid_result")
+            if not isinstance(maximum, int) or not isinstance(invalid, str):
+                raise FunctionHandlerError(
+                    "TO_CHAR Roman numeral range metadata is invalid.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            roman = exp.Case(
+                ifs=[
+                    exp.If(this=exp.Is(this=value.copy(), expression=exp.Null()), true=exp.Null()),
+                    exp.If(
+                        this=exp.Or(
+                            this=exp.LT(this=rounded.copy(), expression=exp.Literal.number(1)),
+                            expression=exp.GT(
+                                this=rounded.copy(), expression=exp.Literal.number(maximum)
+                            ),
+                        ),
+                        true=exp.Literal.string(invalid),
+                    ),
+                ],
+                default=exp.Anonymous(this="CONCAT", expressions=parts),
+            )
+            if not fill_mode:
+                roman = exp.Anonymous(
+                    this="RIGHT",
+                    expressions=[
+                        exp.Add(
+                            this=exp.Anonymous(
+                                this="REPLICATE",
+                                expressions=[
+                                    exp.Literal.string(" "),
+                                    exp.Literal.number(width),
+                                ],
+                            ),
+                            expression=roman,
+                        ),
+                        exp.Literal.number(width),
+                    ],
+                )
+            return roman
+        numeric_value = args[0].copy()
+        if scale_digits:
+            numeric_value = exp.Mul(
+                this=numeric_value,
+                expression=exp.Literal.number(str(10 ** scale_digits)),
+            )
         if currency_format is not None:
             precision = len(dotnet_fmt.rsplit(".", 1)[1]) if "." in dotnet_fmt else 0
-            return exp.Anonymous(
+            culture = call.options.get("numeric_culture") or call.options.get("culture_context")
+            if isinstance(culture, dict):
+                culture = culture.get("culture")
+            if call.options.get("require_numeric_culture") and not (
+                isinstance(culture, str) and culture.strip()
+            ):
+                raise FunctionHandlerError(
+                    "TO_CHAR locale currency token requires configured numeric_culture context.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            currency_args = [
+                args[0].copy(),
+                exp.Literal.string(f"{currency_format}{precision}"),
+            ]
+            if isinstance(culture, str) and culture.strip():
+                currency_args.append(exp.Literal.string(culture.strip()))
+            result = exp.Anonymous(
                 this="FORMAT",
-                expressions=[args[0].copy(), exp.Literal.string(f"{currency_format}{precision}")],
+                expressions=currency_args,
             )
+            return result
         if scientific_format is not None:
-            precision = len(dotnet_fmt.rsplit(".", 1)[1]) if "." in dotnet_fmt else 0
-            return exp.Anonymous(
-                this="FORMAT",
-                expressions=[args[0].copy(), exp.Literal.string(f"{scientific_format}{precision}")],
+            if not scientific_compatible:
+                raise FunctionHandlerError(
+                    "TO_CHAR EEEE can only be combined with digit and decimal-point patterns.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            fraction = "".join(fraction_parts)
+            scientific_template = call.options.get("scientific_format_template")
+            if not isinstance(scientific_template, str) or not all(
+                marker in scientific_template for marker in ("{fraction}", "{exponent}")
+            ):
+                raise FunctionHandlerError(
+                    "TO_CHAR EEEE requires scientific_format_template metadata.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            exponent_pattern = str(scientific_format)
+            scientific_pattern = scientific_template.format(
+                fraction=("." + fraction if fraction else ""),
+                exponent=exponent_pattern,
             )
+            culture = call.options.get("numeric_culture") or call.options.get("culture_context")
+            if isinstance(culture, dict):
+                culture = culture.get("culture")
+            scientific_args = [args[0].copy(), exp.Literal.string(scientific_pattern)]
+            if isinstance(culture, str) and culture.strip():
+                scientific_args.append(exp.Literal.string(culture.strip()))
+            result = exp.Anonymous(
+                this="FORMAT",
+                expressions=scientific_args,
+            )
+            if call.options.get("require_exact_scientific_exponent"):
+                raise FunctionHandlerError(
+                    "TO_CHAR EEEE exponent width is not proven equivalent to the configured FORMAT target.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            return result
         if numeric_sections is not None:
             if not isinstance(numeric_sections, dict) or not all(
                 isinstance(numeric_sections.get(key), str)
@@ -719,10 +1145,215 @@ def _to_char(call: _FunctionCall):
                 numeric_sections[key].format(pattern=dotnet_fmt)
                 for key in ("positive", "negative", "zero")
             )
-        return exp.Anonymous(
+        culture = call.options.get("numeric_culture") or call.options.get("culture_context")
+        if isinstance(culture, dict):
+            culture = culture.get("culture")
+        if (
+            locale_sensitive
+            and call.options.get("require_numeric_culture")
+            and not (isinstance(culture, str) and culture.strip())
+        ):
+            raise FunctionHandlerError(
+                "TO_CHAR D/G tokens require configured numeric_culture context.",
+                code="FORMAT_SEMANTICS_UNRESOLVED",
+            )
+        format_args = [numeric_value.copy(), exp.Literal.string(dotnet_fmt)]
+        if isinstance(culture, str) and culture.strip():
+            format_args.append(exp.Literal.string(culture.strip()))
+        if sign_rule is not None:
+            format_args[0] = exp.Anonymous(this="ABS", expressions=[numeric_value.copy()])
+        formatted = exp.Anonymous(
             this="FORMAT",
-            expressions=[args[0].copy(), exp.Literal.string(dotnet_fmt)],
+            expressions=format_args,
         )
+        if integer_slots and integer_slots < 38:
+            overflow_limit = exp.Literal.number(str(10 ** integer_slots))
+            overflow_test = exp.GTE(
+                this=exp.Anonymous(
+                    this="ROUND",
+                    expressions=[
+                        exp.Anonymous(this="ABS", expressions=[numeric_value.copy()]),
+                        exp.Literal.number(len(fraction_parts)),
+                    ],
+                ),
+                expression=overflow_limit,
+            )
+            formatted = exp.Case(
+                ifs=[
+                    exp.If(
+                        this=overflow_test,
+                        true=exp.Literal.string("".join(overflow_parts)),
+                    )
+                ],
+                default=formatted,
+            )
+        if not fill_mode and output_width:
+            padded = exp.Anonymous(
+                this="RIGHT",
+                expressions=[
+                    exp.Add(
+                        this=exp.Anonymous(
+                            this="REPLICATE",
+                            expressions=[
+                                exp.Literal.string(" "),
+                                exp.Literal.number(output_width),
+                            ],
+                        ),
+                        expression=formatted,
+                    ),
+                    exp.Literal.number(output_width),
+                ],
+            )
+            formatted = padded
+        if sign_rule is not None:
+            sign_values = sign_rule.get("sign_values", {})
+            if not isinstance(sign_values, dict) or not all(
+                isinstance(sign_values.get(key), str)
+                for key in ("positive", "negative")
+            ):
+                raise FunctionHandlerError(
+                    "TO_CHAR sign token requires positive and negative sign_values metadata.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            sign_text = exp.Case(
+                ifs=[
+                    *(
+                        [
+                            exp.If(
+                                this=exp.EQ(
+                                    this=args[0].copy(),
+                                    expression=exp.Literal.number(0),
+                                ),
+                                true=exp.Literal.string(
+                                    str(sign_values.get("zero", sign_values["positive"]))
+                                ),
+                            )
+                        ]
+                        if "zero" in sign_values
+                        else []
+                    ),
+                    exp.If(
+                        this=exp.LT(
+                            this=args[0].copy(), expression=exp.Literal.number(0)
+                        ),
+                        true=exp.Literal.string(sign_values["negative"]),
+                    )
+                ],
+                default=exp.Literal.string(sign_values["positive"]),
+            )
+            formatted = exp.Anonymous(
+                this="REPLACE",
+                expressions=[
+                    formatted,
+                    exp.Literal.string(sign_marker),
+                    sign_text,
+                ],
+            )
+            if sign_brackets:
+                formatted = exp.Case(
+                    ifs=[
+                        exp.If(
+                            this=exp.LT(
+                                this=args[0].copy(), expression=exp.Literal.number(0)
+                            ),
+                            true=exp.Anonymous(
+                                this="CONCAT",
+                                expressions=[
+                                    exp.Literal.string("<"),
+                                    formatted,
+                                    exp.Literal.string(">"),
+                                ],
+                            ),
+                        )
+                    ],
+                    default=formatted,
+                )
+        if ordinal_rule is not None:
+            ordinal_value = exp.Anonymous(
+                this="FLOOR",
+                expressions=[
+                    exp.Anonymous(this="ABS", expressions=[args[0].copy()])
+                ],
+            )
+            mod_hundred = exp.Mod(
+                this=ordinal_value.copy(), expression=exp.Literal.number(100)
+            )
+            mod_ten = exp.Mod(
+                this=ordinal_value.copy(), expression=exp.Literal.number(10)
+            )
+            suffixes = ordinal_rule.get("suffixes")
+            if not isinstance(suffixes, dict) or not all(
+                isinstance(suffixes.get(key), str)
+                for key in ("one", "two", "few", "other")
+            ):
+                raise FunctionHandlerError(
+                    "TO_CHAR ordinal token requires configured suffixes metadata.",
+                    code="FORMAT_SEMANTICS_UNRESOLVED",
+                )
+            suffix = exp.Case(
+                ifs=[
+                    exp.If(
+                        this=exp.In(
+                            this=mod_hundred.copy(),
+                            expressions=[
+                                exp.Literal.number(11),
+                                exp.Literal.number(12),
+                                exp.Literal.number(13),
+                            ],
+                        ),
+                        true=exp.Literal.string(suffixes["other"]),
+                    ),
+                    *[
+                        exp.If(
+                            this=exp.EQ(
+                                this=mod_ten.copy(),
+                                expression=exp.Literal.number(digit),
+                            ),
+                            true=exp.Literal.string(suffixes[name]),
+                        )
+                        for digit, name in ((1, "one"), (2, "two"), (3, "few"))
+                    ],
+                ],
+                default=exp.Literal.string(suffixes["other"]),
+            )
+            ordinal_valid = exp.And(
+                this=exp.GTE(
+                    this=args[0].copy(), expression=exp.Literal.number(0)
+                ),
+                expression=exp.EQ(
+                    this=args[0].copy(),
+                    expression=exp.Anonymous(
+                        this="FLOOR", expressions=[args[0].copy()]
+                    ),
+                ),
+            )
+            formatted = exp.Case(
+                ifs=[
+                    exp.If(
+                        this=exp.Is(this=args[0].copy(), expression=exp.Null()),
+                        true=exp.Null(),
+                    ),
+                    exp.If(
+                        this=exp.Not(this=ordinal_valid), true=formatted
+                    ),
+                ],
+                default=exp.Anonymous(
+                    this="CONCAT", expressions=[formatted, suffix]
+                ),
+            )
+        if blank_zero:
+            formatted = exp.Case(
+                ifs=[
+                    exp.If(
+                        this=exp.EQ(
+                            this=args[0].copy(), expression=exp.Literal.number(0)
+                        ),
+                        true=exp.Literal.string(""),
+                    )
+                ],
+                default=formatted,
+            )
+        return formatted
 
     if not any(mapping["is_active"] for mapping in token_mappings):
         raise FunctionHandlerError("TO_CHAR has no active database format token mappings.")
@@ -1019,22 +1650,22 @@ def _pg_input_is_valid(call: _FunctionCall):
     if target_type_name is None:
         raise FunctionHandlerError("PG_INPUT_IS_VALID requires a literal type name.")
     normalized = target_type_name.strip().upper()
-    if normalized in {"JSON", "JSONB"}:
-        return exp.EQ(
-            this=exp.Anonymous(this="ISJSON", expressions=[args[0].copy()]),
-            expression=exp.Literal.number(1),
-        )
-
-    def try_cast_predicate(target_type: str):
-        cast_expression = _substitute(
-            _parse_tsql("TRY_CAST(__val AS " + target_type + ")", sqlglot),
+    options = call.options
+    json_types = {
+        str(item).strip().upper()
+        for item in options.get("json_types", ["JSON", "JSONB"])
+        if item
+    }
+    if normalized in json_types:
+        json_template = options.get("json_validation_template")
+        if not isinstance(json_template, str) or "{value}" not in json_template:
+            raise FunctionHandlerError(
+                "PG_INPUT_IS_VALID has no configured json_validation_template."
+            )
+        return _substitute(
+            _parse_tsql(json_template.format(value="__val"), sqlglot),
             {"__val": args[0]},
             exp,
-        )
-        return exp.Is(
-            this=cast_expression,
-            expression=exp.Null(),
-            negate=True,
         )
 
     mapped_type, found = call.datatype_converter.convert_with_status(normalized)
@@ -1042,7 +1673,27 @@ def _pg_input_is_valid(call: _FunctionCall):
         raise FunctionHandlerError(
             f"PG_INPUT_IS_VALID type {target_type_name!r} has no configured T-SQL mapping."
         )
-    return try_cast_predicate(mapped_type)
+
+    template = options.get("validation_template")
+    if not isinstance(template, str) or not template.strip():
+        raise FunctionHandlerError(
+            "PG_INPUT_IS_VALID has no configured validation_template."
+        )
+    if "{type}" not in template or "{value}" not in template:
+        raise FunctionHandlerError(
+            "PG_INPUT_IS_VALID validation_template must contain {type} and {value}."
+        )
+    template_sql = template.format(type=mapped_type, value="__val")
+    parsed = _parse_tsql(template_sql, sqlglot)
+    base_type_name = mapped_type.split("(", 1)[0].strip()
+    for dt_node in parsed.find_all(exp.DataType):
+        dt_node.set("this", exp.DataType.Type.USERDEFINED)
+        dt_node.set("kind", base_type_name)
+    return _substitute(
+        parsed,
+        {"__val": args[0]},
+        exp,
+    )
 
 
 def _build_json_path_from_args(path_args: list[Any], exp) -> str:
@@ -1237,6 +1888,314 @@ def _nextval(call: _FunctionCall):
     return _parse_tsql(f"NEXT VALUE FOR {quoted}", sqlglot)
 
 
+def _configured_option_str(call: _FunctionCall, key: str) -> str:
+    value = call.options.get(key)
+    if not isinstance(value, str) or not value:
+        raise FunctionHandlerError(
+            f"{call.source_name} requires {key!r} in database handler metadata."
+        )
+    return value
+
+
+def _regex_to_patindex(regex: str, options: dict[str, Any], *, case_insensitive: bool) -> str:
+    """Translate a PostgreSQL regex literal into a T-SQL PATINDEX pattern using metadata."""
+    wildcard = options.get("wildcard_token")
+    single_char = options.get("single_char_token")
+    regex_any_many = options.get("regex_any_many")
+    regex_any_single = options.get("regex_any_single")
+    start_anchor = options.get("start_anchor")
+    end_anchor = options.get("end_anchor")
+    escape_prefix = options.get("escape_prefix")
+    char_class_pattern = options.get("char_class_pattern")
+    shorthand_classes = options.get("shorthand_classes")
+    unsupported_tokens = options.get("unsupported_regex_tokens")
+    max_length = options.get("max_pattern_length")
+
+    required_strs = (
+        ("wildcard_token", wildcard),
+        ("single_char_token", single_char),
+        ("regex_any_many", regex_any_many),
+        ("regex_any_single", regex_any_single),
+        ("start_anchor", start_anchor),
+        ("end_anchor", end_anchor),
+        ("escape_prefix", escape_prefix),
+        ("char_class_pattern", char_class_pattern),
+    )
+    for opt_name, opt_val in required_strs:
+        if not isinstance(opt_val, str) or not opt_val:
+            raise FunctionHandlerError(
+                f"REGEXP_INSTR requires {opt_name!r} in database handler metadata."
+            )
+    if not isinstance(shorthand_classes, dict):
+        raise FunctionHandlerError(
+            "REGEXP_INSTR requires shorthand_classes in database handler metadata."
+        )
+    if not isinstance(unsupported_tokens, (list, tuple, set)):
+        raise FunctionHandlerError(
+            "REGEXP_INSTR requires unsupported_regex_tokens in database handler metadata."
+        )
+    if not isinstance(max_length, int) or max_length <= 0:
+        raise FunctionHandlerError(
+            "REGEXP_INSTR requires a positive integer max_pattern_length in metadata."
+        )
+
+    # PATINDEX has no repetition operator. Expand exact bounded repetitions
+    # (for example, `\\d{4}`) into repeated character classes before the
+    # regular token translation below. Ranges such as {2,5} are rejected
+    # because LIKE/PATINDEX cannot represent their alternatives exactly.
+    max_exact_repeat = options.get("max_exact_repeat_count", 0)
+
+    def expand_exact_repetitions(value: str) -> str:
+        if not isinstance(max_exact_repeat, int) or max_exact_repeat < 1:
+            if re.search(r"\{\d+\}", value):
+                raise FunctionHandlerError(
+                    "Exact regex repetitions require max_exact_repeat_count metadata."
+                )
+            return value
+
+        out: list[str] = []
+        index = 0
+        in_class = False
+        while index < len(value):
+            char = value[index]
+            if char == escape_prefix and index + 1 < len(value):
+                out.append(value[index:index + 2])
+                index += 2
+                continue
+            if char == "[":
+                in_class = True
+            elif char == "]":
+                in_class = False
+            if char == "{" and not in_class:
+                match = re.match(r"\{(\d+)\}", value[index:])
+                if not match or not out:
+                    raise FunctionHandlerError(
+                        "Only exact numeric regex repetitions can be translated to PATINDEX."
+                    )
+                count = int(match.group(1))
+                if count < 1 or count > max_exact_repeat:
+                    raise FunctionHandlerError(
+                        f"Regex repetition count must be between 1 and {max_exact_repeat}."
+                    )
+                atom = out.pop()
+                if atom == "]":
+                    atom = "]"
+                    while out:
+                        atom = out.pop() + atom
+                        if atom.startswith("["):
+                            break
+                    if not atom.startswith("["):
+                        raise FunctionHandlerError("Regex repetition has an invalid character class.")
+                elif atom and atom[-1] == escape_prefix:
+                    raise FunctionHandlerError("Regex repetition has an incomplete escaped atom.")
+                elif len(atom) == 1 and atom.isalnum() and out and out[-1] == escape_prefix:
+                    atom = out.pop() + atom
+                out.extend([atom] * count)
+                index += len(match.group(0))
+                continue
+            out.append(char)
+            index += 1
+        return "".join(out)
+
+    regex = expand_exact_repetitions(regex)
+
+    unsupported_set = {str(tok) for tok in unsupported_tokens}
+    has_start_anchor = regex.startswith(start_anchor)
+    body = regex[len(start_anchor):] if has_start_anchor else regex
+
+    # An unescaped trailing end_anchor means no trailing wildcard.
+    has_end_anchor = False
+    if body.endswith(end_anchor):
+        slash_count = 0
+        pos = len(body) - len(end_anchor) - 1
+        while pos >= 0 and body[pos] == escape_prefix:
+            slash_count += 1
+            pos -= 1
+        if slash_count % 2 == 0:
+            has_end_anchor = True
+            body = body[:-len(end_anchor)]
+
+    translated: list[str] = []
+    if not has_start_anchor:
+        translated.append(wildcard)
+
+    index = 0
+    while index < len(body):
+        if body.startswith(regex_any_many, index):
+            translated.append(wildcard)
+            index += len(regex_any_many)
+            continue
+        if body.startswith(regex_any_single, index):
+            translated.append(single_char)
+            index += len(regex_any_single)
+            continue
+
+        char = body[index]
+        if char == escape_prefix:
+            if index + 1 >= len(body):
+                raise FunctionHandlerError("REGEXP_INSTR pattern ends with a trailing escape character.")
+            escaped = body[index + 1]
+            if escaped in shorthand_classes:
+                translated.append(str(shorthand_classes[escaped]))
+            elif escaped in {wildcard, single_char, "["}:
+                translated.append(f"[{escaped}]")
+            elif escaped.isalnum():
+                raise FunctionHandlerError(
+                    f"REGEXP_INSTR regex shorthand {escape_prefix}{escaped} has no safe PATINDEX equivalent."
+                )
+            else:
+                translated.append(escaped.lower() if case_insensitive else escaped)
+            index += 2
+            continue
+
+        if char == "[":
+            end = body.find("]", index + 1)
+            if end < 0:
+                raise FunctionHandlerError("REGEXP_INSTR pattern contains an unterminated character class.")
+            members = body[index + 1:end]
+            if not members or not re.fullmatch(char_class_pattern, members):
+                raise FunctionHandlerError(
+                    f"REGEXP_INSTR character class [{members}] cannot be safely translated to PATINDEX."
+                )
+            translated.append("[" + (members.lower() if case_insensitive else members) + "]")
+            index = end + 1
+            continue
+
+        if char == "]":
+            raise FunctionHandlerError(
+                "REGEXP_INSTR pattern contains a closing bracket without an opening bracket."
+            )
+
+        if char in unsupported_set or char in {start_anchor, end_anchor}:
+            raise FunctionHandlerError(
+                f"REGEXP_INSTR regex token {char!r} has no direct T-SQL PATINDEX equivalent."
+            )
+
+        if char in {wildcard, single_char}:
+            translated.append(f"[{char}]")
+        else:
+            translated.append(char.lower() if case_insensitive else char)
+        index += 1
+
+    if not has_end_anchor:
+        translated.append(wildcard)
+
+    result = "".join(translated)
+    if len(result) > max_length:
+        raise FunctionHandlerError(
+            f"Translated PATINDEX pattern exceeds maximum length of {max_length} characters."
+        )
+    return result
+
+
+def _regexp_instr(call: _FunctionCall):
+    """Translate PostgreSQL REGEXP_INSTR into T-SQL PATINDEX using database metadata."""
+    args, exp, sqlglot = call.arguments, call.exp, call.sqlglot
+    if not 2 <= len(args) <= 7:
+        raise FunctionHandlerError(
+            "REGEXP_INSTR requires source expression, regex pattern, and optional matching arguments."
+        )
+
+    target_function = call.options.get("target_function")
+    if not isinstance(target_function, str) or not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_$]*", target_function.strip()
+    ):
+        raise FunctionHandlerError(
+            "REGEXP_INSTR requires a valid target_function in database handler metadata."
+        )
+    target_function = target_function.strip()
+
+    defaults = call.options.get("supported_defaults")
+    supported_flags = call.options.get("supported_flags")
+    null_result_type = call.options.get("null_result_type")
+    if (
+        not isinstance(defaults, dict)
+        or not isinstance(supported_flags, (list, tuple, set))
+        or not isinstance(null_result_type, str)
+        or not null_result_type.strip()
+    ):
+        raise FunctionHandlerError(
+            "REGEXP_INSTR requires supported_defaults, supported_flags, and null_result_type in metadata."
+        )
+
+    def _expect_int_default(arg, key: str):
+        expected = defaults.get(key)
+        if not isinstance(arg, exp.Literal) or arg.is_string:
+            raise FunctionHandlerError(
+                f"REGEXP_INSTR {key} argument must be literal {expected!r} for T-SQL {target_function}."
+            )
+        try:
+            actual = int(str(arg.this))
+        except (TypeError, ValueError) as exc:
+            raise FunctionHandlerError(
+                f"REGEXP_INSTR {key} argument must be literal {expected!r} for T-SQL {target_function}."
+            ) from exc
+        if actual != expected:
+            raise FunctionHandlerError(
+                f"REGEXP_INSTR {key}={actual} is not supported by T-SQL {target_function} (requires {expected})."
+            )
+
+    if len(args) >= 3:
+        _expect_int_default(args[2], "start")
+    if len(args) >= 4:
+        _expect_int_default(args[3], "occurrence")
+    if len(args) >= 5:
+        _expect_int_default(args[4], "endoption")
+    flags_value = ""
+    if len(args) >= 6:
+        raw_flags = _extract_literal_string(args[5], exp)
+        if raw_flags is None:
+            raise FunctionHandlerError(
+                f"REGEXP_INSTR flags must be a string literal for T-SQL {target_function}."
+            )
+        allowed_flag_chars = {str(item) for item in supported_flags}
+        if any(ch not in allowed_flag_chars for ch in raw_flags):
+            raise FunctionHandlerError(
+                f"REGEXP_INSTR flags {raw_flags!r} are not supported by T-SQL {target_function}."
+            )
+        flags_value = raw_flags
+    if len(args) == 7:
+        _expect_int_default(args[6], "subexpr")
+
+    if isinstance(args[1], exp.Null):
+        dt = exp.DataType.build(null_result_type.strip(), dialect="tsql")
+        base_type = null_result_type.strip().split("(", 1)[0].strip()
+        dt.set("this", exp.DataType.Type.USERDEFINED)
+        dt.set("kind", base_type)
+        return exp.Cast(this=exp.Null(), to=dt)
+
+    if not isinstance(args[1], exp.Literal) or not args[1].is_string:
+        raise FunctionHandlerError(
+            f"REGEXP_INSTR requires a string-literal pattern so regex syntax can be translated safely to {target_function}."
+        )
+
+    ci_flag = str(call.options.get("case_insensitive_flag") or "")
+    case_insensitive = bool(ci_flag and ci_flag in flags_value)
+    patindex_pattern = _regex_to_patindex(
+        str(args[1].this),
+        call.options,
+        case_insensitive=case_insensitive,
+    )
+    pattern_literal = exp.Literal.string(patindex_pattern)
+    if case_insensitive:
+        ci_template = _configured_option_str(call, "case_insensitive_template")
+        rendered = ci_template.format(
+            target_function=target_function,
+            pattern="__pat",
+            value="__val",
+        )
+        return _substitute(
+            _parse_tsql(rendered, sqlglot),
+            {"__pat": pattern_literal, "__val": args[0]},
+            exp,
+        )
+
+    return exp.Anonymous(
+        this=target_function,
+        expressions=[pattern_literal, args[0].copy()],
+    )
+
+
 _HANDLER_REGISTRY: dict[str, Callable[[_FunctionCall], Any] | str] = {
     "date_trunc_handler": _date_trunc,
     "date_part_handler": _date_part,
@@ -1284,6 +2243,7 @@ _HANDLER_REGISTRY: dict[str, Callable[[_FunctionCall], Any] | str] = {
     "pg_format_handler": _pg_format,
     "current_setting_handler": _current_setting,
     "nextval_handler": _nextval,
+    "regexp_instr_handler": _regexp_instr,
 }
 
 REGISTERED_HANDLERS = frozenset(_HANDLER_REGISTRY)

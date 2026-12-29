@@ -404,8 +404,12 @@ MAPPINGS = [
     ('DATA_TYPE', 'SMALLDATETIME', 'TIMESTAMP', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DATETIMEOFFSET', 'TIMESTAMP WITH TIME ZONE', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'UNIQUEIDENTIFIER', 'UUID', 'EXACT', None, 100, {}),
-    ('DATA_TYPE', 'MONEY', 'NUMERIC(19,4)', 'EXACT', None, 100, {}),
-    ('DATA_TYPE', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'MONEY', 'NUMERIC(19,4)', 'EXACT', None, 100, {
+        'reverse_supported': False,
+    }),
+    ('DATA_TYPE', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', None, 100, {
+        'reverse_supported': False,
+    }),
     ('DATA_TYPE', 'FLOAT', 'DOUBLE PRECISION', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'REAL', 'REAL', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TEXT', 'TEXT', 'EXACT', None, 100, {}),
@@ -1711,6 +1715,7 @@ _POSTGRES_MSSQL_FUNCTION_HANDLERS = [
     ('FORMAT', 'pg_format_handler'),
     ('CURRENT_SETTING', 'current_setting_handler'),
     ('NEXTVAL', 'nextval_handler'),
+    ('REGEXP_INSTR', 'regexp_instr_handler'),
 ]
 
 # CURRENT_TIMESTAMP is a special SQLGlot AST node, so reverse conversion uses
@@ -1724,6 +1729,54 @@ MAPPINGS.append(
 _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
     'PG_INPUT_IS_VALID': {
         'type_argument_indexes': [1],
+        'validation_template': 'TRY_CONVERT({type}, {value}) IS NOT NULL',
+        'json_validation_template': 'ISJSON({value}) = 1',
+        'safe_cast_case_rewrite': {
+            'is_active': True,
+            'target_template': 'TRY_CONVERT({type}, {value})',
+            'style_target_template': 'TRY_CONVERT({type}, {value}, {style})',
+            'regex_validation_styles': [
+                {
+                    'type': 'DATE',
+                    'pattern': r'^\d{4}-\d{2}-\d{2}$',
+                    'style': 23,
+                },
+            ],
+            'unwrap_text_types': [
+                'TEXT',
+                'VARCHAR',
+                'CHARACTER VARYING',
+                'NVARCHAR',
+                'CHAR',
+                'NCHAR',
+            ],
+            'require_else_null': True,
+        },
+    },
+    'REGEXP_INSTR': {
+        'target_function': 'PATINDEX',
+        'max_pattern_length': 8000,
+        'wildcard_token': '%',
+        'single_char_token': '_',
+        'regex_any_many': '.*',
+        'regex_any_single': '.',
+        'start_anchor': '^',
+        'end_anchor': '$',
+        'supported_defaults': {
+            'start': 1,
+            'occurrence': 1,
+            'endoption': 0,
+            'subexpr': 0,
+        },
+        'supported_flags': ['', 'i', 'c'],
+        'case_insensitive_flag': 'i',
+        'case_insensitive_template': '{target_function}({pattern}, LOWER({value}))',
+        'char_class_pattern': r'\^?[A-Za-z0-9 -]+',
+        'escape_prefix': '\\',
+        'shorthand_classes': {'d': '[0-9]'},
+        'max_exact_repeat_count': 64,
+        'unsupported_regex_tokens': ['+', '?', '(', ')', '|'],
+        'null_result_type': 'INT',
     },
     'DATE_PART': {
         'result_functions': {'DATEPART': 'INT', 'EXTRACT': 'INT', 'DATEDIFF': 'INT'},
@@ -1865,6 +1918,16 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
             'TRANSACTION_TIMESTAMP': 'TIMESTAMP WITH TIME ZONE',
         },
         'numeric_format_detect_tokens': ['9', '0'],
+        'require_numeric_culture': True,
+        'roman_max': 3999,
+        'roman_invalid_result': '###############',
+        'scientific_format_template': '0{fraction}{exponent}',
+        'roman_digit_mappings': [
+            {'divisor': 1000, 'digits': ['', 'M', 'MM', 'MMM', '', '', '', '', '', '']},
+            {'divisor': 100, 'digits': ['', 'C', 'CC', 'CCC', 'CD', 'D', 'DC', 'DCC', 'DCCC', 'CM']},
+            {'divisor': 10, 'digits': ['', 'X', 'XX', 'XXX', 'XL', 'L', 'LX', 'LXX', 'LXXX', 'XC']},
+            {'divisor': 1, 'digits': ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX']},
+        ],
         'numeric_format_token_mappings': [
             {
                 'source_token': source_token,
@@ -1875,29 +1938,45 @@ _POSTGRES_MSSQL_FUNCTION_OPTIONS = {
                 'category': 'modifier' if source_token == 'FM' else 'numeric',
                 'format_role': 'modifier' if source_token == 'FM' else 'field',
                 'category_priority': 10 if source_token == 'MI' else 100,
+                'numeric_role': numeric_role,
+                **({
+                    'suffixes': {
+                        'one': 'ST' if suffix_case == 'upper' else 'st',
+                        'two': 'ND' if suffix_case == 'upper' else 'nd',
+                        'few': 'RD' if suffix_case == 'upper' else 'rd',
+                        'other': 'TH' if suffix_case == 'upper' else 'th',
+                    }
+                } if suffix_case else {}),
+                **({
+                    'sign_values': {
+                        'positive': '+' if source_token in ('S', 'SG', 'PL') else (' ' if source_token == 'MI' else ''),
+                        'negative': '-' if source_token in ('S', 'SG', 'MI') else (' ' if source_token == 'PL' else ''),
+                        'zero': ' ' if source_token in ('MI', 'PL') else ('+' if source_token in ('S', 'SG') else ''),
+                    }
+                } if numeric_role.startswith('sign') else {}),
                 **({'unsupported_reason': reason} if reason else {}),
                 **({'sections': sections} if sections else {}),
             }
-            for source_token, target_token, transform_type, priority, reason, sections in [
-                ('FM', '', 'FORMAT', 120, None, None),
-                ('9', '#', 'FORMAT', 100, None, None),
-                ('0', '0', 'FORMAT', 100, None, None),
-                ('EEEE', 'E', 'SCIENTIFIC', 120, None, None),
-                ('RN', '', 'UNSUPPORTED', 110, 'TO_CHAR RN Roman numeral formatting has no equivalent SQL Server numeric format.', None),
-                ('rn', '', 'UNSUPPORTED', 110, 'TO_CHAR rn Roman numeral formatting has no equivalent SQL Server numeric format.', None),
-                ('MI', '', 'UNSUPPORTED', 110, 'TO_CHAR MI sign placement is not equivalent to a SQL Server custom numeric format.', None),
-                ('PL', '', 'UNSUPPORTED', 110, 'TO_CHAR PL sign placement is not equivalent to a SQL Server custom numeric format.', None),
-                ('SG', '', 'UNSUPPORTED', 110, 'TO_CHAR SG sign placement is not equivalent to a SQL Server custom numeric format.', None),
-                ('PR', '', 'SECTIONS', 110, None, {
-                    'positive': '{pattern}',
-                    'negative': '<{pattern}>',
-                    'zero': '',
-                }),
-                ('V', '', 'UNSUPPORTED', 110, 'TO_CHAR V shifts the decimal scale and needs an explicit numeric expression rule.', None),
-                ('S', '', 'UNSUPPORTED', 100, 'TO_CHAR S sign formatting requires PostgreSQL-specific sign and fill behavior.', None),
-                ('D', '.', 'FORMAT', 100, None, None),
-                ('G', ',', 'FORMAT', 100, None, None),
-                ('L', 'C', 'CURRENCY', 100, None, None),
+            for source_token, target_token, transform_type, priority, reason, sections, numeric_role, suffix_case in [
+                ('FM', '', 'FILL_MODE', 120, None, None, 'fill_mode', None),
+                ('B', '', 'BLANK_ZERO', 110, None, None, 'blank_zero', None),
+                ('9', '#', 'FORMAT', 100, None, None, 'optional_digit', None),
+                ('0', '0', 'FORMAT', 100, None, None, 'required_digit', None),
+                ('EEEE', 'E+00', 'SCIENTIFIC', 120, None, None, 'scientific', None),
+                ('RN', '', 'ROMAN', 110, None, None, 'roman', 'upper'),
+                ('rn', '', 'ROMAN', 110, None, None, 'roman', 'lower'),
+                ('MI', '', 'SIGN', 110, None, None, 'sign_after_minus', None),
+                ('PL', '', 'SIGN', 110, None, None, 'sign_plus', None),
+                ('SG', '', 'SIGN', 110, None, None, 'sign', None),
+                ('PR', '', 'SIGN_BRACKETS', 110, None, None, 'sign_brackets', None),
+                ('V', '', 'SCALE', 110, None, None, 'scale', None),
+                ('S', '', 'SIGN', 100, None, None, 'sign', None),
+                ('D', '.', 'FORMAT', 100, None, None, 'decimal_separator', None),
+                ('G', ',', 'FORMAT', 100, None, None, 'group_separator', None),
+                ('L', 'L', 'LOCALE_CURRENCY', 100, None, None, 'locale_currency', None),
+                ('C', '', 'ISO_CURRENCY', 100, None, None, 'iso_currency', None),
+                ('TH', '', 'ORDINAL', 100, None, None, 'ordinal_suffix', 'upper'),
+                ('th', '', 'ORDINAL', 100, None, None, 'ordinal_suffix', 'lower'),
             ]
         ],
         'format_token_mappings': [

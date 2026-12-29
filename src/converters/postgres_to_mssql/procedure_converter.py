@@ -84,6 +84,12 @@ class PostgreSQLProcedureConverter:
             for item in node.metadata.get("source_function_calls", [])
             if item.get("name")
         }
+        # PostgreSQL regex operators are not ordinary function calls, but the
+        # target regex implementation and its translation rules are seeded as
+        # REGEXP_INSTR handler metadata. Load that capability when the source
+        # procedure uses any of the four regex operators.
+        if re.search(r"(?<!~)(?:!~\*?|~\*?)", procedure_body_sql):
+            source_functions.add("REGEXP_INSTR")
         # DATE_PART's seeded handler options also configure SQLGlot's special
         # EXTRACT and INTERVAL AST rewrites. Load that rule even though EXTRACT
         # is not represented as an ordinary function call by SQLGlot.
@@ -103,7 +109,6 @@ class PostgreSQLProcedureConverter:
             node.header.target_dialect or "mssql",
             **mapping_request,
         )
-
         # Function handlers can declare which literal arguments contain type
         # names. Resolve those types from the same reverse DATA_TYPE mappings
         # before constructing the datatype converter used by the handlers.
@@ -119,6 +124,19 @@ class PostgreSQLProcedureConverter:
                 node.header.target_dialect or "mssql",
                 **mapping_request,
             )
+
+        # Locale is runtime/migration context, not a format-string constant.
+        # Callers may attach an explicit SQL Server culture and monetary
+        # symbols to the procedure IR; pass that context to TO_CHAR handlers.
+        numeric_format_context = node.metadata.get("numeric_format_context")
+        if isinstance(numeric_format_context, dict):
+            loaded_mappings.function_handler_options = deepcopy(
+                loaded_mappings.function_handler_options
+            )
+            to_char_options = loaded_mappings.function_handler_options.setdefault(
+                "TO_CHAR", {}
+            )
+            to_char_options["culture_context"] = deepcopy(numeric_format_context)
 
         # Build type mappings only from database reverse mappings and explicit overrides.
         type_mappings = {**loaded_mappings.data_types, **explicit_overrides}

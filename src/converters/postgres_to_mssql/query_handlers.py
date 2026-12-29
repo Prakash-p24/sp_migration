@@ -157,8 +157,8 @@ def rewrite_postgres_ilike(expression, sqlglot):
     return expression.transform(rewrite)
 
 
-def rewrite_postgres_regex_operators(expression, sqlglot):
-    """Translate simple literal regex matches (~, ~*) to T-SQL LIKE, or fail closed."""
+def rewrite_postgres_regex_operators(expression, sqlglot, function_handler_options=None):
+    """Translate PostgreSQL regex operators through configured target capabilities."""
     exp = sqlglot.exp
     regexp_like = getattr(exp, "RegexpLike", None)
     regexp_ilike = getattr(exp, "RegexpILike", None)
@@ -166,32 +166,47 @@ def rewrite_postgres_regex_operators(expression, sqlglot):
     if not types:
         return expression
 
-    def literal_regex_to_like(pattern: str) -> str | None:
-        anchored_start = pattern.startswith("^")
-        anchored_end = pattern.endswith("$") and not pattern.endswith(r"\$")
-        body = pattern[1:] if anchored_start else pattern
-        body = body[:-1] if anchored_end else body
-        body = body.replace(".*", "%").replace(".+", "_%")
-        if re.search(r"[\\\[\]\(\)\{\}\|\?\*\+]", body):
-            return None
-        prefix = "" if anchored_start else "%"
-        suffix = "" if anchored_end else "%"
-        return f"{prefix}{body}{suffix}"
+    options = (function_handler_options or {}).get("REGEXP_INSTR", {})
+    target_function = options.get("target_function")
 
     def rewrite(node):
         if not isinstance(node, types):
             return node
-        if isinstance(node.expression, exp.Literal) and node.expression.is_string:
-            like_pattern = literal_regex_to_like(str(node.expression.this))
-            if like_pattern is not None:
-                left = node.this.copy()
-                right = exp.Literal.string(like_pattern)
-                if regexp_ilike is not None and isinstance(node, regexp_ilike):
-                    left = exp.Lower(this=left)
-                    right = exp.Lower(this=right)
-                return exp.Like(this=left, expression=right)
-        raise QueryHandlerError(
-            "PostgreSQL regular-expression operators (~, ~*, !~, !~*) have no direct T-SQL equivalent."
+        if not isinstance(node.expression, exp.Literal) or not node.expression.is_string:
+            raise QueryHandlerError(
+                "PostgreSQL regex operators require a literal pattern for the configured T-SQL target."
+            )
+        if not isinstance(target_function, str) or not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_$]*", target_function.strip()
+        ):
+            raise QueryHandlerError(
+                "PostgreSQL regex operators require a configured target_function in REGEXP_INSTR metadata."
+            )
+
+        from src.converters.postgres_to_mssql.function_handlers import (
+            FunctionHandlerError,
+            _regex_to_patindex,
+        )
+
+        case_insensitive = regexp_ilike is not None and isinstance(node, regexp_ilike)
+        try:
+            pattern = _regex_to_patindex(
+                str(node.expression.this), options, case_insensitive=case_insensitive
+            )
+        except FunctionHandlerError as exc:
+            raise QueryHandlerError(
+                f"PostgreSQL regex operator cannot be translated by configured {target_function}: {exc}"
+            ) from exc
+
+        value = node.this.copy()
+        pattern_node = exp.Literal.string(pattern)
+        if case_insensitive:
+            value = exp.Lower(this=value)
+        return exp.GT(
+            this=exp.Anonymous(
+                this=target_function.strip(), expressions=[pattern_node, value]
+            ),
+            expression=exp.Literal.number(0),
         )
 
     return expression.transform(rewrite)
@@ -805,7 +820,49 @@ def rewrite_postgres_joined_update(expression, sqlglot):
         expression.set("this", bare_target)
 
         if isinstance(from_root, exp.Expression):
-            target_in_from.append("joins", exp.Join(this=from_root.copy(), kind="CROSS"))
+            join = exp.Join(this=from_root.copy(), kind="INNER")
+            where = expression.args.get("where")
+            predicates = []
+            if where is not None:
+                def split_and(predicate):
+                    if isinstance(predicate, exp.And):
+                        return split_and(predicate.this) + split_and(predicate.expression)
+                    return [predicate]
+
+                source_names = set()
+                for relation in [from_root, *[j.this for j in extra_joins if isinstance(j, exp.Join)]]:
+                    if isinstance(relation, exp.Table):
+                        source_names.add((relation.alias or relation.name).casefold())
+                        source_names.add(relation.name.casefold())
+
+                remaining = []
+                for predicate in split_and(where.this):
+                    referenced_tables = {
+                        str(column.table).casefold()
+                        for column in predicate.find_all(exp.Column)
+                        if column.table
+                    }
+                    if target_ref_name.casefold() in referenced_tables and referenced_tables & source_names:
+                        predicates.append(predicate.copy())
+                    else:
+                        remaining.append(predicate)
+
+                if predicates:
+                    on = predicates[0]
+                    for predicate in predicates[1:]:
+                        on = exp.And(this=on, expression=predicate)
+                    join.set("on", on)
+                    if remaining:
+                        condition = remaining[0]
+                        for predicate in remaining[1:]:
+                            condition = exp.And(this=condition, expression=predicate)
+                        expression.set("where", exp.Where(this=condition))
+                    else:
+                        expression.set("where", None)
+
+            if not predicates:
+                join.set("kind", "CROSS")
+            target_in_from.append("joins", join)
             for j in extra_joins:
                 target_in_from.append("joins", j.copy())
             expression.set("from_", exp.From(this=target_in_from))
@@ -816,7 +873,7 @@ def rewrite_postgres_joined_update(expression, sqlglot):
 
 
 def rewrite_postgres_joined_delete(expression, sqlglot):
-    """Rewrite PostgreSQL `DELETE FROM t [AS a] USING s ...` to T-SQL `DELETE t FROM t CROSS JOIN s ...`."""
+    """Rewrite PostgreSQL DELETE USING into a T-SQL joined DELETE."""
     exp = sqlglot.exp
     if not isinstance(expression, exp.Delete):
         return expression
@@ -831,14 +888,51 @@ def rewrite_postgres_joined_delete(expression, sqlglot):
     target_alias = target.alias
     target_ref_name = target_alias or target.name
     target_in_from = target.copy()
+    source_names = set()
     for src in using_list:
-        target_in_from.append("joins", exp.Join(this=src.copy(), kind="CROSS"))
+        if isinstance(src, exp.Table):
+            source_names.add((src.alias or src.name).casefold())
+            source_names.add(src.name.casefold())
 
-    bare_target = exp.Table(this=exp.to_identifier(target_ref_name))
-    if target.db and not target_alias:
-        bare_target = target.copy()
-        bare_target.set("alias", None)
-    expression.set("this", bare_target)
+    where = expression.args.get("where")
+    join_predicates = []
+    remaining = []
+    if where is not None:
+        def split_and(predicate):
+            if isinstance(predicate, exp.And):
+                return split_and(predicate.this) + split_and(predicate.expression)
+            return [predicate]
+
+        for predicate in split_and(where.this):
+            referenced_tables = {
+                str(column.table).casefold()
+                for column in predicate.find_all(exp.Column)
+                if column.table
+            }
+            if target_ref_name.casefold() in referenced_tables and referenced_tables & source_names:
+                join_predicates.append(predicate.copy())
+            else:
+                remaining.append(predicate)
+
+    for index, src in enumerate(using_list):
+        join = exp.Join(this=src.copy(), kind="INNER" if index == 0 and join_predicates else "CROSS")
+        if index == 0 and join_predicates:
+            on = join_predicates[0]
+            for predicate in join_predicates[1:]:
+                on = exp.And(this=on, expression=predicate)
+            join.set("on", on)
+        target_in_from.append("joins", join)
+
+    if join_predicates:
+        if remaining:
+            condition = remaining[0]
+            for predicate in remaining[1:]:
+                condition = exp.And(this=condition, expression=predicate)
+            expression.set("where", exp.Where(this=condition))
+        else:
+            expression.set("where", None)
+
+    expression.meta["pg_joined_delete"] = True
     expression.set("using", None)
     expression.set("from_", exp.From(this=target_in_from))
     return expression
@@ -1076,6 +1170,8 @@ def rewrite_postgres_datatype_nodes(
 
     def rewrite(node):
         if not isinstance(node, exp.DataType):
+            return node
+        if node.meta.get("pg_mssql_mapped"):
             return node
         source_type = node.sql(dialect="postgres")
         target_type, found = datatype_converter.convert_with_status(source_type)
@@ -1410,6 +1506,253 @@ def _configured_interval_offset_minutes(zone, transformations, exp):
     return exp.Mul(this=scalar, expression=exp.Literal.number(factor))
 
 
+def rewrite_postgres_safe_cast_cases(
+    expression,
+    sqlglot,
+    datatype_converter: PostgreSQLDataTypeConverter,
+    function_handler_options: dict[str, dict] | None = None,
+    function_aliases: dict[str, str] | None = None,
+):
+    """Simplify configured `CASE WHEN <validator>(expr, type) THEN CAST(expr AS type) ELSE NULL END`."""
+    if not isinstance(function_handler_options, dict) or not function_handler_options:
+        return expression
+    exp = sqlglot.exp
+
+    active_rules = []
+    for fn_name, opts in function_handler_options.items():
+        if not isinstance(opts, dict):
+            continue
+        rule = opts.get("safe_cast_case_rewrite")
+        if not isinstance(rule, dict) or not rule.get("is_active"):
+            continue
+        target_template = rule.get("target_template")
+        if (
+            not isinstance(target_template, str)
+            or "{type}" not in target_template
+            or "{value}" not in target_template
+        ):
+            raise QueryHandlerError(
+                f"{fn_name} safe_cast_case_rewrite requires target_template containing {{type}} and {{value}}."
+            )
+        type_indexes = opts.get("type_argument_indexes") or [1]
+        try:
+            type_index = int(type_indexes[0])
+        except (TypeError, ValueError, IndexError) as exc:
+            raise QueryHandlerError(
+                f"{fn_name} safe_cast_case_rewrite requires a valid type_argument_indexes entry."
+            ) from exc
+        active_rules.append({
+            "function_name": str(fn_name).strip().upper().removesuffix("()"),
+            "type_index": type_index,
+            "target_template": target_template,
+            "unwrap_text_types": {
+                str(item).strip().upper()
+                for item in rule.get("unwrap_text_types", [])
+                if item
+            },
+            "require_else_null": bool(rule.get("require_else_null", True)),
+            "regex_validation_styles": rule.get("regex_validation_styles", []),
+            "style_target_template": rule.get("style_target_template"),
+            "json_types": {
+                str(item).strip().upper()
+                for item in opts.get("json_types", ["JSON", "JSONB"])
+                if item
+            },
+        })
+
+    if not active_rules:
+        return expression
+
+    aliases = {
+        str(marker).upper(): str(source).strip().upper().removesuffix("()")
+        for marker, source in (function_aliases or {}).items()
+    }
+    type_aliases = {"INTEGER": "INT", "INT4": "INT", "DEC": "DECIMAL"}
+
+    def unwrap_parens(node):
+        while isinstance(node, exp.Paren):
+            node = node.this
+        return node
+
+    def unwrap_condition(node):
+        node = unwrap_parens(node)
+        if isinstance(node, (exp.Is, exp.EQ)):
+            for fn_side, bool_side in (
+                (node.this, node.expression),
+                (node.expression, node.this),
+            ):
+                b = unwrap_parens(bool_side)
+                if isinstance(b, exp.Boolean) and bool(b.this):
+                    return unwrap_parens(fn_side)
+        return node
+
+    def split_and(node):
+        node = unwrap_parens(node)
+        if isinstance(node, exp.And):
+            return split_and(node.this) + split_and(node.expression)
+        return [node]
+
+    def unwrap_text_cast(node, text_types: set[str]):
+        current = unwrap_parens(node)
+        while isinstance(current, exp.Cast) and text_types:
+            to_node = current.args.get("to")
+            base = (
+                re.split(r"\s*\(", to_node.sql(dialect="postgres").strip().upper(), maxsplit=1)[0].strip()
+                if to_node is not None
+                else ""
+            )
+            if base in text_types:
+                current = unwrap_parens(current.this)
+                continue
+            break
+        return current
+
+    def canonical_type(value: str) -> str:
+        norm = re.sub(r"\s+", " ", str(value).strip().upper())
+        return type_aliases.get(norm, norm)
+
+    def rewrite(node):
+        if not isinstance(node, exp.Case) or node.this is not None:
+            return node
+        ifs = node.args.get("ifs") or []
+        if len(ifs) != 1 or not isinstance(ifs[0], exp.If):
+            return node
+
+        condition_parts = split_and(ifs[0].this)
+        if not 1 <= len(condition_parts) <= 2:
+            return node
+        cond_call = None
+        regex_guard = None
+        for condition_part in condition_parts:
+            candidate = unwrap_condition(condition_part)
+            if isinstance(candidate, exp.Anonymous):
+                candidate_name = aliases.get(
+                    str(candidate.this).upper(),
+                    str(candidate.this).strip().upper().removesuffix("()"),
+                )
+                if any(item["function_name"] == candidate_name for item in active_rules):
+                    if cond_call is not None:
+                        return node
+                    cond_call = candidate
+                    continue
+            regexp_like = getattr(exp, "RegexpLike", None)
+            regexp_ilike = getattr(exp, "RegexpILike", None)
+            if (regexp_like and isinstance(candidate, regexp_like)) or (
+                regexp_ilike and isinstance(candidate, regexp_ilike)
+            ):
+                regex_guard = candidate
+                continue
+            return node
+        if cond_call is None or (len(condition_parts) == 2) != (regex_guard is not None):
+            return node
+
+        if not isinstance(cond_call, exp.Anonymous):
+            return node
+        called_name = aliases.get(
+            str(cond_call.this).upper(),
+            str(cond_call.this).strip().upper().removesuffix("()"),
+        )
+        rule = next(
+            (item for item in active_rules if item["function_name"] == called_name),
+            None,
+        )
+        if rule is None:
+            return node
+
+        if rule["require_else_null"]:
+            default_node = unwrap_parens(node.args.get("default"))
+            if default_node is not None and not isinstance(default_node, exp.Null):
+                return node
+
+        args = list(cond_call.expressions or [])
+        type_index = rule["type_index"]
+        if len(args) != 2 or type_index not in {0, 1}:
+            return node
+        type_arg = unwrap_parens(args[type_index])
+        value_arg = args[1 - type_index]
+        if not isinstance(type_arg, exp.Literal) or not type_arg.is_string:
+            return node
+
+        raw_val_type = str(type_arg.this).strip().upper()
+        if raw_val_type in rule["json_types"]:
+            return node
+
+        then_node = unwrap_parens(ifs[0].args.get("true"))
+        if not isinstance(then_node, exp.Cast):
+            return node
+        then_type_node = then_node.args.get("to")
+        if then_type_node is None:
+            return node
+
+        raw_then_type = then_type_node.sql(dialect="postgres")
+        mapped_val_type, val_found = datatype_converter.convert_with_status(raw_val_type)
+        mapped_then_type, then_found = datatype_converter.convert_with_status(raw_then_type)
+        if not val_found or not then_found:
+            return node
+        if canonical_type(mapped_val_type) != canonical_type(mapped_then_type):
+            val_has_args = "(" in mapped_val_type
+            val_base = canonical_type(mapped_val_type.split("(", 1)[0])
+            then_base = canonical_type(mapped_then_type.split("(", 1)[0])
+            if val_has_args or val_base != then_base:
+                return node
+
+        unwrapped_val = unwrap_text_cast(value_arg, rule["unwrap_text_types"])
+        unwrapped_then = unwrap_text_cast(then_node.this, rule["unwrap_text_types"])
+        if unwrapped_val.sql(dialect="postgres") != unwrapped_then.sql(dialect="postgres"):
+            return node
+
+        template = rule["target_template"]
+        if regex_guard is not None:
+            if (
+                not isinstance(regex_guard.expression, exp.Literal)
+                or not regex_guard.expression.is_string
+            ):
+                return node
+            if unwrap_text_cast(regex_guard.this, rule["unwrap_text_types"]).sql(
+                dialect="postgres"
+            ) != unwrapped_val.sql(dialect="postgres"):
+                return node
+            pattern_text = str(regex_guard.expression.this)
+            style_rule = next(
+                (
+                    item
+                    for item in rule["regex_validation_styles"]
+                    if isinstance(item, dict)
+                    and str(item.get("type", "")).strip().upper() == raw_val_type
+                    and item.get("pattern") == pattern_text
+                ),
+                None,
+            )
+            if style_rule is None or not isinstance(style_rule.get("style"), int):
+                return node
+            style_template = rule["style_target_template"]
+            if not isinstance(style_template, str) or "{style}" not in style_template:
+                raise QueryHandlerError(
+                    f"{rule['function_name']} style_target_template must contain {{style}}."
+                )
+            template = style_template
+            style = style_rule["style"]
+        else:
+            style = None
+        template_sql = template.format(
+            type=mapped_then_type, value="__val", style=style
+        )
+        parsed = sqlglot.parse_one(template_sql, read="tsql")
+        base_type_name = mapped_then_type.split("(", 1)[0].strip()
+        for dt_node in parsed.find_all(exp.DataType):
+            dt_node.set("this", exp.DataType.Type.USERDEFINED)
+            dt_node.set("kind", base_type_name)
+            dt_node.meta["pg_mssql_mapped"] = True
+        return parsed.transform(
+            lambda item: unwrapped_then.copy()
+            if isinstance(item, exp.Column) and item.name == "__val"
+            else item,
+            copy=True,
+        )
+
+    return expression.transform(rewrite)
+
+
 def apply_postgres_query_handlers(
     expression,
     sqlglot,
@@ -1428,7 +1771,18 @@ def apply_postgres_query_handlers(
     expression = rewrite_postgres_lateral_joins(expression, sqlglot)
     expression = rewrite_postgres_join_using(expression, sqlglot)
     expression = rewrite_postgres_ilike(expression, sqlglot)
-    expression = rewrite_postgres_regex_operators(expression, sqlglot)
+    # Collapse configured validation + cast CASE expressions while the source
+    # regex guard is still represented as a regex AST node.
+    expression = rewrite_postgres_safe_cast_cases(
+        expression,
+        sqlglot,
+        datatype_converter,
+        function_handler_options,
+        function_aliases,
+    )
+    expression = rewrite_postgres_regex_operators(
+        expression, sqlglot, function_handler_options
+    )
     expression = rewrite_postgres_at_time_zone(
         expression, sqlglot, time_zone_rules
     )

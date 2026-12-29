@@ -18,9 +18,12 @@ class MigrationRequest(BaseModel):
         min_length=1, description="Stored procedure SQL to migrate"
     )
     max_sp: int = Field(
-        default=2,
+        default=None,
         ge=1,
-        description="Maximum number of stored procedures allowed in the request",
+        description=(
+            "Reserved for future use. Currently not enforced; all procedures in "
+            "the request are processed."
+        ),
     )
 
 

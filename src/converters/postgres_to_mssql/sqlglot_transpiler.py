@@ -225,13 +225,33 @@ def _generate_tsql_preserving_source_aliases(
     """Render T-SQL without adding aliases absent from the source AST."""
     from sqlglot.dialects.tsql import TSQL
 
+    base_delete_sql = TSQL.Generator.delete_sql
+
+    def delete_sql(generator, node):
+        if not node.meta.get("pg_joined_delete"):
+            return base_delete_sql(generator, node)
+
+        target = node.this
+        target_name = target.alias or target.name
+        target_sql = generator.sql(sqlglot.exp.to_identifier(target_name))
+        from_clause = node.args.get("from_")
+        if from_clause is None:
+            raise SQLFragmentTranslationError(
+                "Joined DELETE rewrite has no T-SQL FROM clause."
+            )
+        parts = [f"DELETE {target_sql}", generator.sql(from_clause)]
+        where = node.args.get("where")
+        if where is not None:
+            parts.append(generator.sql(where))
+        return "\n".join(part for part in parts if part)
+
     transforms = dict(TSQL.Generator.TRANSFORMS)
     transforms.pop(sqlglot.exp.Subquery, None)
     transforms.pop(sqlglot.exp.CTE, None)
     generator = type(
         "TSQLGeneratorPreservingSourceAliases",
         (TSQL.Generator,),
-        {"TRANSFORMS": transforms},
+        {"TRANSFORMS": transforms, "delete_sql": delete_sql},
     )
     return generator(
         pretty=True,
@@ -638,6 +658,13 @@ def _replace_variable_references(expression, variable_names: dict[str, str], exp
             target = exact_vars.get(node.name)
             if target is None and column_counts.get(node.name.casefold()) == 1:
                 target = normalized_vars.get(node.name.casefold())
+            if target:
+                return exp.Parameter(this=exp.Var(this=target.lstrip("@")))
+        # SQLGlot represents some row-count positions (notably FETCH NEXT n
+        # ROWS ONLY) as Var rather than Column. They still refer to PL/pgSQL
+        # variables and need the same parameter rewrite.
+        if isinstance(node, exp.Var):
+            target = normalized_vars.get(str(node.this).strip().strip('"').casefold())
             if target:
                 return exp.Parameter(this=exp.Var(this=target.lstrip("@")))
         return node

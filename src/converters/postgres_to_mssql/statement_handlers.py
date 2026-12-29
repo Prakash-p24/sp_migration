@@ -142,10 +142,10 @@ def convert_raise_statement(
             if digits and int(digits) >= 50000:
                 error_num = str(int(digits))
         if re.fullmatch(r"N?'(?:''|[^'])*'", message_expr):
-            return f"THROW {error_num}, {message_expr}, 1", [], False
+            return f"THROW {error_num}, {message_expr}, 1;", [], False
         return (
             f"DECLARE @__err_msg NVARCHAR(2048) = LEFT(CAST({message_expr} AS NVARCHAR(MAX)), 2048);\n"
-            f"THROW {error_num}, @__err_msg, 1",
+            f"THROW {error_num}, @__err_msg, 1;",
             [],
             False,
         )

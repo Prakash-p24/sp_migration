@@ -80,10 +80,15 @@ class MigrationPipeline:
         source_sql: str,
         source_dialect: str,
         target_dialect: str = "postgres",
-        max_sp: int = 2,
+        max_sp: int = None,
     ):
-        if max_sp < 1:
-            raise ValueError("max_sp must be at least 1.")
+        # Keep max_sp in the call signature for compatibility, but the request
+        # limit is intentionally disabled until its enforcement is implemented.
+        effective_max_sp = None
+        logger.info(
+            "Stored procedure limit max_sp=%s; limit enforcement is disabled.",
+            effective_max_sp,
+        )
         source = source_dialect.strip().lower()
         target = target_dialect.strip().lower()
         migration_id = create_migration_history(source, target, source_sql)
@@ -112,6 +117,9 @@ class MigrationPipeline:
             tree = path.parser_factory().parse(source_sql)
             stage = "ir_visitation"
             procedures = path.visitor_factory().visit(tree)
+            logger.info(
+                "Parsed %d stored procedure(s) from request.", len(procedures)
+            )
             for procedure in procedures:
                 procedure.header.target_dialect = target
             logger.info(
@@ -127,11 +135,11 @@ class MigrationPipeline:
                 raise ValueError(
                     "The SQL parsed successfully, but it does not contain a supported stored procedure."
                 )
-            if len(procedures) > max_sp:
-                raise ValueError(
-                    f"Request contains {len(procedures)} stored procedures, "
-                    f"which exceeds max_sp={max_sp}."
-                )
+            # if len(procedures) > max_sp:
+            #     raise ValueError(
+            #         f"Request contains {len(procedures)} stored procedures, "
+            #         f"which exceeds max_sp={max_sp}."
+            #     )
             formatter = output_formatter_registry.get(target)
             formatting_issues = []
             converted_parts = []
