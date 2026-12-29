@@ -97,11 +97,9 @@ class MSSQLProcedureConverter:
         object_id_cleanup_locations = self._collect_temp_object_id_cleanup_locations(
             node.body
         )
-        source_sql_for_cleanup = "\n".join(
-            statement.original_sql or "" for statement in node.body
-        )
+        executable_source_sql = self._collect_executable_source_sql(node.body)
         object_id_occurrences = len(
-            re.findall(r"\bOBJECT_ID\s*\(", source_sql_for_cleanup, re.IGNORECASE)
+            re.findall(r"\bOBJECT_ID\s*\(", executable_source_sql, re.IGNORECASE)
         )
         object_id_cleanup_only = bool(object_id_cleanup_locations) and (
             object_id_occurrences == len(object_id_cleanup_locations)
@@ -137,9 +135,7 @@ class MSSQLProcedureConverter:
             # The outer CREATE/ALTER PROCEDURE header is handled separately;
             # matching it against generic database rules causes false review
             # warnings for the procedure declaration itself.
-            source_sql="\n".join(
-                statement.original_sql or "" for statement in node.body
-            ),
+            source_sql=executable_source_sql,
         )
         self._inline_error_number_variables(node)
         if datatype_mappings is None:
@@ -673,6 +669,26 @@ class MSSQLProcedureConverter:
                 "message": (
                     "PostgreSQL has no SQL Server integer ERROR_NUMBER(); authentic "
                     "RETURNED_SQLSTATE is preserved in pg_sqlstate without hardcoded CASE mappings."
+                ),
+            })
+        if tx_metadata_report.get("has_error_severity"):
+            warnings.append({
+                "code": "ERROR_SEVERITY_SEMANTIC_DIFFERENCE",
+                "construct": "ERROR_SEVERITY()",
+                "category": "ERROR_HANDLING",
+                "message": (
+                    "SQL Server ERROR_SEVERITY() has no PostgreSQL equivalent (no NULL "
+                    "placeholder was generated); re-raised CATCH errors use RAISE EXCEPTION."
+                ),
+            })
+        if tx_metadata_report.get("has_error_state"):
+            warnings.append({
+                "code": "ERROR_STATE_SEMANTIC_DIFFERENCE",
+                "construct": "ERROR_STATE()",
+                "category": "ERROR_HANDLING",
+                "message": (
+                    "SQL Server ERROR_STATE() has no PostgreSQL equivalent (no NULL "
+                    "placeholder was generated)."
                 ),
             })
         for guard_source in action_plan.unapplied_required_guards:
@@ -2048,6 +2064,20 @@ class MSSQLProcedureConverter:
                 "location": loc,
             })
 
+        def statement_raises_exception(stmt: Statement) -> bool:
+            if stmt.statement_type == StatementKind.EXCEPTION:
+                rule = getattr(stmt, "parser_rule", None)
+                if rule == "Throw_statementContext":
+                    return True
+                if rule == "Raiseerror_statementContext":
+                    return bool(
+                        stmt.metadata.get("raiserror_raises_exception", False)
+                        and not stmt.metadata.get("raiserror_dynamic_severity", False)
+                    )
+            if stmt.statement_type == StatementKind.BLOCK and stmt.body:
+                return any(statement_raises_exception(child) for child in stmt.body)
+            return False
+
         def statement_terminates(stmt: Statement) -> bool:
             if stmt.statement_type == StatementKind.RETURN:
                 return True
@@ -2083,6 +2113,10 @@ class MSSQLProcedureConverter:
                     flattened.extend(item.body)
                 else:
                     flattened.append(item)
+            # Trailing RETURN after an unconditional THROW/RAISERROR is unreachable;
+            # strip trailing RETURN/TRANSACTION wrappers before checking propagation.
+            while flattened and flattened[-1].statement_type == StatementKind.RETURN:
+                flattened.pop()
             for item in reversed(flattened):
                 if (
                     item.statement_type == StatementKind.EXCEPTION
@@ -2416,13 +2450,16 @@ class MSSQLProcedureConverter:
                         if in_catch:
                             stmt.metadata["transaction_action"] = "omit_exception_rollback"
                         elif in_subtx:
-                            add_issue(
-                                "SUBTRANSACTION_TERMINATION_UNSUPPORTED",
-                                "ROLLBACK TRANSACTION",
-                                "PostgreSQL forbids explicit ROLLBACK inside a BEGIN ... EXCEPTION TRY subtransaction block.",
-                                stmt.location,
-                            )
-                            stmt.metadata["transaction_action"] = "incompatible"
+                            if any(statement_raises_exception(prev) for prev in stmts[:idx]):
+                                stmt.metadata["transaction_action"] = "omit_unreachable_rollback"
+                            else:
+                                add_issue(
+                                    "SUBTRANSACTION_TERMINATION_UNSUPPORTED",
+                                    "ROLLBACK TRANSACTION",
+                                    "PostgreSQL forbids explicit ROLLBACK inside a BEGIN ... EXCEPTION TRY subtransaction block.",
+                                    stmt.location,
+                                )
+                                stmt.metadata["transaction_action"] = "incompatible"
                         else:
                             if branch_terminates(trailing):
                                 stmt.metadata["transaction_action"] = "pending_rollback"
@@ -3227,6 +3264,44 @@ class MSSQLProcedureConverter:
             yield from cls._walk_statements(statement.body)
             yield from cls._walk_statements(statement.else_body)
             yield from cls._walk_statements(statement.attributes.get("catch_body", []))
+
+    @classmethod
+    def _collect_executable_source_sql(cls, statements: list[Statement]) -> str:
+        """Collect leaf statement SQL and branch conditions without container duplication."""
+        chunks: list[str] = []
+
+        def visit(items: list[Statement]) -> None:
+            for statement in items:
+                if statement.statement_type == StatementKind.IF:
+                    condition = str(statement.attributes.get("condition") or "").strip()
+                    if condition:
+                        chunks.append(condition)
+                    visit(statement.body)
+                    visit(statement.else_body)
+                elif statement.statement_type == StatementKind.LOOP:
+                    condition = str(statement.attributes.get("condition") or "").strip()
+                    if condition:
+                        chunks.append(condition)
+                    visit(statement.body)
+                elif statement.statement_type == StatementKind.BLOCK and statement.body:
+                    visit(statement.body)
+                elif (
+                    statement.statement_type == StatementKind.EXCEPTION
+                    and statement.attributes.get("handler_type") == "TRY_CATCH"
+                ):
+                    visit(statement.body)
+                    visit(statement.attributes.get("catch_body", []))
+                else:
+                    sql = str(
+                        statement.original_sql
+                        or statement.attributes.get("source_sql")
+                        or ""
+                    ).strip()
+                    if sql:
+                        chunks.append(sql)
+
+        visit(statements)
+        return "\n".join(chunks)
 
     @classmethod
     def _collect_error_handling_constructs(

@@ -111,3 +111,84 @@ def test_xact_state_function_mapping_is_registered_without_a_fake_value():
         in function_mapping[6]["handler_options"]
     )
     assert "target_value" not in function_mapping[6]["handler_options"]
+
+
+def test_catch_raiserror_with_error_number_and_severity_uses_sqlstate_without_null():
+    sql = """
+    CREATE PROCEDURE dbo.sp_catch_raiserror_diag
+    AS
+    BEGIN
+        BEGIN TRY
+            RAISERROR('Minimum salary cannot be negative.', 16, 1);
+        END TRY
+        BEGIN CATCH
+            DECLARE @ErrorNumber INT = ERROR_NUMBER();
+            DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+            DECLARE @ErrorLine INT = ERROR_LINE();
+            DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+            RAISERROR('Procedure failed. Error %d: %s at line %d', @ErrorSeverity, 1, @ErrorNumber, @ErrorMessage, @ErrorLine);
+            RETURN;
+        END CATCH;
+    END;
+    """
+    source_ir = MSSQLIRVisitor().visit(MSSQLParser().parse(sql))[0]
+    converted = MSSQLProcedureConverter().convert(source_ir)
+    warning_codes = {w.get("code") for w in converted.metadata.get("warnings", [])}
+    assert "ERROR_NUMBER_SEMANTIC_DIFFERENCE" in warning_codes
+    assert "ERROR_SEVERITY_SEMANTIC_DIFFERENCE" in warning_codes
+
+    pg_sql = PostgreSQLGenerator().generate(converted)
+    assert "CAST(NULL AS INT)" not in pg_sql
+    assert "CASE SQLSTATE" not in pg_sql
+    assert "RAISE NOTICE" not in pg_sql
+    assert "p_errorseverity" not in pg_sql
+    assert "SQLSTATE, p_errormessage, p_errorline" in pg_sql
+
+
+def test_catch_select_error_severity_and_state_before_throw_avoids_null_placeholder():
+    sql = """
+    CREATE PROCEDURE dbo.sp_catch_select_sev_state
+    AS
+    BEGIN
+        BEGIN TRY
+            THROW 50010, 'Failure', 1;
+        END TRY
+        BEGIN CATCH
+            SELECT
+                ERROR_NUMBER() AS ErrorNumber,
+                ERROR_SEVERITY() AS ErrorSeverity,
+                ERROR_STATE() AS ErrorState,
+                ERROR_MESSAGE() AS ErrorMessage;
+            THROW;
+        END CATCH;
+    END;
+    """
+    source_ir = MSSQLIRVisitor().visit(MSSQLParser().parse(sql))[0]
+    converted = MSSQLProcedureConverter().convert(source_ir)
+    warning_codes = {w.get("code") for w in converted.metadata.get("warnings", [])}
+    assert "ERROR_NUMBER_SEMANTIC_DIFFERENCE" in warning_codes
+    assert "ERROR_SEVERITY_SEMANTIC_DIFFERENCE" in warning_codes
+    assert "ERROR_STATE_SEMANTIC_DIFFERENCE" in warning_codes
+
+    pg_sql = PostgreSQLGenerator().generate(converted)
+    assert "CAST(NULL AS INT)" not in pg_sql
+    assert "mssql_error_severity=UNSUPPORTED_IN_POSTGRESQL" in pg_sql
+    assert "mssql_error_state=UNSUPPORTED_IN_POSTGRESQL" in pg_sql
+
+
+def test_row_number_window_mapping_emits_no_missing_function_warning():
+    sql = """
+    CREATE PROCEDURE dbo.sp_window_row_number
+    AS
+    BEGIN
+        SELECT EmployeeID, ROW_NUMBER() OVER (ORDER BY EmployeeID) AS rn
+        FROM dbo.Employees;
+    END;
+    """
+    source_ir = MSSQLIRVisitor().visit(MSSQLParser().parse(sql))[0]
+    converted = MSSQLProcedureConverter().convert(source_ir)
+    assert not any(
+        w.get("code") == "FUNCTION_MAPPING_NOT_FOUND"
+        and w.get("function_name", "").upper() == "ROW_NUMBER"
+        for w in converted.metadata.get("warnings", [])
+    )

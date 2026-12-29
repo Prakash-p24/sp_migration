@@ -1293,6 +1293,7 @@ MAPPINGS = [
     ('CTE', 'recursive cycle detection', 'cycle detection strategy', 'PATTERN', 'recursive_cycle_handler', 90, {}),
     ('WINDOW', 'OVER(PARTITION BY)', 'OVER(PARTITION BY)', 'PATTERN', 'partition_handler', 100, {}),
     ('WINDOW', 'ROWS BETWEEN', 'ROWS BETWEEN', 'PATTERN', 'window_frame_handler', 100, {}),
+    ('WINDOW', 'ROW_NUMBER()', 'ROW_NUMBER()', 'EXACT', None, 100, {}),
     ('WINDOW', 'RANK()', 'RANK()', 'EXACT', None, 100, {}),
     ('WINDOW', 'DENSE_RANK()', 'DENSE_RANK()', 'EXACT', None, 100, {}),
     ('WINDOW', 'NTILE()', 'NTILE()', 'PATTERN', None, 100, {}),

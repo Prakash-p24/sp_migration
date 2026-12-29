@@ -908,12 +908,16 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
     err_num_re = re.compile(r"\bERROR_NUMBER\s*\(\s*\)", re.IGNORECASE)
     err_line_re = re.compile(r"\bERROR_LINE\s*\(\s*\)", re.IGNORECASE)
     err_msg_re = re.compile(r"\bERROR_MESSAGE\s*\(\s*\)", re.IGNORECASE)
+    err_sev_re = re.compile(r"\bERROR_SEVERITY\s*\(\s*\)", re.IGNORECASE)
+    err_state_re = re.compile(r"\bERROR_STATE\s*\(\s*\)", re.IGNORECASE)
     assign_re = re.compile(
         r"^\s*SET\s+@([A-Za-z_][\w$]*)\s*=\s*(.+?)\s*;?\s*$",
         re.IGNORECASE | re.DOTALL,
     )
 
     unsupported_tx_vars: dict[str, str] = {}
+    unsupported_error_vars: dict[str, str] = {}
+    tentative_error_assignments: list[tuple[str, Statement]] = []
     error_line_vars: set[str] = set()
     error_message_vars: set[str] = set()
     report = {
@@ -921,6 +925,8 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
         "has_catch_xact_state_metadata": False,
         "has_error_line": False,
         "has_catch_error_number": False,
+        "has_error_severity": False,
+        "has_error_state": False,
     }
 
     def match_tx_construct(expr: str, in_catch: bool) -> str | None:
@@ -929,6 +935,26 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
             return "@@TRANCOUNT"
         if in_catch and re.fullmatch(r"XACT_STATE\s*\(\s*\)", cleaned, re.IGNORECASE):
             return "XACT_STATE()"
+        return None
+
+    def match_unavailable_error_construct(expr: str, in_catch: bool) -> str | None:
+        if not in_catch:
+            return None
+        cleaned = expr.strip().rstrip(";").strip()
+        if re.fullmatch(r"ERROR_SEVERITY\s*\(\s*\)", cleaned, re.IGNORECASE):
+            return "ERROR_SEVERITY()"
+        if re.fullmatch(r"ERROR_STATE\s*\(\s*\)", cleaned, re.IGNORECASE):
+            return "ERROR_STATE()"
+        return None
+
+    def resolve_unavailable_error_construct(expr: str, in_catch: bool) -> str | None:
+        direct = match_unavailable_error_construct(expr, in_catch)
+        if direct:
+            return direct
+        if in_catch:
+            var_match = re.fullmatch(r"@([A-Za-z_][\w$]*)", expr.strip())
+            if var_match:
+                return unsupported_error_vars.get(var_match.group(1).casefold())
         return None
 
     def expr_unsupported_construct(expr: str, in_catch: bool) -> str | None:
@@ -1010,6 +1036,71 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
                         }
                     if in_catch and err_msg_re.search(rhs):
                         error_message_vars.add(var_name.casefold())
+                    unavailable_err = match_unavailable_error_construct(rhs, in_catch=in_catch)
+                    if unavailable_err:
+                        unsupported_error_vars[var_name.casefold()] = unavailable_err
+                        stmt.metadata = {
+                            **stmt.metadata,
+                            "omitted_tx_metadata_comment": (
+                                f"-- Unsupported SQL Server {unavailable_err} assignment "
+                                f"(@{var_name} := {unavailable_err}) omitted: PostgreSQL has no equivalent."
+                            ),
+                            "postgres_sql": "",
+                        }
+                        tentative_error_assignments.append((var_name.casefold(), stmt))
+                        if unavailable_err == "ERROR_SEVERITY()":
+                            report["has_error_severity"] = True
+                        else:
+                            report["has_error_state"] = True
+                        continue
+
+            if (
+                in_catch
+                and getattr(stmt, "parser_rule", None) == "Raiseerror_statementContext"
+            ):
+                sev_raw = str(stmt.attributes.get("raiserror_severity") or "").strip()
+                sev_construct = resolve_unavailable_error_construct(sev_raw, in_catch=True)
+                if sev_construct:
+                    stmt.metadata = {
+                        **stmt.metadata,
+                        "raiserror_unavailable_severity": True,
+                    }
+                    if sev_construct == "ERROR_SEVERITY()":
+                        report["has_error_severity"] = True
+                    else:
+                        report["has_error_state"] = True
+                state_raw = str(stmt.attributes.get("raiserror_state") or "").strip()
+                state_construct = resolve_unavailable_error_construct(state_raw, in_catch=True)
+                if state_construct:
+                    stmt.metadata = {
+                        **stmt.metadata,
+                        "raiserror_unavailable_state": True,
+                    }
+                    if state_construct == "ERROR_SEVERITY()":
+                        report["has_error_severity"] = True
+                    else:
+                        report["has_error_state"] = True
+                arg_unavail: dict[int, str] = {}
+                for idx_arg, raw_arg in enumerate(stmt.attributes.get("raiserror_args", []) or []):
+                    arg_s = str(raw_arg).strip()
+                    if re.fullmatch(r"ERROR_NUMBER\s*\(\s*\)", arg_s, re.IGNORECASE):
+                        stmt.metadata = {
+                            **stmt.metadata,
+                            "raiserror_catch_error_number": True,
+                        }
+                        report["has_catch_error_number"] = True
+                    arg_construct = resolve_unavailable_error_construct(arg_s, in_catch=True)
+                    if arg_construct:
+                        arg_unavail[idx_arg] = arg_construct
+                        if arg_construct == "ERROR_SEVERITY()":
+                            report["has_error_severity"] = True
+                        else:
+                            report["has_error_state"] = True
+                if arg_unavail:
+                    stmt.metadata = {
+                        **stmt.metadata,
+                        "raiserror_arg_unavailable_map": arg_unavail,
+                    }
 
             if stmt.statement_type == StatementKind.SELECT:
                 cols = stmt.attributes.get("columns", [])
@@ -1040,6 +1131,16 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
                             report["has_error_line"] = True
                         elif err_msg_re.search(stripped) or (var_ref and var_ref in error_message_vars):
                             col["diag_role"] = "error_message"
+                        elif err_sev_re.search(stripped) or (
+                            var_ref and unsupported_error_vars.get(var_ref) == "ERROR_SEVERITY()"
+                        ):
+                            col["diag_role"] = "error_severity"
+                            report["has_error_severity"] = True
+                        elif err_state_re.search(stripped) or (
+                            var_ref and unsupported_error_vars.get(var_ref) == "ERROR_STATE()"
+                        ):
+                            col["diag_role"] = "error_state"
+                            report["has_error_state"] = True
 
                     construct = expr_unsupported_construct(raw_expr, in_catch) if raw_expr else None
                     if construct:
@@ -1117,8 +1218,8 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
 
     process_list(statements, in_catch=False, before_throw=False)
 
-    # Pass 3: prune declarations of unsupported_tx_vars that are no longer referenced anywhere active
-    if unsupported_tx_vars and declarations is not None:
+    # Pass 3: prune declarations of unsupported variables that are no longer referenced anywhere active
+    if (unsupported_tx_vars or unsupported_error_vars) and declarations is not None:
         referenced_vars: set[str] = set()
         var_ref_re = re.compile(r"(?<![\w$@#])@([A-Za-z_][\w$]*)(?![\w$])")
 
@@ -1131,7 +1232,26 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
                     continue
                 if st.statement_type == StatementKind.DECLARE:
                     continue
-                if st.statement_type not in {
+                if getattr(st, "parser_rule", None) == "Raiseerror_statementContext" and (
+                    st.metadata.get("raiserror_unavailable_severity")
+                    or st.metadata.get("raiserror_unavailable_state")
+                    or st.metadata.get("raiserror_arg_unavailable_map")
+                ):
+                    if not st.metadata.get("raiserror_unavailable_severity"):
+                        sev_text = st.attributes.get("raiserror_severity")
+                        if isinstance(sev_text, str):
+                            for m in var_ref_re.finditer(sev_text):
+                                referenced_vars.add(m.group(1).casefold())
+                    msg_text = st.attributes.get("raiserror_message")
+                    if isinstance(msg_text, str):
+                        for m in var_ref_re.finditer(msg_text):
+                            referenced_vars.add(m.group(1).casefold())
+                    unavail_map = st.metadata.get("raiserror_arg_unavailable_map") or {}
+                    for idx_arg, raw_arg in enumerate(st.attributes.get("raiserror_args", []) or []):
+                        if idx_arg not in unavail_map and isinstance(raw_arg, str):
+                            for m in var_ref_re.finditer(raw_arg):
+                                referenced_vars.add(m.group(1).casefold())
+                elif st.statement_type not in {
                     StatementKind.BLOCK,
                     StatementKind.EXCEPTION,
                     StatementKind.IF,
@@ -1164,8 +1284,13 @@ def handle_unsupported_transaction_metadata(statements, declarations=None) -> di
                     collect_active_refs(st.attributes["catch_body"])
 
         collect_active_refs(statements)
+        for err_var, err_stmt in tentative_error_assignments:
+            if err_var in referenced_vars:
+                err_stmt.metadata.pop("omitted_tx_metadata_comment", None)
+                err_stmt.metadata.pop("postgres_sql", None)
         dead_vars = {
-            v for v in unsupported_tx_vars if v not in referenced_vars
+            v for v in (set(unsupported_tx_vars) | set(unsupported_error_vars))
+            if v not in referenced_vars
         }
         if dead_vars:
             declarations[:] = [

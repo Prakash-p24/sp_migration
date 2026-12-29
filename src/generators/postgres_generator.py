@@ -217,13 +217,21 @@ class PostgreSQLGenerator(BaseGenerator):
                 )
             )
         # PostgreSQL requires every input-capable parameter after a defaulted
-        # parameter to also have a default. Keep required inputs first.
+        # parameter to also have a default. INOUT parameters render with
+        # DEFAULT NULL when no explicit default is provided, so only keep
+        # truly non-defaulted IN/OUT parameters ahead of defaulted ones.
+        def _has_effective_default(parameter: ProcedureParameter) -> bool:
+            return (
+                parameter.default_value is not None
+                or parameter.mode.upper() == "INOUT"
+            )
+
         node.parameters = [
             parameter for parameter in node.parameters
-            if parameter.default_value is None
+            if not _has_effective_default(parameter)
         ] + [
             parameter for parameter in node.parameters
-            if parameter.default_value is not None
+            if _has_effective_default(parameter)
         ]
         self._variable_names = build_variable_name_map(
             node.parameters, node.declarations
@@ -634,11 +642,18 @@ class PostgreSQLGenerator(BaseGenerator):
                 "the source expression cannot be used as a PostgreSQL fallback." + detail
             )
         if isinstance(statement, UnsupportedStatement):
+            comment_line = statement.metadata.get("raiserror_diagnostic_comment")
             if statement.metadata.get("catch_diagnostic_selects"):
-                return self._render_throw_with_diagnostics(statement, indent)
+                lines = self._render_throw_with_diagnostics(statement, indent)
+                if comment_line:
+                    lines.insert(0, "    " * indent + str(comment_line))
+                return lines
             translated = statement.metadata.get("postgres_sql")
             if translated is not None:
-                return self._format_sql_statement(translated, "    " * indent)
+                lines = self._format_sql_statement(translated, "    " * indent)
+                if comment_line:
+                    lines.insert(0, "    " * indent + str(comment_line))
+                return lines
             rule = statement.parser_rule or statement.statement_type.value
             raise PostgreSQLGenerationError(
                 f"Cannot generate PostgreSQL for unsupported MSSQL syntax ({rule}) "
@@ -908,9 +923,12 @@ class PostgreSQLGenerator(BaseGenerator):
             catch_lines = self._render_statements(
                 catch_body, indent + 1, True, in_subtransaction=True
             )
-            result.extend(catch_lines or ["    " * (indent + 1) + "NULL;"])
             if statement.metadata.get("propagate_caller_rollback"):
-                result.append("    " * (indent + 1) + "RAISE;")
+                if catch_lines and catch_lines[-1].strip().upper() == "RETURN;":
+                    catch_lines.insert(-1, "    " * (indent + 1) + "RAISE;")
+                else:
+                    catch_lines.append("    " * (indent + 1) + "RAISE;")
+            result.extend(catch_lines or ["    " * (indent + 1) + "NULL;"])
             result.append(pad + "END;")
             if statement.metadata.get("emit_post_try_commit") and not in_subtransaction:
                 result.append(pad + "COMMIT;")
@@ -3139,6 +3157,10 @@ class PostgreSQLGenerator(BaseGenerator):
             return (
                 "-- ROLLBACK omitted; propagating exception aborts the caller transaction"
             )
+        if transaction_action == "omit_unreachable_rollback":
+            return (
+                "-- Unreachable ROLLBACK omitted after preceding exception-raising statement in TRY"
+            )
         if transaction_action == "raise_subtx_rollback":
             return "RAISE SQLSTATE 'PTX01'"
         if transaction_action == "commit":
@@ -3328,6 +3350,12 @@ class PostgreSQLGenerator(BaseGenerator):
                     static_notes.append(
                         "mssql_error_number=UNSUPPORTED_IN_POSTGRESQL (see pg_sqlstate)"
                     )
+                    continue
+                if role == "error_severity":
+                    static_notes.append("mssql_error_severity=UNSUPPORTED_IN_POSTGRESQL")
+                    continue
+                if role == "error_state":
+                    static_notes.append("mssql_error_state=UNSUPPORTED_IN_POSTGRESQL")
                     continue
                 if role == "error_message":
                     continue

@@ -450,25 +450,54 @@ class MSSQLStatementConverter:
             return False
 
         severity_raw = str(attrs.get("raiserror_severity") or "").strip()
-        if not re.fullmatch(r"\d+", severity_raw):
-            return False
-        severity = int(severity_raw)
+        unavailable_severity = bool(source.metadata.get("raiserror_unavailable_severity")) or bool(
+            re.fullmatch(r"(?:ERROR_SEVERITY|ERROR_STATE)\s*\(\s*\)", severity_raw, re.IGNORECASE)
+        )
         notice_max = int(options.get("notice_max_severity", 10))
         exc_min = int(options.get("exception_min_severity", 11))
         exc_max = int(options.get("exception_max_severity", 18))
-        if severity <= notice_max:
-            target_cmd = notice_target.strip()
-            raises_exception = False
-        elif exc_min <= severity <= exc_max:
+        dynamic_severity_expr: str | None = None
+        if unavailable_severity:
             target_cmd = exception_target.strip()
             raises_exception = True
+        elif re.fullmatch(r"\d+", severity_raw):
+            severity = int(severity_raw)
+            if severity <= notice_max:
+                target_cmd = notice_target.strip()
+                raises_exception = False
+            elif exc_min <= severity <= exc_max:
+                target_cmd = exception_target.strip()
+                raises_exception = True
+            else:
+                return False
         else:
-            return False
+            if not severity_raw:
+                return False
+            dynamic_severity_expr = self._translate_scalar_fragment(severity_raw, converted)
+            if dynamic_severity_expr is None:
+                return converted.metadata.get("conversion_status") == "unsupported"
+            target_cmd = exception_target.strip()
+            raises_exception = True
 
         raw_args = attrs.get("raiserror_args", [])
+        arg_unavailable_map = source.metadata.get("raiserror_arg_unavailable_map") or {}
+        catch_error_number_in_args = bool(source.metadata.get("raiserror_catch_error_number"))
+        used_sqlstate_for_error_number = False
         translated_args: list[str] = []
-        for arg in raw_args:
-            translated_arg = self._translate_scalar_fragment(str(arg), converted)
+        for idx, arg in enumerate(raw_args):
+            arg_text = str(arg).strip()
+            if idx in arg_unavailable_map or re.fullmatch(
+                r"(?:ERROR_SEVERITY|ERROR_STATE)\s*\(\s*\)", arg_text, re.IGNORECASE
+            ):
+                translated_args.append("'UNSUPPORTED_IN_POSTGRESQL'")
+                continue
+            if catch_error_number_in_args and re.fullmatch(
+                r"ERROR_NUMBER\s*\(\s*\)", arg_text, re.IGNORECASE
+            ):
+                translated_args.append("SQLSTATE")
+                used_sqlstate_for_error_number = True
+                continue
+            translated_arg = self._translate_scalar_fragment(arg_text, converted)
             if translated_arg is None:
                 return converted.metadata.get("conversion_status") == "unsupported"
             translated_args.append(translated_arg)
@@ -504,10 +533,10 @@ class MSSQLStatementConverter:
             if placeholder_count != len(translated_args):
                 return False
             escaped_format = pg_format.replace("'", "''")
-            postgres_sql = (
-                f"{target_cmd} '{escaped_format}', {', '.join(translated_args)}"
+            payload = (
+                f"'{escaped_format}', {', '.join(translated_args)}"
                 if translated_args
-                else f"{target_cmd} '{escaped_format}'"
+                else f"'{escaped_format}'"
             )
         else:
             if translated_args:
@@ -515,13 +544,40 @@ class MSSQLStatementConverter:
             translated_msg = self._translate_scalar_fragment(msg, converted)
             if translated_msg is None:
                 return converted.metadata.get("conversion_status") == "unsupported"
-            postgres_sql = f"{target_cmd} '{placeholder}', {translated_msg}"
+            payload = f"'{placeholder}', {translated_msg}"
 
+        if dynamic_severity_expr is not None:
+            postgres_sql = (
+                f"IF ({dynamic_severity_expr}) IS NULL "
+                f"OR (({dynamic_severity_expr}) BETWEEN {exc_min} AND {exc_max}) THEN\n"
+                f"    {exception_target.strip()} {payload};\n"
+                f"ELSE\n"
+                f"    {notice_target.strip()} {payload};\n"
+                f"END IF"
+            )
+        else:
+            postgres_sql = f"{target_cmd} {payload}"
+
+        diagnostic_notes: list[str] = []
+        if unavailable_severity:
+            diagnostic_notes.append(
+                "ERROR_SEVERITY() has no PostgreSQL equivalent; defaulting to RAISE EXCEPTION"
+            )
+        if used_sqlstate_for_error_number:
+            diagnostic_notes.append(
+                "using PostgreSQL SQLSTATE because integer ERROR_NUMBER() has no exact equivalent"
+            )
         converted.metadata = {
             **converted.metadata,
             "conversion_status": "mapped_by_database_handler",
             "postgres_sql": postgres_sql,
             "raiserror_raises_exception": raises_exception,
+            "raiserror_dynamic_severity": dynamic_severity_expr is not None,
+            **(
+                {"raiserror_diagnostic_comment": "-- Note: " + "; ".join(diagnostic_notes) + "."}
+                if diagnostic_notes
+                else {}
+            ),
         }
         return True
 
