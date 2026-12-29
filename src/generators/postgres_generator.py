@@ -15,7 +15,11 @@ from src.converters.mssql_to_postgres.dynamic_sql import (
     split_sql_commas,
 )
 from src.converters.mssql_to_postgres.json_handler import OpenJsonRenderer
+from src.converters.mssql_to_postgres.function_handlers import (
+    render_identity_assignment,
+)
 from src.converters.mssql_to_postgres.statement_handlers import (
+    get_sequence_value_config,
     statement_produces_result_cursor,
 )
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
@@ -137,6 +141,7 @@ class PostgreSQLGenerator(BaseGenerator):
             for warning in conversion_warnings
             if warning.get("code") in {
                 "TYPE_MAPPING_NOT_FOUND",
+                "TVP_TYPE_METADATA_NOT_FOUND",
                 "NO_DATA_TYPE_MAPPINGS_FOUND",
                 "TABLE_VARIABLE_REQUIRES_REVIEW",
                 "STATEMENT_NOT_MAPPED",
@@ -212,13 +217,21 @@ class PostgreSQLGenerator(BaseGenerator):
                 )
             )
         # PostgreSQL requires every input-capable parameter after a defaulted
-        # parameter to also have a default. Keep required inputs first.
+        # parameter to also have a default. INOUT parameters render with
+        # DEFAULT NULL when no explicit default is provided, so only keep
+        # truly non-defaulted IN/OUT parameters ahead of defaulted ones.
+        def _has_effective_default(parameter: ProcedureParameter) -> bool:
+            return (
+                parameter.default_value is not None
+                or parameter.mode.upper() == "INOUT"
+            )
+
         node.parameters = [
             parameter for parameter in node.parameters
-            if parameter.default_value is None
+            if not _has_effective_default(parameter)
         ] + [
             parameter for parameter in node.parameters
-            if parameter.default_value is not None
+            if _has_effective_default(parameter)
         ]
         self._variable_names = build_variable_name_map(
             node.parameters, node.declarations
@@ -232,9 +245,9 @@ class PostgreSQLGenerator(BaseGenerator):
             for key, value in self._function_handler_options.items()
         }
         for key, value in self._function_handler_options.items():
-            if key.casefold() in {"format", "try_convert", "try_cast"} and isinstance(value, dict):
+            if key.casefold() in {"format", "try_convert", "try_cast", "hashbytes"} and isinstance(value, dict):
                 value.setdefault("variable_types", self._variable_types)
-                if key.casefold() in {"try_convert", "try_cast"}:
+                if key.casefold() in {"try_convert", "try_cast", "hashbytes"}:
                     value.setdefault(
                         "source_variable_types",
                         available_mappings.get("source_variable_types", {}),
@@ -295,13 +308,43 @@ class PostgreSQLGenerator(BaseGenerator):
             and isinstance(statement.attributes.get("dynamic_sql_exec"), dict)
             for statement in self._walk_statements(node.body)
         )
+        insert_exec_rule = self._syntax_metadata.get("INSERT EXEC", {})
+        insert_exec_opts = (
+            insert_exec_rule.get("handler_options", {})
+            if isinstance(insert_exec_rule, dict)
+            else {}
+        )
+        base_exec_cursor = str(
+            (insert_exec_opts or {}).get("cursor_variable_name") or "v_exec_cursor"
+        )
+        base_exec_row = str(
+            (insert_exec_opts or {}).get("row_variable_name") or "v_exec_row"
+        )
+        self._exec_cursor_name = base_exec_cursor
+        suffix = 2
+        while self._exec_cursor_name.casefold() in used_names:
+            self._exec_cursor_name = f"{base_exec_cursor}_{suffix}"
+            suffix += 1
+        used_names.add(self._exec_cursor_name.casefold())
+        self._exec_row_name = base_exec_row
+        suffix = 2
+        while self._exec_row_name.casefold() in used_names:
+            self._exec_row_name = f"{base_exec_row}_{suffix}"
+            suffix += 1
+        used_names.add(self._exec_row_name.casefold())
+        self._has_insert_exec = any(
+            statement.statement_type == StatementKind.INSERT
+            and isinstance(statement.attributes.get("exec_call"), dict)
+            for statement in self._walk_statements(node.body)
+        )
 
         self._validate_parameter_defaults(node.parameters)
         parameters = [self._render_parameter(item) for item in node.parameters]
         signature = ",\n    ".join(parameters)
         procedure_name = self._qualified_name(node.header.schema, node.header.procedure_name)
 
-        lines = [f"CREATE OR REPLACE PROCEDURE {procedure_name}("]
+        tvp_ddl_lines = self._render_tvp_type_definitions(node)
+        lines = [*tvp_ddl_lines, f"CREATE OR REPLACE PROCEDURE {procedure_name}("]
         if signature:
             lines.append(f"    {signature}")
         lines.extend([")", "LANGUAGE plpgsql", "AS $sp_migration$"])
@@ -429,6 +472,56 @@ class PostgreSQLGenerator(BaseGenerator):
             )
         return self._quote(name.lower())
 
+    def _render_tvp_type_definitions(self, node: Procedure) -> list[str]:
+        """Emit idempotent CREATE TYPE composite DDL blocks from authentic TVP definitions."""
+        tvp_rule = self._syntax_metadata.get("TABLE-VALUED PARAMETER (TVP)", {})
+        tvp_opts = (
+            tvp_rule.get("handler_options", {})
+            if isinstance(tvp_rule, dict)
+            else {}
+        )
+        if not isinstance(tvp_rule, dict) or not tvp_opts.get("emit_composite_type_ddl"):
+            return []
+        dollar_tag = str(tvp_opts.get("type_dollar_tag") or "$sp_tvp$")
+        if not re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*\$", dollar_tag):
+            dollar_tag = "$sp_tvp$"
+
+        def sql_literal(val: str) -> str:
+            return "'" + str(val).replace("'", "''") + "'"
+
+        blocks: list[str] = []
+        seen_types: set[str] = set()
+        for parameter in node.parameters:
+            type_def = parameter.metadata.get("tvp_type_definition")
+            if not isinstance(type_def, dict):
+                continue
+            qualified_type = str(type_def.get("qualified_type") or "").strip()
+            columns = type_def.get("columns") or []
+            if not qualified_type or not columns or qualified_type.casefold() in seen_types:
+                continue
+            seen_types.add(qualified_type.casefold())
+
+            rendered_cols = [
+                f"            {self._quote(str(col['pg_name'])) if col.get('quoted') else str(col['pg_name'])} {col['data_type']}"
+                for col in columns
+            ]
+            cols_sql = ",\n".join(rendered_cols)
+            blocks.extend([
+                f"DO {dollar_tag}",
+                "BEGIN",
+                f"    IF to_regtype({sql_literal(qualified_type)}) IS NULL THEN",
+                f"        CREATE TYPE {qualified_type} AS (",
+                cols_sql,
+                "        );",
+                "    END IF;",
+                "EXCEPTION",
+                "    WHEN duplicate_object THEN NULL;",
+                "END;",
+                f"{dollar_tag};",
+                "",
+            ])
+        return blocks
+
     def _render_parameter(self, parameter) -> str:
         mode = parameter.mode.upper()
         if mode not in {"IN", "OUT", "INOUT"}:
@@ -474,6 +567,9 @@ class PostgreSQLGenerator(BaseGenerator):
         declarations = []
         if self._has_dynamic_insert_exec:
             declarations.append("    " * indent + f"{self._quote(self._dynamic_sql_row_name)} RECORD;")
+        if self._has_insert_exec:
+            declarations.append("    " * indent + f"{self._quote(self._exec_cursor_name)} refcursor;")
+            declarations.append("    " * indent + f"{self._quote(self._exec_row_name)} RECORD;")
         if self._diag_sqlstate_var:
             declarations.append("    " * indent + f"{self._quote(self._diag_sqlstate_var)} TEXT;")
         if self._diag_message_var:
@@ -546,11 +642,18 @@ class PostgreSQLGenerator(BaseGenerator):
                 "the source expression cannot be used as a PostgreSQL fallback." + detail
             )
         if isinstance(statement, UnsupportedStatement):
+            comment_line = statement.metadata.get("raiserror_diagnostic_comment")
             if statement.metadata.get("catch_diagnostic_selects"):
-                return self._render_throw_with_diagnostics(statement, indent)
+                lines = self._render_throw_with_diagnostics(statement, indent)
+                if comment_line:
+                    lines.insert(0, "    " * indent + str(comment_line))
+                return lines
             translated = statement.metadata.get("postgres_sql")
             if translated is not None:
-                return self._format_sql_statement(translated, "    " * indent)
+                lines = self._format_sql_statement(translated, "    " * indent)
+                if comment_line:
+                    lines.insert(0, "    " * indent + str(comment_line))
+                return lines
             rule = statement.parser_rule or statement.statement_type.value
             raise PostgreSQLGenerationError(
                 f"Cannot generate PostgreSQL for unsupported MSSQL syntax ({rule}) "
@@ -642,6 +745,8 @@ class PostgreSQLGenerator(BaseGenerator):
         if kind == StatementKind.INSERT:
             if isinstance(attrs.get("dynamic_sql_exec"), dict):
                 return self._render_insert_exec_sp_executesql(attrs, pad)
+            if isinstance(attrs.get("exec_call"), dict):
+                return self._render_insert_exec_call(attrs, pad)
             if isinstance(attrs.get("output_into"), dict):
                 sql = self._render_output_into(statement)
             else:
@@ -743,6 +848,25 @@ class PostgreSQLGenerator(BaseGenerator):
             result.extend(handler_lines)
             result.append(pad + "END;")
             return result
+        if kind == StatementKind.EXCEPTION and attrs.get("handler_type") == "ERROR_STATUS_GUARD":
+            exception_clause = str(
+                attrs.get("exception_clause") or "EXCEPTION WHEN OTHERS THEN"
+            )
+            catch_body = attrs.get("catch_body", [])
+            result = [pad + "BEGIN"]
+            result.extend(
+                self._render_statements(
+                    statement.body, indent + 1, False, in_subtransaction=True
+                )
+                or ["    " * (indent + 1) + "NULL;"]
+            )
+            result.append(pad + exception_clause)
+            catch_lines = self._render_statements(
+                catch_body, indent + 1, True, in_subtransaction=True
+            )
+            result.extend(catch_lines or ["    " * (indent + 1) + "NULL;"])
+            result.append(pad + "END;")
+            return result
         if kind == StatementKind.EXCEPTION and attrs.get("handler_type") == "TRY_CATCH":
             try_catch_rule = self._syntax_metadata.get("TRY...CATCH", {})
             if (
@@ -799,9 +923,12 @@ class PostgreSQLGenerator(BaseGenerator):
             catch_lines = self._render_statements(
                 catch_body, indent + 1, True, in_subtransaction=True
             )
-            result.extend(catch_lines or ["    " * (indent + 1) + "NULL;"])
             if statement.metadata.get("propagate_caller_rollback"):
-                result.append("    " * (indent + 1) + "RAISE;")
+                if catch_lines and catch_lines[-1].strip().upper() == "RETURN;":
+                    catch_lines.insert(-1, "    " * (indent + 1) + "RAISE;")
+                else:
+                    catch_lines.append("    " * (indent + 1) + "RAISE;")
+            result.extend(catch_lines or ["    " * (indent + 1) + "NULL;"])
             result.append(pad + "END;")
             if statement.metadata.get("emit_post_try_commit") and not in_subtransaction:
                 result.append(pad + "COMMIT;")
@@ -810,9 +937,31 @@ class PostgreSQLGenerator(BaseGenerator):
             omitted_comment = statement.metadata.get("omitted_tx_metadata_comment")
             if omitted_comment:
                 return [pad + str(omitted_comment)]
+            identity_assignment = statement.metadata.get("identity_assignment")
+            if isinstance(identity_assignment, dict):
+                return render_identity_assignment(
+                    identity_assignment,
+                    pad,
+                    exp,
+                    self._format_sql_statement,
+                    PostgreSQLGenerationError,
+                )
             mapped_sql = statement.metadata.get("postgres_sql")
             if mapped_sql is not None:
                 rendered_assign = self._format_sql_statement(mapped_sql, pad)
+                prefix_statements = statement.metadata.get("postgres_prefix_statements")
+                if isinstance(prefix_statements, list) and prefix_statements:
+                    if inside_exception_block or in_subtransaction:
+                        raise PostgreSQLGenerationError(
+                            "Transaction pre-statement cannot execute inside a "
+                            f"PL/pgSQL EXCEPTION subtransaction: {mapped_sql}"
+                        )
+                    prefix_lines: list[str] = []
+                    for pre_sql in prefix_statements:
+                        prefix_lines.extend(
+                            self._format_sql_statement(str(pre_sql), pad)
+                        )
+                    rendered_assign = [*prefix_lines, *rendered_assign]
                 if statement.metadata.get("pg_context_line_comment"):
                     rendered_assign.insert(
                         0,
@@ -1904,7 +2053,11 @@ class PostgreSQLGenerator(BaseGenerator):
                 f"{operation} OUTPUT INTO cannot be combined with another RETURNING clause."
             )
 
-        target_sql = self._fragment(target_source)
+        target_sql = (
+            self._fragment(target_source)
+            if target_variable
+            else self._identifier_path(target_source)
+        )
         if destination_columns:
             if declaration is not None:
                 rendered_columns = []
@@ -2297,9 +2450,71 @@ class PostgreSQLGenerator(BaseGenerator):
                 )
             )
             return insert_prefix + query_sql
+        if re.search(r"\bNEXT\s+VALUE\s+FOR\b", str(values), re.IGNORECASE):
+            raise PostgreSQLGenerationError(
+                "Could not safely translate SQL Server NEXT VALUE FOR expression in INSERT."
+            )
         return (
             insert_prefix + self._fragment(str(values))
         )
+
+    def _build_row_loop_insert_sql(self, attrs: dict, row_variable: str, context_label: str) -> str:
+        """Build an INSERT ... VALUES (row.col, ...) statement for row-loop cursor/EXECUTE fetches."""
+        table = self._render_table(attrs.get("table"))
+        columns_raw = attrs.get("columns")
+        if not columns_raw:
+            raise PostgreSQLGenerationError(
+                f"{context_label} requires an explicit target column list."
+            )
+        columns = [
+            item.strip().strip("[]\"`")
+            for item in split_sql_commas(str(columns_raw).strip().strip("()"))
+            if item.strip()
+        ]
+        if not columns:
+            raise PostgreSQLGenerationError("INSERT ... EXEC target column list is empty.")
+        row_values = ", ".join(
+            f"{self._quote(row_variable)}.{self._identifier_path(column)}"
+            for column in columns
+        )
+        sql = f"INSERT INTO {table} {self._render_insert_columns(str(columns_raw))} VALUES ({row_values})"
+        insert_clause = attrs.get("insert_clause")
+        if insert_clause:
+            sql = self._inject_insert_clause(sql, str(insert_clause))
+        return sql
+
+    def _render_insert_exec_call(self, attrs: dict, pad: str) -> list[str]:
+        """Render INSERT INTO tbl (...) EXEC proc using DB-configured CALL + refcursor loop."""
+        insert_exec_rule = self._syntax_metadata.get("INSERT EXEC", {})
+        if not isinstance(insert_exec_rule, dict) or not insert_exec_rule.get("auto_convert"):
+            raise PostgreSQLGenerationError(
+                "INSERT ... EXEC requires an enabled database mapping rule for INSERT EXEC."
+            )
+        opts = insert_exec_rule.get("handler_options", {})
+        if not isinstance(opts, dict):
+            opts = {}
+        cursor_var = self._quote(self._exec_cursor_name)
+        row_var = self._exec_row_name
+        cursor_param = str(opts.get("cursor_parameter_name") or "p_migration_result_2").strip()
+        fetch_direction = str(opts.get("fetch_direction") or "NEXT").strip().upper()
+        call_sql = self._render_structured_call(
+            attrs["exec_call"],
+            extra_cursor_arg=cursor_var,
+            extra_cursor_param=cursor_param,
+        )
+        insert_sql = self._build_row_loop_insert_sql(
+            attrs, row_var, "INSERT ... EXEC"
+        )
+        return [
+            pad + f"{call_sql};",
+            pad + "LOOP",
+            pad + "    " + f"FETCH {fetch_direction} FROM {cursor_var} INTO {self._quote(row_var)};",
+            pad + "    " + "EXIT WHEN NOT FOUND;",
+            *self._format_sql_statement(insert_sql, pad + "    "),
+            pad + "END LOOP;",
+            pad + f"CLOSE {cursor_var};",
+            pad + f"{cursor_var} := NULL;",
+        ]
 
     def _render_insert_exec_sp_executesql(self, attrs: dict, pad: str) -> list[str]:
         """Render parameterized INSERT ... EXEC sp_executesql using a record loop."""
@@ -2332,29 +2547,15 @@ class PostgreSQLGenerator(BaseGenerator):
             self._fragment(named_values[name.casefold()])
             for name in parameter_names
         ]
-        table = self._render_table(attrs.get("table"))
-        columns_raw = attrs.get("columns")
-        if not columns_raw:
-            raise PostgreSQLGenerationError(
-                "INSERT ... EXEC sp_executesql requires an explicit target column list."
-            )
-        columns = [
-            item.strip().strip("[]\"`")
-            for item in split_sql_commas(str(columns_raw).strip().strip("()"))
-            if item.strip()
-        ]
-        if not columns:
-            raise PostgreSQLGenerationError("INSERT ... EXEC target column list is empty.")
-        row_values = ", ".join(
-            f"{self._quote(self._dynamic_sql_row_name)}.{self._identifier_path(column)}"
-            for column in columns
+        insert_sql = self._build_row_loop_insert_sql(
+            attrs, self._dynamic_sql_row_name, "INSERT ... EXEC sp_executesql"
         )
         execute = f"EXECUTE {query_variable}"
         if using:
             execute += " USING " + ", ".join(using)
         return [
             pad + f"FOR {self._quote(self._dynamic_sql_row_name)} IN {execute} LOOP",
-            pad + "    " + f"INSERT INTO {table} {self._render_insert_columns(str(columns_raw))} VALUES ({row_values});",
+            *self._format_sql_statement(insert_sql, pad + "    "),
             pad + "END LOOP;",
         ]
 
@@ -2673,6 +2874,7 @@ class PostgreSQLGenerator(BaseGenerator):
                 function_handlers=self._function_handlers,
                 datatype_mappings=self._datatype_converter.mappings,
                 function_handler_options=self._function_handler_options,
+                sequence_value_config=get_sequence_value_config(self._source_mappings),
             )
         except SQLFragmentTranslationError as exc:
             raise PostgreSQLGenerationError(
@@ -2769,7 +2971,13 @@ class PostgreSQLGenerator(BaseGenerator):
             raise PostgreSQLGenerationError("INSERT column list is empty.")
         return "(" + ", ".join(self._identifier_path(name) for name in names) + ")"
 
-    def _render_structured_call(self, call: dict) -> str:
+    def _render_structured_call(
+        self,
+        call: dict,
+        *,
+        extra_cursor_arg: str | None = None,
+        extra_cursor_param: str | None = None,
+    ) -> str:
         procedure = call.get("procedure")
         arguments = call.get("arguments", [])
         if not isinstance(procedure, str) or not procedure.strip():
@@ -2809,6 +3017,15 @@ class PostgreSQLGenerator(BaseGenerator):
                         "in PostgreSQL CALL."
                     )
                 rendered_arguments.append(rendered_value)
+
+        if extra_cursor_arg:
+            if named_argument_seen:
+                cursor_param = (extra_cursor_param or "p_migration_result_2").strip()
+                rendered_arguments.append(
+                    f"{self._quote(cursor_param)} => {extra_cursor_arg}"
+                )
+            else:
+                rendered_arguments.append(extra_cursor_arg)
 
         return (
             f"CALL {self._identifier_path(procedure)}"
@@ -2939,6 +3156,10 @@ class PostgreSQLGenerator(BaseGenerator):
         if transaction_action == "omit_with_propagation":
             return (
                 "-- ROLLBACK omitted; propagating exception aborts the caller transaction"
+            )
+        if transaction_action == "omit_unreachable_rollback":
+            return (
+                "-- Unreachable ROLLBACK omitted after preceding exception-raising statement in TRY"
             )
         if transaction_action == "raise_subtx_rollback":
             return "RAISE SQLSTATE 'PTX01'"
@@ -3129,6 +3350,12 @@ class PostgreSQLGenerator(BaseGenerator):
                     static_notes.append(
                         "mssql_error_number=UNSUPPORTED_IN_POSTGRESQL (see pg_sqlstate)"
                     )
+                    continue
+                if role == "error_severity":
+                    static_notes.append("mssql_error_severity=UNSUPPORTED_IN_POSTGRESQL")
+                    continue
+                if role == "error_state":
+                    static_notes.append("mssql_error_state=UNSUPPORTED_IN_POSTGRESQL")
                     continue
                 if role == "error_message":
                     continue

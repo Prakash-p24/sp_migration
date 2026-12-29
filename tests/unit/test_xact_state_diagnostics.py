@@ -13,7 +13,13 @@ from src.generators.postgres_generator import (
 from src.parsers.mssql_parser import MSSQLParser
 from src.visitors.mssql_ir_visitor import MSSQLIRVisitor
 from scripts.seed_mssql_postgres import MAPPINGS
+from tests.integration.test_select_bdd_suite import load_all_bdd_scenarios
 
+
+_XACT_SCENARIOS = {
+    scn["id"]: scn["sql"]
+    for scn in load_all_bdd_scenarios(pattern="xact_state_diagnostics.feature")
+}
 
 _XACT_STATE_REASON = (
     "XACT_STATE() tri-state transaction status cannot be safely translated "
@@ -40,19 +46,11 @@ def _convert(source_sql):
 
 
 @pytest.mark.parametrize(
-    "source_sql",
-    [
-        "CREATE PROCEDURE dbo.p AS BEGIN SELECT XACT_STATE() AS State; END;",
-        "CREATE PROCEDURE dbo.p AS BEGIN IF XACT_STATE() = 1 SELECT 1; END;",
-        "CREATE PROCEDURE dbo.p AS BEGIN DECLARE @State INT = XACT_STATE(); SELECT @State AS State; END;",
-        (
-            "CREATE PROCEDURE dbo.p AS BEGIN BEGIN TRY SELECT 1; END TRY "
-            "BEGIN CATCH IF XACT_STATE() = 1 COMMIT TRANSACTION; END CATCH; END;"
-        ),
-    ],
+    "scenario_id",
+    ["XACT-001", "XACT-002", "XACT-003", "XACT-004"],
 )
-def test_non_guard_xact_state_is_reported_without_fake_value(source_sql):
-    converted = _convert(source_sql)
+def test_non_guard_xact_state_is_reported_without_fake_value(scenario_id):
+    converted = _convert(_XACT_SCENARIOS[scenario_id])
 
     assert any(
         warning.get("reason_code") == "XACT_STATE_UNSUPPORTED"
@@ -68,22 +66,11 @@ def test_non_guard_xact_state_is_reported_without_fake_value(source_sql):
 
 
 @pytest.mark.parametrize(
-    "source_sql",
-    [
-        (
-            "CREATE PROCEDURE dbo.p AS BEGIN BEGIN TRY SELECT 1; END TRY "
-            "BEGIN CATCH DECLARE @State INT = XACT_STATE(); "
-            "SELECT @State AS State; END CATCH; END;"
-        ),
-        (
-            "CREATE PROCEDURE dbo.p AS BEGIN BEGIN TRY SELECT 1; END TRY "
-            "BEGIN CATCH SELECT XACT_STATE() AS TransactionState; "
-            "IF XACT_STATE() <> 0 ROLLBACK TRANSACTION; END CATCH; END;"
-        ),
-    ],
+    "scenario_id",
+    ["XACT-005", "XACT-006"],
 )
-def test_catch_xact_state_diagnostic_handled_explicitly_without_null_or_fake_value(source_sql):
-    converted = _convert(source_sql)
+def test_catch_xact_state_diagnostic_handled_explicitly_without_null_or_fake_value(scenario_id):
+    converted = _convert(_XACT_SCENARIOS[scenario_id])
 
     assert any(
         warning.get("code") == "XACT_STATE_SEMANTIC_DIFFERENCE"
@@ -100,21 +87,7 @@ def test_catch_xact_state_diagnostic_handled_explicitly_without_null_or_fake_val
 
 
 def test_pure_catch_xact_state_rollback_guard_is_removed():
-    converted = _convert(
-        """
-        CREATE PROCEDURE dbo.p AS
-        BEGIN
-            BEGIN TRY
-                SELECT 1;
-            END TRY
-            BEGIN CATCH
-                IF XACT_STATE() <> 0
-                    ROLLBACK TRANSACTION;
-                SELECT 2;
-            END CATCH;
-        END;
-        """
-    )
+    converted = _convert(_XACT_SCENARIOS["XACT-007"])
 
     assert not any(
         warning.get("reason_code") == "XACT_STATE_UNSUPPORTED"
@@ -138,3 +111,84 @@ def test_xact_state_function_mapping_is_registered_without_a_fake_value():
         in function_mapping[6]["handler_options"]
     )
     assert "target_value" not in function_mapping[6]["handler_options"]
+
+
+def test_catch_raiserror_with_error_number_and_severity_uses_sqlstate_without_null():
+    sql = """
+    CREATE PROCEDURE dbo.sp_catch_raiserror_diag
+    AS
+    BEGIN
+        BEGIN TRY
+            RAISERROR('Minimum salary cannot be negative.', 16, 1);
+        END TRY
+        BEGIN CATCH
+            DECLARE @ErrorNumber INT = ERROR_NUMBER();
+            DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+            DECLARE @ErrorLine INT = ERROR_LINE();
+            DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+            RAISERROR('Procedure failed. Error %d: %s at line %d', @ErrorSeverity, 1, @ErrorNumber, @ErrorMessage, @ErrorLine);
+            RETURN;
+        END CATCH;
+    END;
+    """
+    source_ir = MSSQLIRVisitor().visit(MSSQLParser().parse(sql))[0]
+    converted = MSSQLProcedureConverter().convert(source_ir)
+    warning_codes = {w.get("code") for w in converted.metadata.get("warnings", [])}
+    assert "ERROR_NUMBER_SEMANTIC_DIFFERENCE" in warning_codes
+    assert "ERROR_SEVERITY_SEMANTIC_DIFFERENCE" in warning_codes
+
+    pg_sql = PostgreSQLGenerator().generate(converted)
+    assert "CAST(NULL AS INT)" not in pg_sql
+    assert "CASE SQLSTATE" not in pg_sql
+    assert "RAISE NOTICE" not in pg_sql
+    assert "p_errorseverity" not in pg_sql
+    assert "SQLSTATE, p_errormessage, p_errorline" in pg_sql
+
+
+def test_catch_select_error_severity_and_state_before_throw_avoids_null_placeholder():
+    sql = """
+    CREATE PROCEDURE dbo.sp_catch_select_sev_state
+    AS
+    BEGIN
+        BEGIN TRY
+            THROW 50010, 'Failure', 1;
+        END TRY
+        BEGIN CATCH
+            SELECT
+                ERROR_NUMBER() AS ErrorNumber,
+                ERROR_SEVERITY() AS ErrorSeverity,
+                ERROR_STATE() AS ErrorState,
+                ERROR_MESSAGE() AS ErrorMessage;
+            THROW;
+        END CATCH;
+    END;
+    """
+    source_ir = MSSQLIRVisitor().visit(MSSQLParser().parse(sql))[0]
+    converted = MSSQLProcedureConverter().convert(source_ir)
+    warning_codes = {w.get("code") for w in converted.metadata.get("warnings", [])}
+    assert "ERROR_NUMBER_SEMANTIC_DIFFERENCE" in warning_codes
+    assert "ERROR_SEVERITY_SEMANTIC_DIFFERENCE" in warning_codes
+    assert "ERROR_STATE_SEMANTIC_DIFFERENCE" in warning_codes
+
+    pg_sql = PostgreSQLGenerator().generate(converted)
+    assert "CAST(NULL AS INT)" not in pg_sql
+    assert "mssql_error_severity=UNSUPPORTED_IN_POSTGRESQL" in pg_sql
+    assert "mssql_error_state=UNSUPPORTED_IN_POSTGRESQL" in pg_sql
+
+
+def test_row_number_window_mapping_emits_no_missing_function_warning():
+    sql = """
+    CREATE PROCEDURE dbo.sp_window_row_number
+    AS
+    BEGIN
+        SELECT EmployeeID, ROW_NUMBER() OVER (ORDER BY EmployeeID) AS rn
+        FROM dbo.Employees;
+    END;
+    """
+    source_ir = MSSQLIRVisitor().visit(MSSQLParser().parse(sql))[0]
+    converted = MSSQLProcedureConverter().convert(source_ir)
+    assert not any(
+        w.get("code") == "FUNCTION_MAPPING_NOT_FOUND"
+        and w.get("function_name", "").upper() == "ROW_NUMBER"
+        for w in converted.metadata.get("warnings", [])
+    )

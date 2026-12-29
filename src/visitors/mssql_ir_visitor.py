@@ -21,11 +21,18 @@ class MSSQLIRVisitor(TSqlParserVisitor):
     """Translate source syntax to common IR while preserving unknown syntax."""
 
     def visitTsql_file(self, ctx: TSqlParser.Tsql_fileContext) -> list[Procedure]:
-        return [
-            self.visitCreate_or_alter_procedure(node)
-            for node in self._walk(ctx)
-            if isinstance(node, TSqlParser.Create_or_alter_procedureContext)
-        ]
+        inline_table_types = self._collect_inline_table_types(ctx)
+        procedures: list[Procedure] = []
+        for node in self._walk(ctx):
+            if isinstance(node, TSqlParser.Create_or_alter_procedureContext):
+                procedure = self.visitCreate_or_alter_procedure(node)
+                if inline_table_types:
+                    procedure.metadata["table_type_definitions"] = {
+                        key: dict(value)
+                        for key, value in inline_table_types.items()
+                    }
+                procedures.append(procedure)
+        return procedures
 
     def visitCreate_or_alter_procedure(
         self, ctx: TSqlParser.Create_or_alter_procedureContext
@@ -61,6 +68,19 @@ class MSSQLIRVisitor(TSqlParserVisitor):
     def visitProcedure_param(
         self, ctx: TSqlParser.Procedure_paramContext
     ) -> ProcedureParameter:
+        type_schema = (
+            self._source_text(ctx.type_schema).strip()
+            if getattr(ctx, "type_schema", None)
+            else None
+        )
+        is_readonly = bool(ctx.READONLY())
+        data_type_metadata: dict[str, Any] = {}
+        metadata: dict[str, Any] = {}
+        if type_schema:
+            data_type_metadata["type_schema"] = type_schema
+        if is_readonly:
+            metadata["is_readonly"] = True
+            metadata["parameter_kind"] = "TABLE_VALUED_PARAMETER"
         return ProcedureParameter(
             name=ctx.LOCAL_ID().getText().lstrip("@"),
             data_type=ctx.data_type().getText(),
@@ -70,8 +90,10 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             default_value=self._source_text(ctx.default_val)
             if ctx.default_val
             else None,
+            data_type_metadata=data_type_metadata,
             location=self._location(ctx),
             original_sql=self._source_text(ctx),
+            metadata=metadata,
         )
 
     def _build_clause(self, clause, procedure: Procedure) -> Statement | None:
@@ -349,10 +371,71 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             })
             return statement
 
-        kind = StatementKind.EXCEPTION if isinstance(
-            node,
-            (TSqlParser.Raiseerror_statementContext,),
-        ) else StatementKind.OTHER
+        if isinstance(node, TSqlParser.Raiseerror_statementContext):
+            statement = self._unsupported(
+                node,
+                type(node).__name__,
+                kind=StatementKind.EXCEPTION,
+            )
+            is_legacy = node.LR_BRACKET() is None
+            with_options = [
+                opt
+                for opt, token in (
+                    ("LOG", node.LOG()),
+                    ("SETERROR", node.SETERROR()),
+                    ("NOWAIT", node.NOWAIT()),
+                )
+                if token is not None
+            ]
+            if is_legacy:
+                statement.attributes.update({
+                    "raiserror_is_legacy": True,
+                    "raiserror_is_msg_id": True,
+                    "raiserror_with_options": with_options,
+                })
+                return statement
+
+            msg_text = node.msg.text if node.msg is not None else None
+            msg_is_id = bool(msg_text and re.fullmatch(r"\d+", msg_text))
+            severity_text = (
+                self._source_text(node.severity) if node.severity is not None else None
+            )
+            state_text = (
+                self._source_text(node.state_) if node.state_ is not None else None
+            )
+            format_args: list[str] = []
+            seen_state = False
+            for child in node.children or []:
+                if child is node.state_:
+                    seen_state = True
+                    continue
+                if not seen_state:
+                    continue
+                symbol = getattr(child, "symbol", None)
+                if symbol is not None and symbol.type in {
+                    TSqlParser.RR_BRACKET,
+                    TSqlParser.WITH,
+                }:
+                    break
+                if symbol is not None and symbol.type == TSqlParser.COMMA:
+                    continue
+                if isinstance(child, TSqlParser.Constant_LOCAL_IDContext) or (
+                    symbol is not None and symbol.type == TSqlParser.NULL_
+                ):
+                    format_args.append(self._source_text(child))
+
+            statement.attributes.update({
+                "raiserror_is_legacy": False,
+                "raiserror_is_msg_id": msg_is_id,
+                "raiserror_message": msg_text,
+                "raiserror_severity": severity_text,
+                "raiserror_state": state_text,
+                "raiserror_args": format_args,
+                "raiserror_with_options": with_options,
+            })
+            return statement
+
+        kind = StatementKind.OTHER
         return self._unsupported(node, type(node).__name__, kind=kind)
 
     def _transaction_attributes(
@@ -550,12 +633,17 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             )
             if execute_context:
                 execute_call = self._execute_call_attributes(execute_context)
-                if (
-                    execute_call
-                    and str(execute_call.get("procedure", "")).split(".")[-1].strip("[]").casefold()
-                    == "sp_executesql"
-                ):
-                    attributes["dynamic_sql_exec"] = execute_call
+                if execute_call:
+                    proc_name = (
+                        str(execute_call.get("procedure", ""))
+                        .split(".")[-1]
+                        .strip("[]")
+                        .casefold()
+                    )
+                    if proc_name == "sp_executesql":
+                        attributes["dynamic_sql_exec"] = execute_call
+                    else:
+                        attributes["exec_call"] = execute_call
             derived_table = insert_value.derived_table() if insert_value else None
             subqueries = derived_table.subquery() if derived_table else []
             if (
@@ -971,29 +1059,9 @@ class MSSQLIRVisitor(TSqlParserVisitor):
             if type_context:
                 metadata = {"declaration_kind": "COMPLEX"}
                 if table_type:
-                    columns = []
-                    unsupported_features = []
-                    constraints = table_type.column_def_table_constraints()
-                    if constraints:
-                        for item in constraints.column_def_table_constraint():
-                            column = item.column_definition()
-                            if column is None or column.data_type() is None:
-                                unsupported_features.append(
-                                    f"Unsupported table-variable definition: {item.getText()}"
-                                )
-                                continue
-                            column_name = column.id_().getText()
-                            if column.column_definition_element():
-                                unsupported_features.append(
-                                    f"Unsupported column features for {column_name}"
-                                )
-                            columns.append(
-                                {
-                                    "name": column_name,
-                                    "data_type": column.data_type().getText(),
-                                    "quoted": column_name.startswith(("[", '"')),
-                                }
-                            )
+                    columns, unsupported_features = self._extract_table_type_columns(
+                        table_type.column_def_table_constraints()
+                    )
                     if table_type.table_type_indices():
                         unsupported_features.append(
                             "Table-variable indexes and table constraints are not supported"
@@ -1013,6 +1081,65 @@ class MSSQLIRVisitor(TSqlParserVisitor):
                     )
                 )
         return declarations
+
+    @staticmethod
+    def _extract_table_type_columns(constraints) -> tuple[list[dict], list[str]]:
+        columns: list[dict] = []
+        unsupported_features: list[str] = []
+        if constraints:
+            for item in constraints.column_def_table_constraint():
+                column = item.column_definition()
+                if column is None or column.data_type() is None:
+                    unsupported_features.append(
+                        f"Unsupported table-type definition: {item.getText()}"
+                    )
+                    continue
+                column_name = column.id_().getText()
+                if column.column_definition_element():
+                    unsupported_features.append(
+                        f"Unsupported column features for {column_name}"
+                    )
+                columns.append(
+                    {
+                        "name": column_name,
+                        "data_type": column.data_type().getText(),
+                        "quoted": column_name.startswith(("[", '"')),
+                    }
+                )
+        return columns, unsupported_features
+
+    def _collect_inline_table_types(
+        self, ctx: TSqlParser.Tsql_fileContext
+    ) -> dict[str, dict]:
+        """Extract inline CREATE TYPE ... AS TABLE definitions from the same T-SQL batch."""
+        definitions: dict[str, dict] = {}
+        for node in self._walk(ctx):
+            if not isinstance(node, TSqlParser.Create_typeContext):
+                continue
+            constraints = node.column_def_table_constraints()
+            if constraints is None or getattr(node, "name", None) is None:
+                continue
+            raw_name = self._source_text(node.name).strip()
+            parts = [
+                part.strip().strip('[]"')
+                for part in raw_name.split(".")
+                if part.strip()
+            ]
+            if not parts:
+                continue
+            type_schema = parts[-2] if len(parts) >= 2 else None
+            type_name = parts[-1]
+            columns, unsupported_features = self._extract_table_type_columns(constraints)
+            entry = {
+                "schema": type_schema,
+                "name": type_name,
+                "columns": columns,
+                "unsupported_features": unsupported_features,
+            }
+            qualified = f"{type_schema}.{type_name}" if type_schema else type_name
+            definitions[qualified.casefold()] = entry
+            definitions.setdefault(type_name.casefold(), entry)
+        return definitions
 
     def _find_outer_control(self, clause):
         control_types = (

@@ -15,6 +15,7 @@ _EXECUTABLE_MAPPING_CATEGORIES = {
     "FUNCTION",
     "SEQUENCE",
     "IDENTITY_COLUMN",
+    "TABLE_VALUED",
 }
 _PROTECTED_SQL = re.compile(
     r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\[(?:[^\]]|\]\])*\]"
@@ -136,10 +137,7 @@ def _normalize_data_types(
 
 def _sql_code(sql: str) -> str:
     """Remove literals, quoted identifiers, and comments before source matching."""
-    return " ".join(
-        " " if index % 2 else part
-        for index, part in enumerate(_PROTECTED_SQL.split(sql))
-    ).upper()
+    return " ".join(_PROTECTED_SQL.sub(" ", sql).split()).upper()
 
 
 def _normalize_function_values(
