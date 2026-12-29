@@ -159,6 +159,14 @@ class ConversionMapping(Base):
             "is_active",
             "priority",
         ),
+        Index(
+            "idx_mapping_reverse_lookup",
+            "source_dialect_id",
+            "target_dialect_id",
+            "category_id",
+            "is_active",
+            sa.text("upper(target_value)"),
+        ),
         UniqueConstraint(
             "source_dialect_id",
             "target_dialect_id",

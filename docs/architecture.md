@@ -1,18 +1,28 @@
 # Migration Engine Architecture
 
-The intended flow is:
+The engine follows this flow for each registered source-to-target pair:
 
-`Source SQL -> ANTLR Lexer/Parser -> Parse Tree -> Visitor -> Common IR -> Dialect Converter -> PostgreSQL Generator -> Validators -> Output`
+`Source SQL -> Source Parser -> Source Visitor -> Common IR -> Pair Converter -> Target Generator -> Target Formatter -> Output`
 
-- `grammar/`: editable ANTLR grammar source.
-- `generated/`: generated ANTLR Python modules; never hand-edit.
-- `parsers/`: application adapters around generated parsers.
-- `visitors/`: parse-tree traversal and IR construction.
-- `ir/`: database-neutral intermediate representation.
-- `converters/`: source-dialect IR to target-dialect IR transformations.
-- `mappings/`: explicit data type, function, operator and keyword mappings.
-- `generators/`: render target SQL from IR.
-- `validators/`: syntax, compatibility and generated-output checks.
-- `core/`: orchestration only; no dialect-specific grammar logic.
+- `grammar/`: editable ANTLR grammar sources.
+- `generated/`: ANTLR Python modules and required runtime support classes; do not hand-edit generated parser modules.
+- `parsers/`: dialect-specific adapters around generated parsers.
+- `visitors/`: parse-tree and procedural-body traversal that creates common IR.
+- `ir/`: database-neutral procedure, declaration, expression, and statement nodes.
+- `converters/`: directional source-to-target transformations and mapping handlers.
+- `generators/`: target-specific procedure SQL rendering.
+- `formatters/`: target-specific output formatting.
+- `core/`: source/target path selection, orchestration, and migration-history handling.
 
-The current working grammar in this repository is MSSQL/T-SQL. MySQL grammar and conversion are placeholders, not implemented features. PostgreSQL is the initial target; a PostgreSQL source parser is optional unless source parsing or output validation requires it.
+For each request, the pipeline builds a registry using the requested source
+and target dialects. It selects the parser and visitor by source dialect, the
+converter by source/target pair, and the generator by target dialect. This
+lets multiple source dialects share a target generator.
+
+The complete registered conversion path is currently MSSQL/T-SQL to
+PostgreSQL. PostgreSQL grammar, parsing, and initial IR extraction are now
+available for PostgreSQL procedures; the PL/pgSQL visitor recognizes common
+blocks, declarations, conditions, loops, exceptions, and statements while
+retaining unhandled syntax as unsupported IR. PostgreSQL-to-MSSQL conversion
+is not complete until its pair converter, MSSQL generator, and formatter are
+implemented and registered. MySQL parsing and conversion remain placeholders.

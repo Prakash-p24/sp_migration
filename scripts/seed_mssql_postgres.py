@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -10,7 +11,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from dotenv import load_dotenv
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -35,12 +36,13 @@ DIALECTS = [
 ]
 
 # =========================================================
-# CATEGORIES (56 Distinct Categories Covering Levels 1-4)
+# CATEGORIES (58 Distinct Categories Covering Levels 1-4)
 # =========================================================
 
 CATEGORIES = [
     ('DATA_TYPE', 'Data type conversion rules'),
     ('FUNCTION', 'Built-in function conversion rules'),
+    ('FUNCTION_REVERSE', 'PostgreSQL function dispatch rules for MSSQL conversion'),
     ('SYNTAX', 'SQL syntax transformation rules'),
     ('SYSTEM_VARIABLE', 'System variable conversion rules'),
     ('BATCH', 'Batch processing conversion rules'),
@@ -329,7 +331,58 @@ def _format_handler_options():
 # Total unique rules are reported by the seeder at runtime.
 # =========================================================
 
+# Reverse-only precedence for PostgreSQL -> MSSQL type choices. These values
+# are stored in mapping metadata and are ignored by MSSQL -> PostgreSQL lookup.
+_REVERSE_DATA_TYPE_PRIORITIES = {
+    "DECIMAL": 80,
+    "NUMERIC": 100,
+    "SMALLINT": 80,
+    "TINYINT": 100,
+    "NVARCHAR": 100,
+    "VARCHAR": 80,
+    "NCHAR": 80,
+    "CHAR": 100,
+    "DATETIME2": 70,
+    "DATETIME": 80,
+    "SMALLDATETIME": 90,
+    "NVARCHAR(MAX)": 60,
+    "VARCHAR(MAX)": 70,
+    "TEXT": 80,
+    "NTEXT": 90,
+    "SQL_VARIANT": 100,
+    "VARBINARY(MAX)": 60,
+    "VARBINARY": 70,
+    "BINARY": 80,
+    "IMAGE": 90,
+    "TIMESTAMP": 100,
+}
+
 MAPPINGS = [
+    ('DATE_TIME', 'AT TIME ZONE', 'AT TIME ZONE', 'CONTEXT', None, 50, {
+        'reverse_supported': True,
+        'source_pattern': 'AT TIME ZONE',
+        'target_functions': {
+            'FIXED_OFFSET': 'TODATETIMEOFFSET',
+            'NAMED_ZONE': 'AT TIME ZONE',
+        },
+        'transformations': [
+            {
+                'transformation_type': 'ATTACH_FIXED_OFFSET',
+                'zone_expression_type': 'INTERVAL',
+                'supported_data_types': ['TIMESTAMP', 'TIMESTAMP WITHOUT TIME ZONE'],
+                'target_function': 'TODATETIMEOFFSET',
+                'mssql_template': 'TODATETIMEOFFSET(__value, __offset_minutes)',
+                'interval_unit_multipliers': {'MINUTE': 1, 'HOUR': 60},
+            },
+            {
+                'transformation_type': 'CONVERT_NAMED_ZONE',
+                'zone_expression_type': 'NAMED_ZONE',
+                'supported_data_types': ['TIMESTAMP', 'TIMESTAMP WITHOUT TIME ZONE'],
+                'target_function': 'AT TIME ZONE',
+            },
+        ],
+        'active': True,
+    }),
     ('DATA_TYPE', 'INT', 'INTEGER', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BIGINT', 'BIGINT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SMALLINT', 'SMALLINT', 'EXACT', None, 100, {}),
@@ -351,34 +404,38 @@ MAPPINGS = [
     ('DATA_TYPE', 'SMALLDATETIME', 'TIMESTAMP', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'DATETIMEOFFSET', 'TIMESTAMP WITH TIME ZONE', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'UNIQUEIDENTIFIER', 'UUID', 'EXACT', None, 100, {}),
-    ('DATA_TYPE', 'MONEY', 'NUMERIC(19,4)', 'EXACT', None, 100, {}),
-    ('DATA_TYPE', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'MONEY', 'NUMERIC(19,4)', 'EXACT', None, 100, {
+        'reverse_supported': False,
+    }),
+    ('DATA_TYPE', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', None, 100, {
+        'reverse_supported': False,
+    }),
     ('DATA_TYPE', 'FLOAT', 'DOUBLE PRECISION', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'REAL', 'REAL', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'TEXT', 'TEXT', 'EXACT', None, 100, {}),
+    ('DATA_TYPE', 'CURSOR VARYING', 'REFCURSOR', 'EXACT', None, 100, {
+        'cursor_output': True,
+    }),
     ('DATA_TYPE', 'SYSNAME', 'VARCHAR(128)', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'BINARY', 'BYTEA', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'VARBINARY', 'BYTEA', 'PATTERN', None, 100, {}),
     ('DATA_TYPE', 'IMAGE', 'BYTEA', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'SQL_VARIANT', 'TEXT', 'EXACT', 'sql_variant_handler', 80, {'note': 'Fallback conversion; verify data type semantics'}),
-    ('FUNCTION', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {}),
+    ('FUNCTION', 'GETDATE()', 'clock_timestamp()', 'EXACT', None, 100, {
+        'semantic_difference': 'CLOCK_TIMESTAMP returns the wall clock time at each call, matching SQL Server GETDATE() behavior more closely than PostgreSQL CURRENT_TIMESTAMP.',
+    }),
+    ('FUNCTION', 'CURRENT_TIMESTAMP', 'clock_timestamp()', 'EXACT', None, 100, {
+        'semantic_difference': 'SQL Server evaluates CURRENT_TIMESTAMP from the system clock; CLOCK_TIMESTAMP is the closer PostgreSQL wall-clock equivalent.',
+    }),
     ('FUNCTION', 'LOWER()', 'LOWER()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'GETUTCDATE()', "timezone('UTC', CURRENT_TIMESTAMP)", 'EXACT', None, 100, {'direct_target': True}),
-    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {
-        'reverse_supported': True,
-        'handler_options': {
-            'timestamp_without_time_zone_template': "__value + (__offset * INTERVAL '1 MINUTE')",
-            'timestamp_with_time_zone_template': "(__value AT TIME ZONE 'UTC') + (__offset * INTERVAL '1 MINUTE')",
-            'timestamp_without_time_zone_comment': 'Alternative when the PostgreSQL input is timestamp without time zone; Use the below commented expression.',
-            'timestamp_with_time_zone_comment': 'Active case: SWITCHOFFSET takes datetimeoffset, represented in PostgreSQL as timestamp with time zone; this returns the adjusted wall-clock timestamp.',
-        },
-    }),    
+    ('FUNCTION', 'SWITCHOFFSET()', 'adjusted wall-clock timestamp', 'PATTERN', 'switchoffset_handler', 90, {}),
     ('FUNCTION', 'TODATETIMEOFFSET()', 'timestamp AT TIME ZONE offset', 'PATTERN', 'todatetimeoffset_handler', 90, {}),
     ('FUNCTION', 'ISNULL()', 'COALESCE()', 'PATTERN', None, 100, {}),
     ('FUNCTION', 'LEN()', 'LENGTH()', 'PATTERN', 'len_handler', 90, {'note': 'SQL Server LEN ignores trailing spaces'}),
     ('FUNCTION', 'NEWID()', 'gen_random_uuid()', 'EXACT', None, 100, {}),
     ('FUNCTION', 'SUSER_NAME()', 'CURRENT_USER', 'EXACT', None, 100, {}),
-    ('FUNCTION', 'SYSDATETIME()', 'clock_timestamp()::timestamp', 'EXACT', None, 100, {'direct_target': True}),
+    ('FUNCTION', 'SYSDATETIME()', 'clock_timestamp()', 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'SYSUTCDATETIME()', "timezone('UTC', clock_timestamp())", 'EXACT', None, 100, {'direct_target': True}),
     ('FUNCTION', 'ISJSON()', 'JSON validity check', 'PATTERN', 'isjson_handler', 90, {
         'handler_options': {
@@ -548,7 +605,36 @@ MAPPINGS = [
     ('SYSTEM_VARIABLE', '@@VERSION', 'VERSION()', 'EXACT', None, 100, {}),
     ('SYSTEM_VARIABLE', '@@SPID', 'pg_backend_pid()', 'EXACT', None, 100, {}),
     ('BATCH', 'GO', '', 'EXACT', 'go_handler', 100, {'note': 'SQL Server batch separator; split batches'}),
-    ('OUTPUT', 'PRINT', 'RAISE NOTICE', 'PATTERN', 'print_handler', 90, {}),
+    ('OUTPUT', 'PRINT', 'RAISE NOTICE', 'PATTERN', 'print_handler', 90, {
+        'reverse_supported': True,
+        'handler_options': {
+            'argument_template': "COALESCE(CAST({value} AS NVARCHAR(MAX)), N'<NULL>')",
+            'literal_template': "N'{value}'",
+            'escaped_percent_literal': "N'%'",
+            'concat_function': 'CONCAT',
+            'semantic_warning': {
+                'code': 'POSTGRES_RAISE_SEMANTIC_DIFFERENCE',
+                'message_template': (
+                    'PostgreSQL RAISE {level} was mapped to T-SQL {target}; '
+                    'message severity and client behavior differ.'
+                ),
+            },
+        },
+    }),
+    ('ERROR_HANDLING', 'SELECT INTO STRICT', 'SELECT INTO STRICT', 'PATTERN', 'select_into_strict_handler', 100, {
+        'reverse_supported': True,
+        'handler_options': {
+            'strict_row_count_template': (
+                ';\nIF {row_count_expression} <> {expected_count} '
+                'THROW {error_number}, \'{message}\', {state}'
+            ),
+            'row_count_expression': '@@ROWCOUNT',
+            'expected_count': 1,
+            'error_number': 50000,
+            'state': 1,
+            'message': 'SELECT INTO STRICT expected exactly one row.',
+        },
+    }),
     ('DATA_TYPE', 'VARCHAR(MAX)', 'TEXT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'NVARCHAR(MAX)', 'TEXT', 'EXACT', None, 100, {}),
     ('DATA_TYPE', 'VARBINARY(MAX)', 'BYTEA', 'EXACT', None, 100, {}),
@@ -1245,6 +1331,44 @@ MAPPINGS = [
     ('ERROR_HANDLING', 'ERROR_MESSAGE()', 'SQLERRM', 'CONTEXT', 'error_message_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_NUMBER()', 'SQLSTATE / exception diagnostics', 'CONTEXT', 'error_number_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('ERROR_HANDLING', 'ERROR_LINE()', 'diagnostics / source tracking', 'CONTEXT', 'error_line_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True}),
+    ('ERROR_HANDLING', '@@ROWCOUNT', 'ROW_COUNT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': '@@ROWCOUNT',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_MESSAGE', 'MESSAGE_TEXT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_MESSAGE()',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_SQLSTATE', 'RETURNED_SQLSTATE', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'CAST(ERROR_NUMBER() AS NVARCHAR(20))',
+        'requires_review': True,
+        'semantic_difference': 'SQL Server error numbers are not PostgreSQL SQLSTATE values.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_EXCEPTION_CONTEXT', 'PG_EXCEPTION_CONTEXT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_PROCEDURE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL ERROR_PROCEDURE() does not reproduce PostgreSQL exception context.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_CONTEXT', 'PG_CONTEXT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_PROCEDURE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL ERROR_PROCEDURE() does not reproduce PostgreSQL execution context.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_EXCEPTION_DETAIL', 'PG_EXCEPTION_DETAIL', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_MESSAGE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL does not expose PostgreSQL exception detail separately.',
+    }),
+    ('ERROR_HANDLING', 'PG_DIAGNOSTIC_EXCEPTION_HINT', 'PG_EXCEPTION_HINT', 'EXACT', None, 100, {
+        'reverse_supported': True,
+        'tsql_expression': 'ERROR_MESSAGE()',
+        'requires_review': True,
+        'semantic_difference': 'T-SQL does not expose PostgreSQL exception hint separately.',
+    }),
     ('ERROR_HANDLING', 'ERROR_PROCEDURE()', 'context tracking', 'PATTERN', 'error_procedure_handler', 90, {}),
     ('ERROR_HANDLING', 'XACT_STATE()', 'transaction state strategy', 'PATTERN', 'xact_state_handler', 90, {}),
     ('ERROR_HANDLING', 'SET XACT_ABORT ON', 'exception/transaction handling', 'PATTERN', 'xact_abort_handler', 90, {'skip_generation': True}),
@@ -1262,6 +1386,11 @@ MAPPINGS = [
     ('TRIGGER', 'recursive trigger', 'recursive trigger strategy', 'PATTERN', 'recursive_trigger_handler', 80, {}),
     ('TRIGGER', 'TRIGGER_NESTLEVEL()', 'trigger depth strategy', 'PATTERN', 'trigger_nestlevel_handler', 80, {}),
     ('TEMP_TABLE', '#local_temp', 'CREATE TEMP TABLE', 'PATTERN', 'local_temp_handler', 100, {
+        'reverse_supported': True,
+        'reverse_temp_table': {
+            'cleanup_template': 'DROP TABLE IF EXISTS {table_name};',
+            'cleanup_comment_template': '-- PostgreSQL temp table {table_name} has no ON COMMIT DROP clause; added procedure-end cleanup for the SQL Server local temp table.',
+        },
         'on_commit': 'DROP',
         'drop_before_create': True,
         'message_lines': [
@@ -1553,38 +1682,21 @@ MAPPINGS = [
     ('SPECIAL', 'SYSTEM_USER', 'CURRENT_USER', 'PATTERN', 'system_user_handler', 100, {}),
     ('SPECIAL', 'HOST_NAME()', 'client/session metadata', 'PATTERN', 'host_name_handler', 80, {}),
     ('SPECIAL', 'APP_NAME()', 'application/session metadata', 'PATTERN', 'app_name_handler', 80, {}),
-    ('DATA_TYPE_ADVANCED', 'ROWVERSION', 'BYTEA', 'EXACT', 'rowversion_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server ROWVERSION is an automatically generated binary concurrency token; PostgreSQL BYTEA alone does not reproduce its generation semantics.'}),
-    ('DATA_TYPE_ADVANCED', 'TIMESTAMP', 'BYTEA', 'CONTEXT', 'rowversion_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'In SQL Server TIMESTAMP is a synonym for ROWVERSION, not a date/time value. Resolve based on source schema/context.'}),
-    ('DATA_TYPE_ADVANCED', 'HIERARCHYID', 'ltree OR recursive adjacency representation', 'CONTEXT', 'hierarchyid_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'postgres_extension': 'ltree (optional)', 'semantic_difference': 'Requires hierarchy representation and query rewrite; not a direct type substitution.'}),
-    ('DATA_TYPE_ADVANCED', 'GEOGRAPHY', 'PostGIS geography', 'CONTEXT', 'spatial_type_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'postgres_extension': 'postgis', 'semantic_difference': 'Spatial reference, coordinate order, and supported methods must be verified.'}),
-    ('DATA_TYPE_ADVANCED', 'GEOMETRY', 'PostGIS geometry', 'CONTEXT', 'spatial_type_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'postgres_extension': 'postgis', 'semantic_difference': 'Spatial reference and geometry subtype constraints must be preserved.'}),
-    ('DATA_TYPE_ADVANCED', 'SQL_VARIANT', 'JSONB OR typed columns', 'CONTEXT', 'sql_variant_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL_VARIANT can hold multiple supported SQL types; JSONB or a typed design needs application-specific rules.'}),
-    ('DATA_TYPE_ADVANCED', 'IMAGE', 'BYTEA', 'EXACT', 'deprecated_binary_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': True, 'semantic_difference': 'Legacy IMAGE is binary data; BYTEA is the PostgreSQL binary type.'}),
-    ('DATA_TYPE_ADVANCED', 'NTEXT', 'TEXT', 'EXACT', 'legacy_text_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': True, 'semantic_difference': 'Check Unicode and collation behavior.'}),
-    ('DATA_TYPE_ADVANCED', 'NCHAR', 'CHAR', 'CONTEXT', 'unicode_char_type_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Preserve length and Unicode behavior; PostgreSQL CHAR has different padding/collation details.'}),
-    ('DATA_TYPE_ADVANCED', 'NVARCHAR', 'VARCHAR', 'CONTEXT', 'unicode_varchar_type_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL text types support Unicode; preserve length constraints and collation requirements.'}),
-    ('DATA_TYPE_ADVANCED', 'MONEY', 'NUMERIC(19,4)', 'EXACT', 'money_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': True, 'semantic_difference': 'Verify rounding, range, and application expectations.'}),
-    ('DATA_TYPE_ADVANCED', 'SMALLMONEY', 'NUMERIC(10,4)', 'EXACT', 'money_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': True, 'semantic_difference': 'Verify range and rounding behavior.'}),
-    ('DATA_TYPE_ADVANCED', 'XML', 'XML', 'EXACT', 'xml_type_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL XML exists, but SQL Server XML methods, schema collections, and indexing need rewrites.'}),
-    ('DATA_TYPE_ADVANCED', 'VARBINARY(MAX)', 'BYTEA', 'EXACT', 'binary_type_conversion', 30, {'level': 4, 'auto_convert': True, 'requires_review': False}),
-    ('DATA_TYPE_ADVANCED', 'DATETIME', 'TIMESTAMP', 'CONTEXT', 'datetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server datetime range and rounding differ from PostgreSQL timestamp.'}),
-    ('DATA_TYPE_ADVANCED', 'SMALLDATETIME', 'TIMESTAMP(0)', 'CONTEXT', 'smalldatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server rounds to minute; preserve this behavior if required.'}),
-    ('AGGREGATE', 'COUNT_BIG', 'COUNT', 'EXACT', 'count_big_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'STRING_AGG', 'string_agg', 'CONTEXT', 'string_agg_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Check ordering, separator, NULL handling, and source compatibility.'}),
     ('AGGREGATE', 'STDEV', 'stddev_samp', 'EXACT', 'aggregate_sample_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'STDEVP', 'stddev_pop', 'EXACT', 'aggregate_population_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'VAR', 'var_samp', 'EXACT', 'aggregate_sample_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'VARP', 'var_pop', 'EXACT', 'aggregate_population_conversion', 30, {'level': 4, 'auto_convert': True}),
     ('AGGREGATE', 'CHECKSUM_AGG', 'custom aggregate / review', 'CONTEXT', 'checksum_agg_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'No equivalent checksum aggregate; define validation-specific replacement.'}),
-    ('OPERATOR', '!<', '>=', 'EXACT', None, 100, {}),
-    ('OPERATOR', '!>', '<=', 'EXACT', None, 100, {}),
-    ('OPERATOR', '!=', '<>', 'EXACT', None, 100, {}),
+    ('OPERATOR', '!<', '>=', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '>='}),
+    ('OPERATOR', '!>', '<=', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '<='}),
+    ('OPERATOR', '!=', '<>', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '<>'}),
     ('OPERATOR', '+=', 'x := x + value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'T-SQL compound assignment must be rewritten as an assignment expression/statement.'}),
     ('OPERATOR', '-=', 'x := x - value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '*=', 'x := x * value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '/=', 'x := x / value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '%', '%', 'EXACT', None, 100, {}),
-    ('OPERATOR', '^', '#', 'EXACT', None, 100, {}),
+    ('OPERATOR', '^', '#', 'EXACT', None, 100, {'reverse_supported': True, 'reverse_target': '^'}),
     ('OPERATOR', '%=', 'x := x % value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '&=', 'x := x & value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('OPERATOR', '|=', 'x := x | value', 'CONTEXT', 'compound_assignment_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1594,9 +1706,8 @@ MAPPINGS = [
     ('OPERATOR', 'IS NOT NULL', 'IS NOT NULL', 'EXACT', None, 100, {}),
     ('OPERATOR', "LIKE '[A-Z]%'", "value ~ '^[A-Z].*$'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server bracket ranges must be translated to PostgreSQL regular expressions; verify collation semantics.'}),
     ('OPERATOR', "LIKE '%[^0-9]%'", "value ~ '.*[^0-9].*'", 'CONTEXT', 'like_pattern_handler', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server negated bracket classes must be translated to PostgreSQL regular expressions.'}),
-    ('DATE_TIME', 'SYSDATETIME()', 'CURRENT_TIMESTAMP', 'CONTEXT', 'sysdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Review precision and local-time semantics.'}),
+    ('DATE_TIME', 'SYSDATETIME()', 'clock_timestamp()', 'CONTEXT', 'sysdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'CLOCK_TIMESTAMP is the closest PostgreSQL wall-clock equivalent.'}),
     ('DATE_TIME', 'SYSUTCDATETIME()', "CURRENT_TIMESTAMP AT TIME ZONE 'UTC'", 'CONTEXT', 'sysutcdatetime_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Use appropriate timestamptz semantics; expression type and session timezone matter.'}),
-    ('DATE_TIME', 'GETDATE()', 'CURRENT_TIMESTAMP', 'EXACT', 'getdate_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('DATE_TIME', 'DATEADD', 'date/time arithmetic', 'CONTEXT', 'dateadd_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Rewrite datepart/value/date arguments; PostgreSQL intervals and dynamic dateparts need structural handling.'}),
     ('DATE_TIME', 'DATEDIFF', 'date/time subtraction or date_part', 'CONTEXT', 'datediff_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'SQL Server counts datepart boundaries; naive timestamp subtraction may not match.'}),
     ('DATE_TIME', 'DATEPART', 'EXTRACT', 'CONTEXT', 'datepart_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1662,6 +1773,54 @@ MAPPINGS = [
     ('PROCEDURE', 'EXECUTE AS', 'SECURITY DEFINER or role-based design', 'CONTEXT', 'execute_as_conversion', 20, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('CONTROL_FLOW', 'IF ... ELSE', 'IF ... THEN ... ELSE ... END IF', 'CONTEXT', 'if_else_conversion', 40, {'level': 4, 'auto_convert': False}),
     ('CONTROL_FLOW', 'DECLARE @variable', 'DECLARE variable', 'CONTEXT', 'variable_declaration_conversion', 40, {'level': 4, 'auto_convert': False}),
+    ('CONTROL_FLOW', 'ROWCOUNT_FOUND', 'FOUND_AFTER_DML', 'EXACT', None, 100, {'tsql_expression': '(@@ROWCOUNT > 0)'}),
+    ('CONTROL_FLOW', 'ROWCOUNT_NOT_FOUND', 'NOT_FOUND_AFTER_DML', 'EXACT', None, 100, {'tsql_expression': '(@@ROWCOUNT = 0)'}),
+    ('CONTROL_FLOW', 'FETCH_STATUS_FOUND', 'FOUND_AFTER_CURSOR', 'EXACT', None, 100, {'tsql_expression': '(@@FETCH_STATUS = 0)'}),
+    ('CONTROL_FLOW', 'FETCH_STATUS_NOT_FOUND', 'NOT_FOUND_AFTER_CURSOR', 'EXACT', None, 100, {'tsql_expression': '(@@FETCH_STATUS <> 0)'}),
+    ('CONTROL_FLOW', 'FETCH_STATUS_SUCCESS', 'FETCH_STATUS_SUCCESS', 'EXACT', None, 100, {'tsql_expression': '(@@FETCH_STATUS = 0)'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_UNIQUE_VIOLATION', 'UNIQUE_VIOLATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (2627, 2601)'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_FOREIGN_KEY_VIOLATION', 'FOREIGN_KEY_VIOLATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 547', 'semantic_difference': 'SQL Server error 547 is shared by foreign-key and check-constraint violations; ERROR_NUMBER() cannot distinguish them.'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_NOT_NULL_VIOLATION', 'NOT_NULL_VIOLATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 515'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_CHECK_VIOLATION', 'CHECK_VIOLATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 547', 'semantic_difference': 'SQL Server error 547 is shared by foreign-key and check-constraint violations; ERROR_NUMBER() cannot distinguish them.'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_INTEGRITY_CONSTRAINT_VIOLATION', 'INTEGRITY_CONSTRAINT_VIOLATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (515, 547, 2601, 2627)'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_DIVISION_BY_ZERO', 'DIVISION_BY_ZERO', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 8134'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_NUMERIC_VALUE_OUT_OF_RANGE', 'NUMERIC_VALUE_OUT_OF_RANGE', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 8115'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_STRING_DATA_RIGHT_TRUNCATION', 'STRING_DATA_RIGHT_TRUNCATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (2628, 8152)'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_INVALID_TEXT_REPRESENTATION', 'INVALID_TEXT_REPRESENTATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (245, 8114)'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_INVALID_DATETIME_FORMAT', 'INVALID_DATETIME_FORMAT', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (241, 242)'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_CARDINALITY_VIOLATION', 'CARDINALITY_VIOLATION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 512'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_DATETIME_FIELD_OVERFLOW', 'DATETIME_FIELD_OVERFLOW', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (241, 242)'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_DEADLOCK_DETECTED', 'DEADLOCK_DETECTED', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 1205'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_LOCK_NOT_AVAILABLE', 'LOCK_NOT_AVAILABLE', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 1222'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_SERIALIZATION_FAILURE', 'SERIALIZATION_FAILURE', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 3960'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_UNDEFINED_TABLE', 'UNDEFINED_TABLE', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 208'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_UNDEFINED_COLUMN', 'UNDEFINED_COLUMN', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 207'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_UNDEFINED_FUNCTION', 'UNDEFINED_FUNCTION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 2812'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_DUPLICATE_TABLE', 'DUPLICATE_TABLE', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 2714'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_INSUFFICIENT_PRIVILEGE', 'INSUFFICIENT_PRIVILEGE', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 229'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_SYNTAX_ERROR', 'SYNTAX_ERROR', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 102'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_RAISE_EXCEPTION', 'RAISE_EXCEPTION', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 50000'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_23505', '23505', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (2627, 2601)'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_23503', '23503', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 547'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_23502', '23502', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 515'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_23514', '23514', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 547'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_22007', '22007', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (241, 242)'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_21000', '21000', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 512'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_22P02', '22P02', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (245, 8114)'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_40001', '40001', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 3960'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_42P01', '42P01', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 208'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_42703', '42703', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 207'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_42883', '42883', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 2812'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_42P07', '42P07', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 2714'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_42501', '42501', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 229'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_42601', '42601', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 102'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_P0001', 'P0001', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 50000'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_22012', '22012', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 8134'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_22003', '22003', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 8115'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_22001', '22001', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() IN (2628, 8152)'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_40P01', '40P01', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 1205'}),
+    ('ERROR_HANDLING', 'PG_SQLSTATE_55P03', '55P03', 'EXACT', None, 100, {'tsql_predicate': 'ERROR_NUMBER() = 1222'}),
+    ('ERROR_HANDLING', 'PG_EXCEPTION_OTHERS', 'OTHERS', 'EXACT', None, 100, {'tsql_predicate': '1 = 1'}),
     ('TEMP_TABLE', 'table variable @table', 'temporary table or array/composite type', 'CONTEXT', 'table_variable_conversion', 10, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'Choose temp-table lifecycle, indexes, transaction behavior, and scope.'}),
     ('WINDOW', 'PERCENTILE_CONT', 'percentile_cont', 'CONTEXT', 'percentile_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
     ('WINDOW', 'PERCENTILE_DISC', 'percentile_disc', 'CONTEXT', 'percentile_conversion', 30, {'level': 4, 'auto_convert': False, 'requires_review': True}),
@@ -1797,6 +1956,544 @@ MAPPINGS = [
     ('SYNTAX', 'OUTPUT INTO @table', 'RETURNING ... INTO / staging CTE', 'PATTERN', 'output_into_handler', 90, {'level': 4, 'auto_convert': False, 'requires_review': True, 'semantic_difference': 'PostgreSQL uses RETURNING col INTO var or WITH inserted AS (...) INSERT INTO target.'}),
 ]
 
+# PostgreSQL source function -> registered MSSQL rewrite handler. These rows are
+# stored beside the MSSQL->PostgreSQL mappings but isolated in FUNCTION_REVERSE,
+# so they are consulted only by reverse lookup and cannot alter the forward path.
+_POSTGRES_MSSQL_FUNCTION_HANDLERS = [
+    ('DATE_TRUNC', 'date_trunc_handler'),
+    ('DATE_PART', 'date_part_handler'),
+    ('MAKE_DATE', 'make_date_handler'),
+    ('MAKE_TIME', 'make_time_handler'),
+    ('MAKE_TIMESTAMP', 'make_timestamp_handler'),
+    ('MAKE_TIMESTAMPTZ', 'make_timestamptz_handler'),
+    ('TO_CHAR', 'to_char_handler'),
+    ('TO_DATE', 'to_date_handler'),
+    ('TO_TIMESTAMP', 'to_timestamp_handler'),
+    ('STRPOS', 'strpos_handler'),
+    ('SUBSTR', 'substr_handler'),
+    ('SUBSTRING', 'substring_handler'),
+    ('LENGTH', 'length_handler'),
+    ('CHAR_LENGTH', 'length_handler'),
+    ('CHARACTER_LENGTH', 'length_handler'),
+    ('OCTET_LENGTH', 'octet_length_handler'),
+    ('BTRIM', 'btrim_handler'),
+    ('LPAD', 'lpad_handler'),
+    ('RPAD', 'rpad_handler'),
+    ('REPEAT', 'repeat_handler'),
+    ('OVERLAY', 'overlay_handler'),
+    ('SPLIT_PART', 'split_part_handler'),
+    ('STRING_TO_ARRAY', 'string_to_array_handler'),
+    ('STRING_TO_TABLE', 'string_to_table_handler'),
+    ('CHR', 'chr_handler'),
+    ('CEIL', 'ceil_handler'),
+    ('TRUNC', 'trunc_handler'),
+    ('MOD', 'mod_handler'),
+    ('LN', 'ln_handler'),
+    ('LOG', 'log_handler'),
+    ('ATAN2', 'atan2_handler'),
+    ('RANDOM', 'random_handler'),
+    ('GEN_RANDOM_UUID', 'gen_random_uuid_handler'),
+    ('UUID_GENERATE_V4', 'gen_random_uuid_handler'),
+    ('MD5', 'md5_handler'),
+    ('DIGEST', 'digest_handler'),
+    ('PG_INPUT_IS_VALID', 'pg_input_is_valid_handler'),
+    ('JSONB_EXTRACT_PATH_TEXT', 'json_extract_path_text_handler'),
+    ('JSON_EXTRACT_PATH_TEXT', 'json_extract_path_text_handler'),
+    ('JSONB_EXTRACT_PATH', 'json_extract_path_handler'),
+    ('JSON_EXTRACT_PATH', 'json_extract_path_handler'),
+    ('JSONB_SET', 'jsonb_set_handler'),
+    ('JSON_SET', 'jsonb_set_handler'),
+    ('JSONB_ARRAY_LENGTH', 'jsonb_array_length_handler'),
+    ('JSON_ARRAY_LENGTH', 'jsonb_array_length_handler'),
+    ('JSONB_BUILD_OBJECT', 'jsonb_build_object_handler'),
+    ('JSON_BUILD_OBJECT', 'jsonb_build_object_handler'),
+    ('QUOTE_IDENT', 'quote_ident_handler'),
+    ('QUOTE_LITERAL', 'quote_literal_handler'),
+    ('FORMAT', 'pg_format_handler'),
+    ('CURRENT_SETTING', 'current_setting_handler'),
+    ('NEXTVAL', 'nextval_handler'),
+    ('REGEXP_INSTR', 'regexp_instr_handler'),
+]
+
+# CURRENT_TIMESTAMP is a special SQLGlot AST node, so reverse conversion uses
+# a direct database target instead of a callable function handler.
+MAPPINGS.append(
+    ('FUNCTION_REVERSE', 'CURRENT_TIMESTAMP', 'CURRENT_TIMESTAMP', 'EXACT', None, 100, {'direct_target': True})
+)
+MAPPINGS.append(
+    ('FUNCTION_REVERSE', 'SYSDATETIME()', 'CLOCK_TIMESTAMP', 'EXACT', None, 90, {'direct_target': True})
+)
+_POSTGRES_MSSQL_FUNCTION_OPTIONS = {
+    'PG_INPUT_IS_VALID': {
+        'type_argument_indexes': [1],
+        'validation_template': 'TRY_CONVERT({type}, {value}) IS NOT NULL',
+        'json_validation_template': 'ISJSON({value}) = 1',
+        'safe_cast_case_rewrite': {
+            'is_active': True,
+            'target_template': 'TRY_CONVERT({type}, {value})',
+            'style_target_template': 'TRY_CONVERT({type}, {value}, {style})',
+            'regex_validation_styles': [
+                {
+                    'type': 'DATE',
+                    'pattern': r'^\d{4}-\d{2}-\d{2}$',
+                    'style': 23,
+                },
+            ],
+            'unwrap_text_types': [
+                'TEXT',
+                'VARCHAR',
+                'CHARACTER VARYING',
+                'NVARCHAR',
+                'CHAR',
+                'NCHAR',
+            ],
+            'require_else_null': True,
+        },
+    },
+    'REGEXP_INSTR': {
+        'target_function': 'PATINDEX',
+        'max_pattern_length': 8000,
+        'wildcard_token': '%',
+        'single_char_token': '_',
+        'regex_any_many': '.*',
+        'regex_any_single': '.',
+        'start_anchor': '^',
+        'end_anchor': '$',
+        'supported_defaults': {
+            'start': 1,
+            'occurrence': 1,
+            'endoption': 0,
+            'subexpr': 0,
+        },
+        'supported_flags': ['', 'i', 'c'],
+        'case_insensitive_flag': 'i',
+        'case_insensitive_template': '{target_function}({pattern}, LOWER({value}))',
+        'char_class_pattern': r'\^?[A-Za-z0-9 -]+',
+        'escape_prefix': '\\',
+        'shorthand_classes': {'d': '[0-9]'},
+        'max_exact_repeat_count': 64,
+        'unsupported_regex_tokens': ['+', '?', '(', ')', '|'],
+        'null_result_type': 'INT',
+    },
+    'DATE_PART': {
+        'result_functions': {'DATEPART': 'INT', 'EXTRACT': 'INT', 'DATEDIFF': 'INT'},
+        'constructor_component_rewrites': [
+            {
+                'constructor': 'DATEFROMPARTS',
+                'component_positions': {'0': 'YEAR', '1': 'MONTH'},
+                'function_map': {'YEAR': 'YEAR', 'MONTH': 'MONTH'},
+            },
+        ],
+        'expression_patterns': [
+            {
+                'postgres_pattern': "timezone('UTC', CURRENT_TIMESTAMP)",
+                'mssql_template': 'GETUTCDATE()',
+            },
+            {
+                'postgres_pattern': "timezone('UTC', clock_timestamp())",
+                'mssql_template': 'SYSUTCDATETIME()',
+            },
+            {
+                'postgres_pattern': "(__value AT TIME ZONE 'UTC') + (__offset * INTERVAL '1 MINUTE')",
+                'mssql_template': 'SWITCHOFFSET(__value, __offset)',
+            },
+            {
+                'postgres_pattern': 'EXTRACT(YEAR FROM __end) - EXTRACT(YEAR FROM __start)',
+                'mssql_template': 'DATEDIFF(YEAR, __start, __end)',
+            },
+            {
+                'postgres_pattern': '(EXTRACT(YEAR FROM __end) * 4 + EXTRACT(QUARTER FROM __end)) - (EXTRACT(YEAR FROM __start) * 4 + EXTRACT(QUARTER FROM __start))',
+                'mssql_template': 'DATEDIFF(QUARTER, __start, __end)',
+            },
+            {
+                'postgres_pattern': '(EXTRACT(YEAR FROM __end) * 12 + EXTRACT(MONTH FROM __end)) - (EXTRACT(YEAR FROM __start) * 12 + EXTRACT(MONTH FROM __start))',
+                'mssql_template': 'DATEDIFF(MONTH, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'CAST(__end AS DATE) - CAST(__start AS DATE)',
+                'mssql_template': 'DATEDIFF(DAY, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR((CAST(__end AS DATE) - DATE \'1900-01-07\')::numeric / 7) - FLOOR((CAST(__start AS DATE) - DATE \'1900-01-07\')::numeric / 7)',
+                'mssql_template': 'DATEDIFF(WEEK, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'hour\', __end) - DATE_TRUNC(\'hour\', __start))) / 3600)',
+                'mssql_template': 'DATEDIFF(HOUR, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'minute\', __end) - DATE_TRUNC(\'minute\', __start))) / 60)',
+                'mssql_template': 'DATEDIFF(MINUTE, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'second\', __end) - DATE_TRUNC(\'second\', __start))) / 1)',
+                'mssql_template': 'DATEDIFF(SECOND, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'millisecond\', __end) - DATE_TRUNC(\'millisecond\', __start))) / 0.001)',
+                'mssql_template': 'DATEDIFF(MILLISECOND, __start, __end)',
+            },
+            {
+                'postgres_pattern': 'FLOOR(EXTRACT(EPOCH FROM (DATE_TRUNC(\'microsecond\', __end) - DATE_TRUNC(\'microsecond\', __start))) / 0.000001)',
+                'mssql_template': 'DATEDIFF(MICROSECOND, __start, __end)',
+            },
+        ],
+        'unit_map': {
+            'year': 'YEAR', 'years': 'YEAR', 'yr': 'YEAR', 'y': 'YEAR',
+            'quarter': 'QUARTER', 'quarters': 'QUARTER', 'qtr': 'QUARTER',
+            'month': 'MONTH', 'months': 'MONTH', 'mon': 'MONTH', 'mons': 'MONTH',
+            'day': 'DAY', 'days': 'DAY', 'd': 'DAY', 'doy': 'DAYOFYEAR',
+            'week': 'ISO_WEEK', 'weeks': 'ISO_WEEK', 'w': 'ISO_WEEK',
+            'hour': 'HOUR', 'hours': 'HOUR', 'hr': 'HOUR', 'h': 'HOUR',
+            'minute': 'MINUTE', 'minutes': 'MINUTE', 'min': 'MINUTE',
+            'mins': 'MINUTE', 'm': 'MINUTE', 'second': 'SECOND',
+            'seconds': 'SECOND', 'sec': 'SECOND', 'secs': 'SECOND', 's': 'SECOND',
+            'millisecond': 'MILLISECOND', 'milliseconds': 'MILLISECOND', 'ms': 'MILLISECOND',
+            'microsecond': 'MICROSECOND', 'microseconds': 'MICROSECOND', 'us': 'MICROSECOND',
+        },
+        'interval_unit_map': {
+            'year': 'YEAR', 'years': 'YEAR', 'yr': 'YEAR', 'yrs': 'YEAR',
+            'quarter': 'QUARTER', 'quarters': 'QUARTER',
+            'month': 'MONTH', 'months': 'MONTH', 'mon': 'MONTH', 'mons': 'MONTH',
+            'week': 'WEEK', 'weeks': 'WEEK',
+            'day': 'DAY', 'days': 'DAY',
+            'hour': 'HOUR', 'hours': 'HOUR', 'hr': 'HOUR', 'hrs': 'HOUR',
+            'minute': 'MINUTE', 'minutes': 'MINUTE', 'min': 'MINUTE', 'mins': 'MINUTE',
+            'second': 'SECOND', 'seconds': 'SECOND', 'sec': 'SECOND', 'secs': 'SECOND',
+            'millisecond': 'MILLISECOND', 'milliseconds': 'MILLISECOND', 'ms': 'MILLISECOND',
+            'microsecond': 'MICROSECOND', 'microseconds': 'MICROSECOND',
+        },
+        'special_unit_map': {
+            'dow': '((DATEPART(WEEKDAY, __dt) + @@DATEFIRST - 1) % 7)',
+            'isodow': '(((DATEPART(WEEKDAY, __dt) + @@DATEFIRST - 2) % 7) + 1)',
+            'epoch': {
+                'value': "DATEDIFF_BIG(SECOND, '1970-01-01T00:00:00', CAST(__dt AS DATETIME2))",
+                'subtraction': "DATEDIFF_BIG(SECOND, __start, __end)",
+            },
+        },
+        'month_end_rewrite': {
+            'is_active': True,
+            'truncate_function': 'DATE_TRUNC',
+            'truncate_unit': 'month',
+            'interval_adjustments': {'MONTH': 1, 'DAY': -1},
+            'target_function': 'EOMONTH',
+            'result_function': 'EOMONTH',
+            'result_type': 'DATE',
+        },
+    },
+    'DATE_TRUNC': {
+        'unit_map': {
+            'year': 'YEAR', 'years': 'YEAR', 'quarter': 'QUARTER',
+            'quarters': 'QUARTER', 'month': 'MONTH', 'months': 'MONTH',
+            'week': 'ISO_WEEK', 'weeks': 'ISO_WEEK', 'day': 'DAY', 'days': 'DAY',
+            'hour': 'HOUR', 'hours': 'HOUR', 'minute': 'MINUTE', 'minutes': 'MINUTE',
+            'second': 'SECOND', 'seconds': 'SECOND', 'millisecond': 'MILLISECOND',
+            'milliseconds': 'MILLISECOND', 'microsecond': 'MICROSECOND',
+            'microseconds': 'MICROSECOND',
+        },
+    },
+    'TO_CHAR': {
+        'type_category_mappings': {
+            'numeric': ['SMALLINT', 'INT', 'INTEGER', 'BIGINT', 'TINYINT', 'DECIMAL', 'NUMERIC', 'REAL', 'FLOAT', 'DOUBLE PRECISION', 'MONEY', 'SMALLMONEY'],
+            'date': ['DATE'],
+            'time': ['TIME', 'TIME WITHOUT TIME ZONE', 'TIME WITH TIME ZONE'],
+            'timestamp': ['TIMESTAMP', 'TIMESTAMP WITHOUT TIME ZONE', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMPTZ', 'DATETIME', 'DATETIME2', 'SMALLDATETIME', 'DATETIMEOFFSET'],
+            'interval': ['INTERVAL'],
+            'text': ['TEXT', 'VARCHAR', 'CHARACTER VARYING', 'CHAR', 'CHARACTER', 'BPCHAR', 'NVARCHAR', 'NCHAR', 'STRING'],
+        },
+        'date_time_categories': ['date', 'time', 'timestamp'],
+        'numeric_category': 'numeric',
+        'ast_type_categories': {
+            'CurrentDate': 'date',
+            'CurrentTime': 'time',
+            'CurrentTimestamp': 'timestamp',
+        },
+        'result_functions': {
+            'NOW': 'TIMESTAMP WITH TIME ZONE',
+            'CLOCK_TIMESTAMP': 'TIMESTAMP WITH TIME ZONE',
+            'STATEMENT_TIMESTAMP': 'TIMESTAMP WITH TIME ZONE',
+            'TRANSACTION_TIMESTAMP': 'TIMESTAMP WITH TIME ZONE',
+        },
+        'numeric_format_detect_tokens': ['9', '0'],
+        'require_numeric_culture': True,
+        'roman_max': 3999,
+        'roman_invalid_result': '###############',
+        'scientific_format_template': '0{fraction}{exponent}',
+        'roman_digit_mappings': [
+            {'divisor': 1000, 'digits': ['', 'M', 'MM', 'MMM', '', '', '', '', '', '']},
+            {'divisor': 100, 'digits': ['', 'C', 'CC', 'CCC', 'CD', 'D', 'DC', 'DCC', 'DCCC', 'CM']},
+            {'divisor': 10, 'digits': ['', 'X', 'XX', 'XXX', 'XL', 'L', 'LX', 'LXX', 'LXXX', 'XC']},
+            {'divisor': 1, 'digits': ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX']},
+        ],
+        'numeric_format_token_mappings': [
+            {
+                'source_token': source_token,
+                'target_token': target_token,
+                'transform_type': transform_type,
+                'priority': priority,
+                'is_active': True,
+                'category': 'modifier' if source_token == 'FM' else 'numeric',
+                'format_role': 'modifier' if source_token == 'FM' else 'field',
+                'category_priority': 10 if source_token == 'MI' else 100,
+                'numeric_role': numeric_role,
+                **({
+                    'suffixes': {
+                        'one': 'ST' if suffix_case == 'upper' else 'st',
+                        'two': 'ND' if suffix_case == 'upper' else 'nd',
+                        'few': 'RD' if suffix_case == 'upper' else 'rd',
+                        'other': 'TH' if suffix_case == 'upper' else 'th',
+                    }
+                } if suffix_case else {}),
+                **({
+                    'sign_values': {
+                        'positive': '+' if source_token in ('S', 'SG', 'PL') else (' ' if source_token == 'MI' else ''),
+                        'negative': '-' if source_token in ('S', 'SG', 'MI') else (' ' if source_token == 'PL' else ''),
+                        'zero': ' ' if source_token in ('MI', 'PL') else ('+' if source_token in ('S', 'SG') else ''),
+                    }
+                } if numeric_role.startswith('sign') else {}),
+                **({'unsupported_reason': reason} if reason else {}),
+                **({'sections': sections} if sections else {}),
+            }
+            for source_token, target_token, transform_type, priority, reason, sections, numeric_role, suffix_case in [
+                ('FM', '', 'FILL_MODE', 120, None, None, 'fill_mode', None),
+                ('B', '', 'BLANK_ZERO', 110, None, None, 'blank_zero', None),
+                ('9', '#', 'FORMAT', 100, None, None, 'optional_digit', None),
+                ('0', '0', 'FORMAT', 100, None, None, 'required_digit', None),
+                ('EEEE', 'E+00', 'SCIENTIFIC', 120, None, None, 'scientific', None),
+                ('RN', '', 'ROMAN', 110, None, None, 'roman', 'upper'),
+                ('rn', '', 'ROMAN', 110, None, None, 'roman', 'lower'),
+                ('MI', '', 'SIGN', 110, None, None, 'sign_after_minus', None),
+                ('PL', '', 'SIGN', 110, None, None, 'sign_plus', None),
+                ('SG', '', 'SIGN', 110, None, None, 'sign', None),
+                ('PR', '', 'SIGN_BRACKETS', 110, None, None, 'sign_brackets', None),
+                ('V', '', 'SCALE', 110, None, None, 'scale', None),
+                ('S', '', 'SIGN', 100, None, None, 'sign', None),
+                ('D', '.', 'FORMAT', 100, None, None, 'decimal_separator', None),
+                ('G', ',', 'FORMAT', 100, None, None, 'group_separator', None),
+                ('L', 'L', 'LOCALE_CURRENCY', 100, None, None, 'locale_currency', None),
+                ('C', '', 'ISO_CURRENCY', 100, None, None, 'iso_currency', None),
+                ('TH', '', 'ORDINAL', 100, None, None, 'ordinal_suffix', 'upper'),
+                ('th', '', 'ORDINAL', 100, None, None, 'ordinal_suffix', 'lower'),
+            ]
+        ],
+        'format_token_mappings': [
+            {
+                'source_token': source_token,
+                'target_token': target_token,
+                'transform_type': 'FORMAT',
+                'priority': 100,
+                'is_active': True,
+                'category': 'date_time',
+                'format_role': 'modifier' if source_token in ('FM', 'TM') else 'field',
+                'category_priority': 10 if source_token == 'MI' else 100,
+            }
+            for source_token, target_token in [
+                ('FMMonth', 'MMMM'), ('TMMonth', 'MMMM'), ('Month', 'MMMM'), ('MONTH', 'MMMM'),
+                ('Mon', 'MMM'), ('MON', 'MMM'), ('FMDay', 'dddd'), ('TMDay', 'dddd'),
+                ('Day', 'dddd'), ('DAY', 'dddd'), ('Dy', 'ddd'), ('DY', 'ddd'),
+                ('YYYY', 'yyyy'), ('YYY', 'yyy'), ('YY', 'yy'), ('Y', 'y'),
+                ('FMMM', 'M'), ('MM', 'MM'),
+                ('FMDD', 'd'), ('DD', 'dd'), ('HH24', 'HH'), ('FMHH24', 'H'),
+                ('HH12', 'hh'), ('FMHH12', 'h'), ('HH', 'hh'), ('FMMI', 'm'),
+                ('MI', 'mm'), ('FMSS', 's'), ('SS', 'ss'), ('US', 'ffffff'),
+                ('MS', 'fff'), ('A.M.', 'tt'), ('P.M.', 'tt'), ('AM', 'tt'), ('PM', 'tt'),
+                ('TM', ''), ('FM', ''), ('TZH:TZM', 'zzz'), ('TZH', 'zz'),
+            ]
+        ] + [
+            {
+                'source_token': source_token,
+                'target_token': '',
+                'transform_type': 'UNSUPPORTED',
+                'priority': 120,
+                'is_active': True,
+                'unsupported_reason': reason,
+                'category': 'date_time',
+                'format_role': 'field',
+            }
+            for source_token, reason in [
+                ('IYYY', 'ISO week-year formatting has no direct SQL Server FORMAT token.'),
+                ('IYY', 'ISO week-year formatting has no direct SQL Server FORMAT token.'),
+                ('DDD', 'Day-of-year formatting requires a configured DATEPART expression.'),
+                ('SSSSS', 'Seconds-since-midnight formatting requires a composed expression.'),
+                ('IW', 'ISO week formatting has no direct SQL Server FORMAT token.'),
+                ('WW', 'PostgreSQL week-of-year numbering differs from SQL Server week formats.'),
+                ('W', 'PostgreSQL week-of-month formatting has no direct SQL Server equivalent.'),
+                ('Q', 'Quarter formatting has no direct SQL Server FORMAT token.'),
+                ('D', 'Day-of-week numbering depends on PostgreSQL semantics and SQL Server DATEFIRST.'),
+                ('TH', 'Ordinal suffix formatting requires a language-aware expression.'),
+                ('th', 'Ordinal suffix formatting requires a language-aware expression.'),
+            ]
+        ] + [
+            {
+                'source_token': source_token,
+                'target_token': target_token,
+                'transform_type': 'DATENAME',
+                'priority': 110,
+                'is_active': True,
+                'category': 'date_time',
+                'format_role': 'field',
+            }
+            for source_token, target_token in [
+                ('Month', 'MONTH'), ('FMMonth', 'MONTH'),
+                ('Day', 'WEEKDAY'), ('FMDay', 'WEEKDAY'),
+            ]
+        ],
+    },
+    'TO_DATE': {
+        'style_map': {
+            'YYYY-MM-DD HH24:MI:SS': 120,
+            'YYYY-MM-DD HH24:MI:SS.MS': 121,
+            'YYYY-MM-DD': 23,
+            'YYYY/MM/DD': 111,
+            'YYYYMMDD': 112,
+            'MM/DD/YYYY': 101,
+            'MM-DD-YYYY': 110,
+            'DD/MM/YYYY': 103,
+            'DD.MM.YYYY': 104,
+            'DD-MM-YYYY': 105,
+            'HH24:MI:SS': 108,
+            'HH24:MI:SS:MS': 114,
+        },
+    },
+    'TO_TIMESTAMP': {
+        'style_map': {
+            'YYYY-MM-DD HH24:MI:SS': 120,
+            'YYYY-MM-DD HH24:MI:SS.MS': 121,
+            'YYYY-MM-DD': 23,
+            'YYYY/MM/DD': 111,
+            'YYYYMMDD': 112,
+            'MM/DD/YYYY': 101,
+            'MM-DD-YYYY': 110,
+            'DD/MM/YYYY': 103,
+            'DD.MM.YYYY': 104,
+            'DD-MM-YYYY': 105,
+            'HH24:MI:SS': 108,
+            'HH24:MI:SS:MS': 114,
+        },
+    },
+}
+MAPPINGS.extend(
+    (
+        'FUNCTION_REVERSE',
+        f'MSSQL_HANDLER_{function_name}()',
+        f'{function_name}()',
+        'PATTERN',
+        handler_name,
+        100,
+        (
+            {'handler_options': _POSTGRES_MSSQL_FUNCTION_OPTIONS[function_name]}
+            if function_name in _POSTGRES_MSSQL_FUNCTION_OPTIONS
+            else {}
+        ),
+    )
+    for function_name, handler_name in _POSTGRES_MSSQL_FUNCTION_HANDLERS
+)
+MAPPINGS.extend(
+    (
+        'FUNCTION_REVERSE',
+        target_sql,
+        f'{function_name}()',
+        'EXACT',
+        None,
+        100,
+        {'direct_target': True},
+    )
+    for function_name, target_sql in {
+        # FUNCTION_REVERSE rows are unique by source_value in the database.
+        # Parenthesized forms preserve the result while keeping these aliases
+        # distinct from each other and from the CURRENT_TIMESTAMP row above.
+        'NOW': '(CURRENT_TIMESTAMP)',
+        'TRANSACTION_TIMESTAMP': '((CURRENT_TIMESTAMP))',
+        'STATEMENT_TIMESTAMP': 'GETDATE()',
+        'CURRENT_DATE': 'CAST(GETDATE() AS DATE)',
+        'CURRENT_TIME': 'CAST(GETDATE() AS TIME)',
+        'LASTVAL': 'SCOPE_IDENTITY()',
+        'VERSION': '@@VERSION',
+        'PG_BACKEND_PID': '@@SPID',
+        'CURRENT_DATABASE': 'DB_NAME()',
+        'CURRENT_SCHEMA': 'SCHEMA_NAME()',
+    }.items()
+)
+
+
+def _with_reverse_support_metadata(mapping):
+    """Declare whether a seeded forward rule has a safe reverse rule."""
+    (
+        category_name,
+        source_value,
+        target_value,
+        match_type,
+        handler_name,
+        priority,
+        metadata,
+    ) = mapping
+    category = str(category_name).strip().upper()
+    source = str(source_value).strip().upper()
+    target = str(target_value or "").strip().upper()
+    meta = dict(metadata) if isinstance(metadata, dict) else {}
+
+    if category == "DATA_TYPE":
+        supported = True
+    elif category == "FUNCTION_REVERSE":
+        supported = True
+    elif category == "FUNCTION":
+        # A function-to-expression rewrite (for example CHOOSE() -> CASE)
+        # cannot be mechanically inverted. Preserve only true identity rules.
+        source_name = source.removesuffix("()")
+        target_name = target.removesuffix("()")
+        supported = bool(source_name and source_name == target_name)
+    elif category == "OPERATOR":
+        token_pattern = r"[!<>=~^&#|+*/%\-]+"
+        supported = (
+            str(match_type).strip().upper() == "EXACT"
+            and re.fullmatch(token_pattern, source) is not None
+            and re.fullmatch(token_pattern, target) is not None
+        )
+        if supported:
+            # Reverse outputs are canonical PostgreSQL/T-SQL operators; never
+            # emit SQL Server's deprecated !< / !> aliases from PostgreSQL.
+            meta.setdefault("reverse_target", source)
+    elif category == "CONTROL_FLOW":
+        supported = "tsql_expression" in meta
+    elif category == "ERROR_HANDLING":
+        supported = "tsql_predicate" in meta
+    else:
+        supported = (
+            str(match_type).strip().upper() == "EXACT"
+            and source == target
+        )
+
+    supported = bool(meta.get("reverse_supported", supported))
+    meta["reverse_supported"] = supported
+    if not supported:
+        if category == "FUNCTION":
+            reason = (
+                "Forward function conversion is not a callable reverse mapping; "
+                "define a PostgreSQL-specific reverse handler if needed."
+            )
+        elif category == "OPERATOR":
+            reason = (
+                "This operator rule is a contextual rewrite and cannot be "
+                "inverted as a token mapping."
+            )
+        else:
+            reason = "No safe reverse mapping is defined for this seeded rule."
+        meta.setdefault("reverse_reason", reason)
+    return (
+        category_name,
+        source_value,
+        target_value,
+        match_type,
+        handler_name,
+        priority,
+        meta,
+    )
+
+
+# Keep reverse support visible in the seed definitions and in rows upserted to
+# the database. Forward conversion continues to use the original source/target.
+MAPPINGS = [_with_reverse_support_metadata(mapping) for mapping in MAPPINGS]
+
 # =========================================================
 # HIGH-PERFORMANCE SEEDING FUNCTIONS (SQLAlchemy Models)
 # =========================================================
@@ -1883,6 +2580,12 @@ def seed_mappings(
             )
 
         meta = dict(metadata) if isinstance(metadata, dict) else {}
+        if category_name == "DATA_TYPE":
+            reverse_priority = _REVERSE_DATA_TYPE_PRIORITIES.get(
+                str(source_value).strip().upper()
+            )
+            if reverse_priority is not None:
+                meta["reverse_priority"] = reverse_priority
         if handler_name and "handler_name" not in meta:
             meta["handler_name"] = handler_name
 
@@ -1923,35 +2626,58 @@ def seed_mappings(
     result = session.execute(stmt)
     affected_rows = result.all()
 
-    # Older seed revisions also stored PIVOT/UNPIVOT as advisory SPECIAL rules.
-    # The active SYNTAX rules now dispatch real AST handlers, so deactivate
-    # those redundant entries for databases that were seeded before this cleanup.
+    # Remove obsolete legacy rows that are no longer part of the seed.
     special_category_id = category_map.get("SPECIAL")
     if special_category_id is not None:
         session.execute(
-            update(ConversionMapping)
+            delete(ConversionMapping)
             .where(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == special_category_id,
                 ConversionMapping.source_value.in_(("PIVOT", "UNPIVOT")),
             )
-            .values(is_active=False, updated_at=func.now())
         )
-    # OPENJSON is handled as a structured JSON table source, not as a scalar
-    # FUNCTION handler. Deactivate that legacy row along with the obsolete IIF
-    # handler so stale metadata cannot dispatch the wrong conversion path.
+    # OPENJSON is a structured JSON table source, and IIF uses its active
+    # syntax rule; neither needs a legacy scalar FUNCTION mapping.
     function_category_id = category_map.get("FUNCTION")
     if function_category_id is not None:
         session.execute(
-            update(ConversionMapping)
+            delete(ConversionMapping)
             .where(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == function_category_id,
                 func.upper(ConversionMapping.source_value).in_(("IIF()", "OPENJSON()")),
             )
-            .values(is_active=False, updated_at=func.now())
+        )
+    # These functions are now represented by direct reverse mappings. Remove
+    # legacy handler placeholders that can surface as MSSQL_HANDLER_* output.
+    function_reverse_category_id = category_map.get("FUNCTION_REVERSE")
+    if function_reverse_category_id is not None:
+        session.execute(
+            delete(ConversionMapping)
+            .where(
+                ConversionMapping.source_dialect_id == source_dialect_id,
+                ConversionMapping.target_dialect_id == target_dialect_id,
+                ConversionMapping.category_id == function_reverse_category_id,
+                ConversionMapping.source_value.in_(
+                    (
+                        "MSSQL_HANDLER_CLOCK_TIMESTAMP()",
+                        "MSSQL_HANDLER_CURRENT_TIMESTAMP()",
+                        "MSSQL_HANDLER_NOW()",
+                        "MSSQL_HANDLER_TRANSACTION_TIMESTAMP()",
+                        "MSSQL_HANDLER_STATEMENT_TIMESTAMP()",
+                        "MSSQL_HANDLER_CURRENT_DATE()",
+                        "MSSQL_HANDLER_CURRENT_TIME()",
+                        "MSSQL_HANDLER_LASTVAL()",
+                        "MSSQL_HANDLER_VERSION()",
+                        "MSSQL_HANDLER_PG_BACKEND_PID()",
+                        "MSSQL_HANDLER_CURRENT_DATABASE()",
+                        "MSSQL_HANDLER_CURRENT_SCHEMA()",
+                    )
+                ),
+            )
         )
     # QUOTENAME is handled by its active FUNCTION handler. The older
     # IDENTIFIER-category advisory row duplicated that source rule and has no
@@ -1959,14 +2685,26 @@ def seed_mappings(
     identifier_category_id = category_map.get("IDENTIFIER")
     if identifier_category_id is not None:
         session.execute(
-            update(ConversionMapping)
+            delete(ConversionMapping)
             .where(
                 ConversionMapping.source_dialect_id == source_dialect_id,
                 ConversionMapping.target_dialect_id == target_dialect_id,
                 ConversionMapping.category_id == identifier_category_id,
                 func.upper(ConversionMapping.source_value) == "QUOTENAME",
             )
-            .values(is_active=False, updated_at=func.now())
+        )
+    # DATA_TYPE_ADVANCED was advisory-only; executable mappings live in
+    # DATA_TYPE, so remove obsolete advanced rows.
+    advanced_type_category_id = category_map.get("DATA_TYPE_ADVANCED")
+    if advanced_type_category_id is not None:
+        session.execute(
+            delete(ConversionMapping)
+            .where(
+                ConversionMapping.source_dialect_id == source_dialect_id,
+                ConversionMapping.target_dialect_id == target_dialect_id,
+                ConversionMapping.category_id == advanced_type_category_id,
+                ConversionMapping.is_active.is_(True),
+            )
         )
     return len(affected_rows)
 

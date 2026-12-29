@@ -2,6 +2,7 @@
 
 from src.formatters.base import BaseOutputFormatter, OutputFormattingError
 from src.formatters.postgres import PostgreSQLFormatter
+from src.formatters.mssql import MSSQLFormatter
 
 
 class OutputFormatterRegistry:
@@ -26,3 +27,4 @@ class OutputFormatterRegistry:
 
 output_formatter_registry = OutputFormatterRegistry()
 output_formatter_registry.register("postgres", PostgreSQLFormatter())
+output_formatter_registry.register("mssql", MSSQLFormatter())
