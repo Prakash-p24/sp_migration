@@ -1,6 +1,7 @@
 """Generate PostgreSQL procedure SQL from PostgreSQL-target procedure IR."""
 
 from copy import deepcopy
+import os
 import re
 from collections.abc import Iterable
 
@@ -14,6 +15,9 @@ from src.converters.mssql_to_postgres.dynamic_sql import (
     split_sql_commas,
 )
 from src.converters.mssql_to_postgres.json_handler import OpenJsonRenderer
+from src.converters.mssql_to_postgres.statement_handlers import (
+    statement_produces_result_cursor,
+)
 from src.converters.mssql_to_postgres.sqlglot_transpiler import (
     SQLFragmentTranslationError,
     strip_tsql_national_string_prefixes,
@@ -40,6 +44,49 @@ class PostgreSQLGenerationError(ValueError):
 
 class PostgreSQLGenerator(BaseGenerator):
     """Render the supported common IR subset as a PL/pgSQL procedure."""
+
+    _CACHED_PG_MAJOR_VERSION: int | None = None
+
+    def __init__(self, target_pg_version: int | str | None = None) -> None:
+        self._target_pg_version = target_pg_version
+
+    @classmethod
+    def _parse_pg_major_version(cls, raw: int | str | None) -> int | None:
+        if raw is None:
+            return None
+        if isinstance(raw, int):
+            return raw if raw >= 10000 and False else raw
+        text = str(raw).strip()
+        match = re.match(r"(\d+)", text)
+        return int(match.group(1)) if match else None
+
+    def _target_postgres_major_version(self) -> int:
+        explicit = self._parse_pg_major_version(self._target_pg_version)
+        if explicit is not None:
+            return explicit
+        env_ver = self._parse_pg_major_version(
+            os.getenv("TARGET_POSTGRES_VERSION") or os.getenv("POSTGRES_VERSION")
+        )
+        if env_ver is not None:
+            return env_ver
+        if PostgreSQLGenerator._CACHED_PG_MAJOR_VERSION is not None:
+            return PostgreSQLGenerator._CACHED_PG_MAJOR_VERSION
+        detected = 18
+        if os.getenv("DATABASE_URL"):
+            try:
+                from sqlalchemy import text
+                from src.database.connection import engine
+
+                with engine.connect() as conn:
+                    ver_num = conn.execute(
+                        text("SELECT current_setting('server_version_num')::integer")
+                    ).scalar()
+                    if isinstance(ver_num, int) and ver_num >= 10000:
+                        detected = ver_num // 10000
+            except Exception:
+                detected = 18
+        PostgreSQLGenerator._CACHED_PG_MAJOR_VERSION = detected
+        return detected
 
     def generate(self, node: Procedure) -> str:
         if not isinstance(node, Procedure):
@@ -100,6 +147,7 @@ class PostgreSQLGenerator(BaseGenerator):
                 "IDENTITY_COLUMN_MAPPING_NOT_FOUND",
                 "OUTPUT_MAPPING_NOT_FOUND",
                 "OUTPUT_SEMANTIC_TRANSLATION_FAILED",
+                "TRANSACTION_CONTEXT_INCOMPATIBLE",
             }
         ]
         if blocking_warnings:
@@ -130,6 +178,7 @@ class PostgreSQLGenerator(BaseGenerator):
         self._variable_names = build_variable_name_map(
             node.parameters, node.declarations
         )
+        self._transaction_context = node.metadata.get("transaction_context", {})
         self._variable_types = build_variable_type_map(
             node.parameters, node.declarations, self._variable_names
         )
@@ -174,6 +223,7 @@ class PostgreSQLGenerator(BaseGenerator):
         self._variable_names = build_variable_name_map(
             node.parameters, node.declarations
         )
+        self._transaction_context = node.metadata.get("transaction_context", {})
         self._variable_types = build_variable_type_map(
             node.parameters, node.declarations, self._variable_names
         )
@@ -205,6 +255,36 @@ class PostgreSQLGenerator(BaseGenerator):
         self._has_opened_result_cursor = False
         self._rendered_table_variable_setups: set[str] = set()
         used_names = {name.casefold() for name in self._variable_names.values()}
+        self._diag_sqlstate_var = None
+        self._diag_message_var = None
+        self._diag_context_var = None
+        if self._has_catch_diagnostic_propagation(node.body):
+            self._diag_sqlstate_var = self._unique_internal_name(
+                "v_returned_sqlstate", " ".join(used_names)
+            )
+            used_names.add(self._diag_sqlstate_var.casefold())
+            self._diag_message_var = self._unique_internal_name(
+                "v_message_text", " ".join(used_names)
+            )
+            used_names.add(self._diag_message_var.casefold())
+            configured_ctx = next(
+                (
+                    options.get("context_variable")
+                    for key in ("ERROR_LINE", "ERROR_PROCEDURE")
+                    if isinstance(
+                        (options := self._function_handler_options.get(key)), dict
+                    )
+                    and isinstance(options.get("context_variable"), str)
+                ),
+                None,
+            )
+            if configured_ctx:
+                self._diag_context_var = configured_ctx
+            else:
+                self._diag_context_var = self._unique_internal_name(
+                    "v_error_context", " ".join(used_names)
+                )
+                used_names.add(self._diag_context_var.casefold())
         self._dynamic_sql_row_name = "v_dynamic_sql_row"
         suffix = 2
         while self._dynamic_sql_row_name.casefold() in used_names:
@@ -394,6 +474,20 @@ class PostgreSQLGenerator(BaseGenerator):
         declarations = []
         if self._has_dynamic_insert_exec:
             declarations.append("    " * indent + f"{self._quote(self._dynamic_sql_row_name)} RECORD;")
+        if self._diag_sqlstate_var:
+            declarations.append("    " * indent + f"{self._quote(self._diag_sqlstate_var)} TEXT;")
+        if self._diag_message_var:
+            declarations.append("    " * indent + f"{self._quote(self._diag_message_var)} TEXT;")
+        existing_decl_names = {
+            self._variable_names.get(item.name.casefold(), item.name.lower()).casefold()
+            for item in node.declarations
+            if isinstance(item, (VariableDeclaration, CursorDeclaration))
+        }
+        if (
+            self._diag_context_var
+            and self._diag_context_var.casefold() not in existing_decl_names
+        ):
+            declarations.append("    " * indent + f"{self._quote(self._diag_context_var)} TEXT;")
         for item in node.declarations:
             if isinstance(item, VariableDeclaration):
                 if item.metadata.get("declaration_kind") == "TABLE_VARIABLE":
@@ -421,11 +515,17 @@ class PostgreSQLGenerator(BaseGenerator):
         statements: Iterable[Statement],
         indent: int,
         inside_exception_block: bool = False,
+        in_subtransaction: bool = False,
     ) -> list[str]:
         output: list[str] = []
         for statement in statements:
             output.extend(
-                self._render_statement(statement, indent, inside_exception_block)
+                self._render_statement(
+                    statement,
+                    indent,
+                    inside_exception_block,
+                    in_subtransaction=in_subtransaction,
+                )
             )
         return output
 
@@ -434,6 +534,7 @@ class PostgreSQLGenerator(BaseGenerator):
         statement: Statement,
         indent: int,
         inside_exception_block: bool = False,
+        in_subtransaction: bool = False,
     ) -> list[str]:
         if statement.metadata.get("skip_generation"):
             return []
@@ -445,6 +546,8 @@ class PostgreSQLGenerator(BaseGenerator):
                 "the source expression cannot be used as a PostgreSQL fallback." + detail
             )
         if isinstance(statement, UnsupportedStatement):
+            if statement.metadata.get("catch_diagnostic_selects"):
+                return self._render_throw_with_diagnostics(statement, indent)
             translated = statement.metadata.get("postgres_sql")
             if translated is not None:
                 return self._format_sql_statement(translated, "    " * indent)
@@ -460,9 +563,13 @@ class PostgreSQLGenerator(BaseGenerator):
 
         if kind == StatementKind.BLOCK:
             inner = self._render_statements(
-                statement.body, indent + 1, inside_exception_block
+                statement.body,
+                indent + 1,
+                inside_exception_block,
+                in_subtransaction=in_subtransaction,
             )
-            return [pad + "BEGIN", *(inner or ["    " * (indent + 1) + "NULL;"]), pad + "END;"]
+            inner = self._ensure_executable_body(inner, indent + 1)
+            return [pad + "BEGIN", *inner, pad + "END;"]
         if kind == StatementKind.DECLARE:
             # Scalar declarations belong in PL/pgSQL's DECLARE section. Table
             # variables become temp tables and must be created where their
@@ -483,6 +590,8 @@ class PostgreSQLGenerator(BaseGenerator):
                 self._rendered_table_variable_setups.add(key)
             return rendered
         if kind == StatementKind.SELECT:
+            if statement.metadata.get("catch_before_throw_diagnostic_folded"):
+                return []
             sql = self._render_select(statement)
             if statement.metadata.get("rowcount_limit") is not None:
                 sql = self._apply_rowcount_limit(
@@ -490,7 +599,17 @@ class PostgreSQLGenerator(BaseGenerator):
                     statement.statement_type,
                     statement.metadata["rowcount_limit"],
                 )
-            return self._format_sql_statement(sql, pad)
+            lines = self._format_sql_statement(sql, pad)
+            omitted_cols = statement.metadata.get("omitted_tx_metadata_columns")
+            if omitted_cols:
+                lines.insert(
+                    0,
+                    pad
+                    + "-- Omitted unsupported SQL Server transaction metadata column(s): "
+                    + ", ".join(str(item) for item in omitted_cols)
+                    + "; PostgreSQL has no equivalent.",
+                )
+            return lines
         if kind == StatementKind.UPDATE:
             if isinstance(attrs.get("output_into"), dict):
                 sql = self._render_update_output_into(statement)
@@ -565,19 +684,22 @@ class PostgreSQLGenerator(BaseGenerator):
             if not condition:
                 raise PostgreSQLGenerationError("IF IR has no condition.")
             result = [pad + f"IF {self._fragment(str(condition))} THEN"]
-            result.extend(
-                self._render_statements(
-                    statement.body, indent + 1, inside_exception_block
-                )
-                or ["    " * (indent + 1) + "NULL;"]
+            then_lines = self._render_statements(
+                statement.body,
+                indent + 1,
+                inside_exception_block,
+                in_subtransaction=in_subtransaction,
             )
+            result.extend(self._ensure_executable_body(then_lines, indent + 1))
             if statement.else_body:
                 result.append(pad + "ELSE")
-                result.extend(
-                    self._render_statements(
-                        statement.else_body, indent + 1, inside_exception_block
-                    )
+                else_lines = self._render_statements(
+                    statement.else_body,
+                    indent + 1,
+                    inside_exception_block,
+                    in_subtransaction=in_subtransaction,
                 )
+                result.extend(self._ensure_executable_body(else_lines, indent + 1))
             result.append(pad + "END IF;")
             return result
         if kind == StatementKind.LOOP:
@@ -588,11 +710,38 @@ class PostgreSQLGenerator(BaseGenerator):
             result = [pad + f"WHILE {self._fragment(str(attrs.get('condition', 'TRUE')))} LOOP"]
             result.extend(
                 self._render_statements(
-                    statement.body, indent + 1, inside_exception_block
+                    statement.body,
+                    indent + 1,
+                    inside_exception_block,
+                    in_subtransaction=in_subtransaction,
                 )
                 or ["    " * (indent + 1) + "NULL;"]
             )
             result.append(pad + "END LOOP;")
+            return result
+        if kind == StatementKind.EXCEPTION and attrs.get("handler_type") == "TX_SUBTRANSACTION":
+            sqlstate = str(attrs.get("sqlstate", "PTX01"))
+            savepoint_name = attrs.get("savepoint_name")
+            handler_action = attrs.get("rollback_handler_action")
+            tracker = statement.metadata.get("transaction_depth_tracker")
+            body_lines = self._render_statements(
+                statement.body, indent + 1, False, in_subtransaction=True
+            )
+            result = []
+            if savepoint_name:
+                result.append(pad + f"-- Savepoint {savepoint_name} subtransaction")
+            result.append(pad + "BEGIN")
+            result.extend(self._ensure_executable_body(body_lines, indent + 1))
+            result.append(pad + f"EXCEPTION WHEN SQLSTATE '{sqlstate}' THEN")
+            handler_lines = []
+            if not savepoint_name and isinstance(tracker, dict) and tracker.get("reset_sql"):
+                handler_lines.append("    " * (indent + 1) + f"{tracker['reset_sql']};")
+            if handler_action == "RETURN":
+                handler_lines.append("    " * (indent + 1) + "RETURN;")
+            elif not handler_lines:
+                handler_lines.append("    " * (indent + 1) + "NULL;")
+            result.extend(handler_lines)
+            result.append(pad + "END;")
             return result
         if kind == StatementKind.EXCEPTION and attrs.get("handler_type") == "TRY_CATCH":
             try_catch_rule = self._syntax_metadata.get("TRY...CATCH", {})
@@ -605,10 +754,14 @@ class PostgreSQLGenerator(BaseGenerator):
                 )
             result = [pad + "BEGIN"]
             result.extend(
-                self._render_statements(statement.body, indent + 1, True)
+                self._render_statements(
+                    statement.body, indent + 1, False, in_subtransaction=True
+                )
                 or ["    " * (indent + 1) + "NULL;"]
             )
             result.append(pad + "EXCEPTION WHEN OTHERS THEN")
+            catch_body = attrs.get("catch_body", [])
+            has_folded_diag = self._catch_body_has_folded_diagnostics(catch_body)
             context_variable = next(
                 (
                     options.get("context_variable")
@@ -620,22 +773,54 @@ class PostgreSQLGenerator(BaseGenerator):
                 ),
                 None,
             )
-            if context_variable:
+            diag_assignments = []
+            if has_folded_diag and self._diag_sqlstate_var:
+                diag_assignments.append(
+                    f"{self._quote(self._diag_sqlstate_var)} = RETURNED_SQLSTATE"
+                )
+            if has_folded_diag and self._diag_message_var:
+                diag_assignments.append(
+                    f"{self._quote(self._diag_message_var)} = MESSAGE_TEXT"
+                )
+            ctx_target = context_variable or (
+                self._diag_context_var if has_folded_diag else None
+            )
+            if ctx_target:
+                diag_assignments.append(
+                    f"{self._quote(ctx_target)} = PG_EXCEPTION_CONTEXT"
+                )
+            if diag_assignments:
                 result.append(
                     "    " * (indent + 1)
-                    + f"GET STACKED DIAGNOSTICS {self._quote(context_variable)} = PG_EXCEPTION_CONTEXT;"
+                    + "GET STACKED DIAGNOSTICS "
+                    + ", ".join(diag_assignments)
+                    + ";"
                 )
-            catch_body = attrs.get("catch_body", [])
-            result.extend(
-                self._render_statements(catch_body, indent + 1, True)
-                or ["    " * (indent + 1) + "NULL;"]
+            catch_lines = self._render_statements(
+                catch_body, indent + 1, True, in_subtransaction=True
             )
+            result.extend(catch_lines or ["    " * (indent + 1) + "NULL;"])
+            if statement.metadata.get("propagate_caller_rollback"):
+                result.append("    " * (indent + 1) + "RAISE;")
             result.append(pad + "END;")
+            if statement.metadata.get("emit_post_try_commit") and not in_subtransaction:
+                result.append(pad + "COMMIT;")
             return result
         if kind == StatementKind.ASSIGNMENT:
+            omitted_comment = statement.metadata.get("omitted_tx_metadata_comment")
+            if omitted_comment:
+                return [pad + str(omitted_comment)]
             mapped_sql = statement.metadata.get("postgres_sql")
             if mapped_sql is not None:
-                return self._format_sql_statement(mapped_sql, pad)
+                rendered_assign = self._format_sql_statement(mapped_sql, pad)
+                if statement.metadata.get("pg_context_line_comment"):
+                    rendered_assign.insert(
+                        0,
+                        pad
+                        + "-- PostgreSQL PG_EXCEPTION_CONTEXT reports runtime PL/pgSQL line, "
+                        + "not exact SQL Server ERROR_LINE().",
+                    )
+                return rendered_assign
             sql = str(attrs.get("source_sql", "")).strip().rstrip(";")
             match = re.fullmatch(r"SET\s+(@?[\w$]+)\s*=\s*(.+)", sql, re.IGNORECASE | re.DOTALL)
             if not match:
@@ -729,10 +914,16 @@ class PostgreSQLGenerator(BaseGenerator):
                 raise PostgreSQLGenerationError("PRINT IR has no translated message.")
             return [pad + f"{target} '%', {self._fragment(message)};"]
         if kind == StatementKind.TRANSACTION:
-            rendered = self._render_transaction(
-                str(attrs.get("source_sql", "")), inside_exception_block
+            return self._render_transaction_lines(
+                str(attrs.get("source_sql", "")),
+                indent,
+                inside_exception_block=inside_exception_block,
+                in_subtransaction=in_subtransaction,
+                transaction_action=statement.metadata.get("transaction_action"),
+                depth_tracker=statement.metadata.get("transaction_depth_tracker"),
+                savepoint_name=statement.metadata.get("savepoint_name"),
+                savepoint_sqlstate=statement.metadata.get("savepoint_sqlstate"),
             )
-            return [pad + rendered + (";" if not rendered.startswith("--") else "")]
         if kind == StatementKind.RETURN:
             if attrs.get("value"):
                 raise PostgreSQLGenerationError(
@@ -823,6 +1014,19 @@ class PostgreSQLGenerator(BaseGenerator):
                     sql = f"{message}\n{sql}"
 
         if intent == SelectIntent.RESULT_SET.value:
+            if statement.metadata.get("catch_before_throw_cursor_suppressed"):
+                perform_sql = re.sub(
+                    r"^\s*SELECT\b",
+                    "PERFORM",
+                    sql.strip().rstrip(";"),
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                return (
+                    "-- Diagnostic SELECT downgraded to PERFORM before propagating "
+                    "exception\n"
+                    f"{perform_sql}"
+                )
             try:
                 cursor_name = next(self._result_cursors)
             except StopIteration as exc:
@@ -1903,7 +2107,10 @@ class PostgreSQLGenerator(BaseGenerator):
                     )
                     break
 
-        native_old_new = old_source_alias is None
+        native_old_new = (
+            old_source_alias is None
+            and self._target_postgres_major_version() >= 18
+        )
         old_cte = None
         old_values_alias = self._unique_internal_name(
             "old_values" if native_old_new else "old_row", used_names_sql
@@ -1913,6 +2120,7 @@ class PostgreSQLGenerator(BaseGenerator):
         if native_old_new:
             new_values_alias = self._unique_internal_name("new_values", used_names_sql)
             used_names_sql += " " + new_values_alias
+        old_col_aliases: dict[str, str] = {}
         if old_source_alias is None and not native_old_new:
             old_cte_name = self._unique_internal_name(
                 f"{readable_target}_old_rows", used_names_sql
@@ -1925,8 +2133,17 @@ class PostgreSQLGenerator(BaseGenerator):
             old_projection = [
                 f"{target_alias_sql}.tableoid AS {old_tableoid_name}",
                 f"{target_alias_sql}.ctid AS {old_ctid_name}",
-                *(f"{target_alias_sql}.{self._identifier_path(column)}" for column in deleted_columns),
             ]
+            for column in deleted_columns:
+                safe_col = self._unique_internal_name(
+                    f"old_{re.sub(r'[^A-Za-z0-9_]', '_', column).lower()}",
+                    used_names_sql,
+                )
+                used_names_sql += " " + safe_col
+                old_col_aliases[column.casefold()] = safe_col
+                old_projection.append(
+                    f"{target_alias_sql}.{self._identifier_path(column)} AS {safe_col}"
+                )
             old_cte = (
                 f"{old_cte_name} AS MATERIALIZED (\n"
                 f"SELECT {', '.join(old_projection)} FROM {target_sql}\n)"
@@ -1970,12 +2187,25 @@ class PostgreSQLGenerator(BaseGenerator):
                     expression_parts[part_index],
                     flags=re.IGNORECASE,
                 )
-                expression_parts[part_index] = re.sub(
-                    r"\bDELETED\s*\.\s*",
-                    (new_values_alias if native_old_new else old_source_alias or old_values_alias) + ".",
-                    expression_parts[part_index],
-                    flags=re.IGNORECASE,
+                deleted_prefix = (
+                    (old_values_alias if native_old_new else old_source_alias or old_values_alias)
+                    + "."
                 )
+                if old_col_aliases:
+                    expression_parts[part_index] = re.sub(
+                        r"\bDELETED\s*\.\s*([A-Za-z_][\w$]*)",
+                        lambda m: deleted_prefix
+                        + old_col_aliases.get(m.group(1).casefold(), m.group(1)),
+                        expression_parts[part_index],
+                        flags=re.IGNORECASE,
+                    )
+                else:
+                    expression_parts[part_index] = re.sub(
+                        r"\bDELETED\s*\.\s*",
+                        deleted_prefix,
+                        expression_parts[part_index],
+                        flags=re.IGNORECASE,
+                    )
             expression_sql = "".join(expression_parts)
             returning_items.append(
                 f"{self._translate_tsql_expression(expression_sql)} "
@@ -2252,23 +2482,16 @@ class PostgreSQLGenerator(BaseGenerator):
         )
         result = []
         known_dynamic_results = self._known_dynamic_query_results(node.body)
-        for index, statement in enumerate(self._walk_statements(node.body), start=1):
-            is_result_select = statement.statement_type == StatementKind.SELECT and (
-                statement.intent or statement.attributes.get("intent")
-            ) == SelectIntent.RESULT_SET.value
-            merge_sql = statement.metadata.get("postgres_sql")
-            is_merge_output = (
-                statement.statement_type == StatementKind.MERGE
-                and isinstance(merge_sql, str)
-                and re.search(r"\bRETURNING\b", merge_sql, re.IGNORECASE)
+        non_wrapper_statements = (
+            statement
+            for statement in self._walk_statements(node.body)
+            if not (
+                statement.statement_type == StatementKind.EXCEPTION
+                and statement.attributes.get("handler_type") == "TX_SUBTRANSACTION"
             )
-            is_dml_output = bool(statement.attributes.get("dml_output"))
+        )
+        for index, statement in enumerate(non_wrapper_statements, start=1):
             dynamic_context = statement.attributes.get("dynamic_sql_context")
-            dynamic_parameters = (
-                dynamic_context.get("parameters", [])
-                if isinstance(dynamic_context, dict)
-                else []
-            )
             dynamic_query_returns_rows = self._dynamic_query_returns_rows(
                 dynamic_context
             )
@@ -2285,13 +2508,7 @@ class PostgreSQLGenerator(BaseGenerator):
                     dynamic_context = dict(dynamic_context or {})
                     dynamic_context["query_returns_rows"] = dynamic_query_returns_rows
                     statement.attributes["dynamic_sql_context"] = dynamic_context
-            is_dynamic_result = (
-                statement.statement_type == StatementKind.DYNAMIC_SQL
-                and isinstance(statement.attributes.get("dynamic_sql_variable"), str)
-                and not any(parameter.get("output") for parameter in dynamic_parameters)
-                and dynamic_query_returns_rows is not False
-            )
-            if is_result_select or is_merge_output or is_dml_output or is_dynamic_result:
+            if statement_produces_result_cursor(statement, dynamic_query_returns_rows):
                 name = f"p_migration_result_{index}"
                 while name.lower() in used:
                     name += "_"
@@ -2339,7 +2556,15 @@ class PostgreSQLGenerator(BaseGenerator):
             if hasattr(item, "name") and item.name
         )
         result = []
-        for index, statement in enumerate(self._walk_statements(node.body), start=1):
+        non_wrapper_statements = (
+            statement
+            for statement in self._walk_statements(node.body)
+            if not (
+                statement.statement_type == StatementKind.EXCEPTION
+                and statement.attributes.get("handler_type") == "TX_SUBTRANSACTION"
+            )
+        )
+        for index, statement in enumerate(non_wrapper_statements, start=1):
             if (
                 statement.statement_type != StatementKind.SELECT
                 or (statement.intent or statement.attributes.get("intent"))
@@ -2608,24 +2833,165 @@ class PostgreSQLGenerator(BaseGenerator):
                 args.append(self._fragment(value))
         return f"CALL {procedure}({', '.join(args)})"
 
+    def _render_transaction_lines(
+        self,
+        source_sql: str,
+        indent: int,
+        *,
+        inside_exception_block: bool = False,
+        in_subtransaction: bool = False,
+        transaction_action: str | None = None,
+        depth_tracker: dict[str, str] | None = None,
+        savepoint_name: str | None = None,
+        savepoint_sqlstate: str | None = None,
+    ) -> list[str]:
+        pad = "    " * indent
+        tracker = depth_tracker if isinstance(depth_tracker, dict) else None
+        if transaction_action == "dynamic_commit":
+            if inside_exception_block or in_subtransaction:
+                raise PostgreSQLGenerationError(
+                    "COMMIT is invalid inside a PL/pgSQL EXCEPTION subtransaction."
+                )
+            if tracker and tracker.get("decrement_sql") and tracker.get("variable"):
+                return [
+                    f"{pad}{tracker['decrement_sql']};",
+                    f"{pad}IF {tracker['variable']} = 0 THEN",
+                    f"{pad}    COMMIT;",
+                    f"{pad}END IF;",
+                ]
+            return [f"{pad}COMMIT;"]
+
+        rendered = self._render_transaction(
+            source_sql,
+            inside_exception_block,
+            in_subtransaction=in_subtransaction,
+            transaction_action=transaction_action,
+            savepoint_name=savepoint_name,
+            savepoint_sqlstate=savepoint_sqlstate,
+        )
+        lines = [pad + rendered + (";" if not rendered.startswith("--") else "")]
+        if not tracker:
+            return lines
+
+        if transaction_action in {"comment_begin", "comment_nested_begin"}:
+            if tracker.get("increment_sql"):
+                lines.append(f"{pad}{tracker['increment_sql']};")
+        elif transaction_action in {
+            "omit_nested_commit",
+            "omit_caller_owned_commit",
+            "defer_subtx_commit",
+            "commit",
+        }:
+            if tracker.get("decrement_sql"):
+                lines.insert(0, f"{pad}{tracker['decrement_sql']};")
+        elif transaction_action in {
+            "rollback",
+            "raise_subtx_rollback",
+            "omit_exception_rollback",
+            "omit_with_propagation",
+        }:
+            if tracker.get("reset_sql"):
+                lines.insert(0, f"{pad}{tracker['reset_sql']};")
+        return lines
+
     def _render_transaction(
-        self, source_sql: str, inside_exception_block: bool = False
+        self,
+        source_sql: str,
+        inside_exception_block: bool = False,
+        in_subtransaction: bool = False,
+        transaction_action: str | None = None,
+        savepoint_name: str | None = None,
+        savepoint_sqlstate: str | None = None,
     ) -> str:
+        if transaction_action == "incompatible":
+            raise PostgreSQLGenerationError(
+                f"Transaction statement cannot be safely converted in this context: {source_sql}"
+            )
+        if transaction_action == "comment_begin":
+            return "-- Transaction scope is controlled by the PostgreSQL CALL context"
+        if transaction_action == "comment_nested_begin":
+            return "-- Nested BEGIN TRANSACTION tracked in outer PostgreSQL transaction scope"
+        if transaction_action == "omit_nested_commit":
+            return "-- Nested COMMIT omitted; outer transaction controls PostgreSQL commit"
+        if transaction_action == "begin_savepoint_subtx":
+            label = f" {savepoint_name}" if savepoint_name else ""
+            return f"-- Savepoint{label} mapped to enclosing PL/pgSQL subtransaction"
+        if transaction_action == "omit_unused_savepoint":
+            label = f" {savepoint_name}" if savepoint_name else ""
+            return f"-- Savepoint{label} has no rollback target; omitted"
+        if transaction_action == "raise_savepoint_rollback":
+            return f"RAISE SQLSTATE '{savepoint_sqlstate or 'PS001'}'"
+        if transaction_action == "omit_caller_owned_commit":
+            return (
+                "-- Internal COMMIT omitted because caller owns the transaction "
+                "for open REF CURSOR results"
+            )
+        if transaction_action == "defer_subtx_commit":
+            return (
+                "-- COMMIT deferred out of PL/pgSQL EXCEPTION subtransaction; "
+                "manage transaction completion at caller/CALL scope"
+            )
+        if transaction_action == "omit_exception_rollback":
+            return (
+                "-- ROLLBACK omitted inside a PostgreSQL exception block; "
+                "subtransaction rolled back automatically"
+            )
+        if transaction_action == "omit_with_propagation":
+            return (
+                "-- ROLLBACK omitted; propagating exception aborts the caller transaction"
+            )
+        if transaction_action == "raise_subtx_rollback":
+            return "RAISE SQLSTATE 'PTX01'"
+        if transaction_action == "commit":
+            if inside_exception_block or in_subtransaction:
+                raise PostgreSQLGenerationError(
+                    "COMMIT is invalid inside a PL/pgSQL EXCEPTION subtransaction."
+                )
+            return "COMMIT"
+        if transaction_action == "rollback":
+            if inside_exception_block or in_subtransaction:
+                raise PostgreSQLGenerationError(
+                    "ROLLBACK is invalid inside a PL/pgSQL EXCEPTION subtransaction."
+                )
+            return "ROLLBACK"
+
         normalized = re.sub(r"\s+", " ", source_sql.strip().rstrip(";")).upper()
-        match = re.fullmatch(r"(?:BEGIN|COMMIT|ROLLBACK)(?: TRAN(?:SACTION)?)?(?: (\w+))?", normalized)
+        match = re.fullmatch(
+            r"(?:BEGIN|COMMIT|ROLLBACK)(?: TRAN(?:SACTION)?)?(?: (\w+))?", normalized
+        )
         if not match:
             raise PostgreSQLGenerationError(f"Cannot translate transaction statement: {source_sql}")
-        if inside_exception_block and not normalized.startswith("BEGIN"):
-            operation = normalized.split(" ", 1)[0]
-            return (
-                f"-- {operation} omitted inside a PostgreSQL exception block; "
-                "manage transaction scope at CALL level"
+        if match.group(1) and normalized.startswith("ROLLBACK"):
+            raise PostgreSQLGenerationError(
+                f"Savepoint rollback {source_sql!r} is not supported in PL/pgSQL; use BEGIN ... EXCEPTION subtransactions."
             )
         if normalized.startswith("BEGIN"):
             return "-- Transaction scope is controlled by the PostgreSQL CALL context"
+        if inside_exception_block or in_subtransaction:
+            operation = normalized.split(" ", 1)[0]
+            if inside_exception_block:
+                return (
+                    f"-- {operation} omitted inside a PostgreSQL exception block; "
+                    "manage transaction scope at CALL level"
+                )
+            if operation == "COMMIT":
+                return (
+                    "-- COMMIT omitted inside a PL/pgSQL EXCEPTION subtransaction"
+                )
+            raise PostgreSQLGenerationError(
+                f"{operation} is invalid inside a PL/pgSQL TRY subtransaction block."
+            )
         if normalized.startswith("COMMIT"):
             return "COMMIT"
-        return "ROLLBACK" + (f" TO SAVEPOINT {self._quote(match.group(1))}" if match.group(1) else "")
+        return "ROLLBACK"
+
+    @staticmethod
+    def _ensure_executable_body(lines: list[str], indent: int) -> list[str]:
+        """Ensure PL/pgSQL blocks/branches have at least one executable statement."""
+        pad = "    " * indent
+        if not lines or all(line.lstrip().startswith("--") or not line.strip() for line in lines):
+            return [*lines, f"{pad}NULL;"]
+        return lines
 
     def _render_temp_object(self, source_sql: str) -> str:
         sql = self._fragment(source_sql)
@@ -2661,6 +3027,7 @@ class PostgreSQLGenerator(BaseGenerator):
             # SQL Server's single-statement DROP TABLE form is also valid in
             # PostgreSQL. _fragment above still converts bracketed identifiers.
             return sql.rstrip().rstrip(";")
+        drop_before_create_sql = ""
         if create_temp:
             if create_match is None:
                 raise PostgreSQLGenerationError(
@@ -2669,6 +3036,14 @@ class PostgreSQLGenerator(BaseGenerator):
             marker, name = create_match.groups()
             source_key = "##GLOBAL_TEMP" if marker == "##" else "#LOCAL_TEMP"
             rule = self._temp_table_rule(source_key)
+            if rule.get("drop_before_create", False):
+                drop_rule = self._temp_table_rule("TEMP TABLE DROP")
+                drop_prefix = str(drop_rule.get("target", "")).strip()
+                if not re.fullmatch(r"DROP\s+TABLE\s+IF\s+EXISTS", drop_prefix, re.IGNORECASE):
+                    raise PostgreSQLGenerationError(
+                        f"Invalid PostgreSQL temporary-table drop mapping: {drop_prefix!r}."
+                    )
+                drop_before_create_sql = f"{drop_prefix} pg_temp.{name};"
             create_prefix = self._temp_table_create_prefix(rule)
             sql = self._map_temp_table_types(sql)
             sql = re.sub(
@@ -2700,8 +3075,100 @@ class PostgreSQLGenerator(BaseGenerator):
         sql = sql.rstrip(";")
         if create_match:
             message = self._temp_table_message(rule, name)
-            return f"{message}\n{sql}" if message else sql
+            prefix_parts = [part for part in (message, drop_before_create_sql, sql) if part]
+            return "\n".join(prefix_parts)
         return sql
+
+    def _has_catch_diagnostic_propagation(self, statements: list[Statement]) -> bool:
+        for statement in self._walk_statements(statements):
+            if statement.metadata.get("catch_diagnostic_selects"):
+                return True
+        return False
+
+    @classmethod
+    def _catch_body_has_folded_diagnostics(cls, statements: list[Statement]) -> bool:
+        for item in statements:
+            if item.metadata.get("catch_diagnostic_selects"):
+                return True
+            if item.statement_type == StatementKind.EXCEPTION and item.attributes.get("handler_type") == "TRY_CATCH":
+                continue
+            if item.body and cls._catch_body_has_folded_diagnostics(item.body):
+                return True
+            if item.else_body and cls._catch_body_has_folded_diagnostics(item.else_body):
+                return True
+        return False
+
+    def _render_throw_with_diagnostics(
+        self, statement: Statement, indent: int
+    ) -> list[str]:
+        pad = "    " * indent
+        diag_selects = statement.metadata.get("catch_diagnostic_selects") or []
+        format_parts = ["pg_sqlstate=%s", "pg_message_text=%s"]
+        format_args = [
+            self._quote(self._diag_sqlstate_var),
+            f"COALESCE(NULLIF({self._quote(self._diag_message_var)}, ''), SQLERRM)",
+        ]
+        static_notes: list[str] = []
+        col_idx = 0
+        for sel in diag_selects:
+            if not isinstance(sel, Statement):
+                continue
+            for col in sel.attributes.get("columns", []) or []:
+                col_idx += 1
+                if not isinstance(col, dict):
+                    continue
+                unsupported_tx = col.get("unsupported_tx_metadata")
+                role = col.get("diag_role")
+                if unsupported_tx == "XACT_STATE()":
+                    static_notes.append("mssql_xact_state=UNSUPPORTED_IN_POSTGRESQL")
+                    continue
+                if unsupported_tx == "@@TRANCOUNT":
+                    static_notes.append("mssql_trancount=UNSUPPORTED_IN_POSTGRESQL")
+                    continue
+                if role == "error_number":
+                    static_notes.append(
+                        "mssql_error_number=UNSUPPORTED_IN_POSTGRESQL (see pg_sqlstate)"
+                    )
+                    continue
+                if role == "error_message":
+                    continue
+                if role == "error_line":
+                    expr = self._render_column_expression(col, translate_tsql=True)
+                    format_parts.append(
+                        "pg_context_line=%s (PG_EXCEPTION_CONTEXT; differs from MSSQL ERROR_LINE)"
+                    )
+                    format_args.append(f"COALESCE(({expr})::text, 'UNKNOWN')")
+                    continue
+                alias = col.get("alias") or col.get("column") or f"col_{col_idx}"
+                safe_label = str(alias).replace("'", "''").replace("%", "%%")
+                expr = self._render_column_expression(col, translate_tsql=True)
+                format_parts.append(f"{safe_label}=%s")
+                format_args.append(f"COALESCE(({expr})::text, 'NULL')")
+        format_parts.extend(static_notes)
+        detail_sql = (
+            "format('" + ", ".join(format_parts) + "', " + ", ".join(format_args) + ")"
+        )
+        base_sql = str(statement.metadata.get("postgres_sql") or "RAISE").strip().rstrip(";")
+        errcode_expr = (
+            f"COALESCE(NULLIF({self._quote(self._diag_sqlstate_var)}, ''), 'P0001')"
+        )
+        if base_sql.upper() == "RAISE":
+            message_expr = (
+                f"COALESCE(NULLIF({self._quote(self._diag_message_var)}, ''), SQLERRM)"
+            )
+            raise_sql = (
+                "RAISE EXCEPTION USING\n"
+                f"    ERRCODE = {errcode_expr},\n"
+                f"    MESSAGE = {message_expr},\n"
+                f"    DETAIL = {detail_sql}"
+            )
+        else:
+            raise_sql = f"{base_sql}, DETAIL = {detail_sql}"
+        comment = (
+            "-- Diagnostic SELECT cannot return a REFCURSOR across an uncaught RAISE in PostgreSQL;\n"
+            "-- propagating captured error metadata via exception DETAIL instead.\n"
+        )
+        return self._format_sql_statement(comment + raise_sql, pad)
 
     def _map_temp_table_types(self, sql: str) -> str:
         """Apply seeded SQL Server type mappings in raw #temp table DDL."""

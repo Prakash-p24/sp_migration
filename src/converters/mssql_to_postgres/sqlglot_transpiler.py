@@ -271,7 +271,12 @@ def transpile_tsql_statement_to_postgres(
             for expression in expressions
         ]
         expressions = [
-            _rewrite_boolean_name_contexts(expression, sqlglot.exp)
+            _rewrite_boolean_name_contexts(
+                expression,
+                sqlglot.exp,
+                variable_types=variable_types or {},
+                datatype_mappings=datatype_mappings or {},
+            )
             for expression in expressions
         ]
         expressions = [
@@ -876,16 +881,44 @@ def _quote_postgres_keyword_aliases(expression, sqlglot):
     return expression
 
 
-def _rewrite_boolean_name_contexts(expression, exp):
-    """Rewrite 0/1 values in contexts belonging to conventionally named booleans."""
+def _rewrite_boolean_name_contexts(
+    expression,
+    exp,
+    *,
+    variable_types: dict[str, str] | None = None,
+    datatype_mappings: dict[str, str] | None = None,
+):
+    """Rewrite 0/1 values for boolean columns and variables in expression contexts."""
     boolean_name = re.compile(
         r"^(?:(?:Is|Has|Can|Should)[A-Z]|(?:is|has|can|should)_)"
     )
+    normalized_variable_types = {
+        str(name).strip().removeprefix("@").casefold(): str(data_type).strip()
+        for name, data_type in (variable_types or {}).items()
+    }
+
+    def type_name(data_type: str) -> str:
+        return re.split(r"[\s(]", data_type.strip(), maxsplit=1)[0].upper()
+
+    boolean_source_types = {
+        type_name(str(source))
+        for source, target in (datatype_mappings or {}).items()
+        if type_name(str(target)) in {"BOOLEAN", "BOOL"}
+    }
 
     def is_boolean_column(node):
         while isinstance(node, exp.Paren):
             node = node.this
-        return isinstance(node, exp.Column) and bool(boolean_name.match(node.name))
+        if not isinstance(node, (exp.Column, exp.Var)):
+            return False
+        name = node.name
+        if boolean_name.match(name):
+            return True
+        declared_type = normalized_variable_types.get(name.casefold())
+        return bool(
+            declared_type
+            and type_name(declared_type) in boolean_source_types
+        )
 
     def boolean_literal(node):
         if isinstance(node, exp.Literal) and not node.is_string:
